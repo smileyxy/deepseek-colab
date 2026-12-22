@@ -69,6 +69,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .top-nav {
   display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0;
   justify-content: center; overflow-x: auto; scrollbar-width: none;
+  padding: 3px 2px;
 }
 .top-nav::-webkit-scrollbar { display: none; }
 .nav-btn {
@@ -78,6 +79,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 .nav-btn:hover { background: var(--surface-subtle); color: var(--ink); }
 .nav-btn.active { background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }
+.nav-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--accent); }
 .top-right { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
 .status-pill {
   display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
@@ -267,6 +269,11 @@ th { font-weight: 600; color: var(--ink-muted); background: var(--bg); }
 .key-val-text { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
 .row-actions { display: inline-flex; align-items: center; gap: 6px; }
 
+/* Scheduler */
+.sch-policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 20px; }
+.sch-form-row { display: grid; grid-template-columns: minmax(140px, 1.5fr) repeat(2, minmax(105px, 0.7fr)) minmax(145px, 1fr); gap: 8px; align-items: end; }
+.sch-field-grow { min-width: 0; }
+
 /* Modal */
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 80; background: rgba(20, 27, 36, 0.45);
@@ -301,7 +308,8 @@ th { font-weight: 600; color: var(--ink-muted); background: var(--bg); }
 @media (max-width: 960px) {
   .shell { grid-template-columns: 1fr; }
   .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .boot-grid, .two-col { grid-template-columns: 1fr; }
+  .boot-grid, .two-col, .sch-policy-grid { grid-template-columns: 1fr; }
+  .sch-form-row { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 640px) {
   .topbar-inner { padding: 0 8px; gap: 4px; }
@@ -323,4 +331,5 @@ th { font-weight: 600; color: var(--ink-muted); background: var(--bg); }
   .shell { padding: 10px 10px 20px; }
   .agent-grid { grid-template-columns: 1fr; }
   .agent-ep-preview { margin-left: 0; max-width: 100%; }
+  .sch-form-row { grid-template-columns: 1fr; }
 }

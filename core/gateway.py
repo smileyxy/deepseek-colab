@@ -191,6 +191,7 @@ def build_admin_state(ctx):
             'active_bans_count': len(sec_sum['active_bans']),
             'allowed_hosts': sec_sum['allowed_hosts'],
         },
+        'schedule': ctx['scheduler'].get_public_state(mgr_state=st['state']) if ctx.get('scheduler') else None,
         'desktop_embedded': bool(ctx.get('desktop_mode')),
         'server_time': time.strftime('%Y-%m-%dT%H:%M:%S'),
     }
@@ -464,6 +465,41 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             'sessions': ctx['ledger'].list_sessions(limit=limit),
             'requests': ctx['ledger'].recent_requests(limit=50),
         })
+
+    if path == '/api/admin/schedules' and handler.command == 'GET':
+        sch = ctx.get('scheduler')
+        if not sch:
+            return _send_json(handler, 503, {'error': {'code': 503, 'message': 'scheduler unavailable'}})
+        return _send_json(handler, 200, sch.get_public_state(mgr_state=mgr.status().get('state', 'off')))
+
+    if path == '/api/admin/schedules/policy' and handler.command == 'POST':
+        sch = ctx.get('scheduler')
+        payload = _read_json(body)
+        try:
+            st_out = sch.update_policy(payload)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'schedule': st_out})
+
+    if path == '/api/admin/schedules/slot' and handler.command == 'POST':
+        sch = ctx.get('scheduler')
+        payload = _read_json(body)
+        try:
+            slot = sch.upsert_slot(payload)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'slot': slot, 'schedule': sch.get_public_state(mgr_state=mgr.status().get('state', 'off'))})
+
+    if path.startswith('/api/admin/schedules/slot/') and handler.command == 'DELETE':
+        sch = ctx.get('scheduler')
+        sid = path.rsplit('/', 1)[-1]
+        if not sch.delete_slot(sid):
+            return _send_json(handler, 404, {'error': {'code': 404, 'message': 'schedule slot not found'}})
+        return _send_json(handler, 200, {'ok': True, 'schedule': sch.get_public_state(mgr_state=mgr.status().get('state', 'off'))})
+
+    if path == '/api/admin/schedules/reset-today' and handler.command == 'POST':
+        sch = ctx.get('scheduler')
+        return _send_json(handler, 200, {'ok': True, 'schedule': sch.reset_daily_lock()})
 
     if path == '/api/admin/logs' and handler.command == 'GET':
         limit = min(500, max(10, int((qs.get('limit') or ['160'])[0])))

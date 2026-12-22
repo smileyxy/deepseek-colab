@@ -98,13 +98,15 @@ def _apply_win32_window_icon(win, icon_path, title=APP_TITLE, hold_list=None):
         return False
 
 
-def decide_close_action(gpu_state, saved_pref='ask'):
+def decide_close_action(gpu_state, saved_pref='ask', has_armed_schedule=False):
     """Pure close-protection state machine (unit tested across platforms).
 
-    Returns: 'exit' | 'tray' | 'stop_exit' | 'ask'
+    Returns: 'exit' | 'tray' | 'stop_exit' | 'ask' | 'ask_schedule'
     """
     st = str(gpu_state or 'off')
     if st in ('off',):
+        if has_armed_schedule:
+            return 'tray' if saved_pref == 'tray' else 'ask_schedule'
         return 'exit'
     if saved_pref in ('tray', 'stop_exit', 'exit'):
         return saved_pref
@@ -228,6 +230,8 @@ def main():
         if stop_vm and (srv.mgr.state != 'off' or os.path.exists(llm.SESSION)):
             srv.mgr.request_stop('desktop exit')
             srv.mgr.wait_off(limit=75)
+        if getattr(srv, 'scheduler', None) is not None:
+            srv.scheduler.stop()
         if window_holder['tray'] is not None:
             window_holder['tray'].stop()
         try:
@@ -249,6 +253,9 @@ def main():
     def on_close_decision(action):
         if action == 'tray':
             hide_window()
+            if srv.mgr.state == 'off' and getattr(srv, 'scheduler', None) is not None and srv.scheduler.has_armed_schedules():
+                if window_holder['tray'] is not None:
+                    window_holder['tray'].notify('DeepSeek-Colab 后台待命', '控制台已收起到托盘，定时抢卡将在预设时段自动运行。')
         elif action == 'stop_exit':
             threading.Thread(target=exit_cleanly, kwargs={'stop_vm': True}, daemon=True).start()
         elif action == 'exit':
@@ -309,6 +316,9 @@ def main():
     window_holder['tray'] = tray_ctl
     tray_ctl.start()
 
+    srv.scheduler = llm.get_scheduler(srv.mgr, on_notify=tray_ctl.notify)
+    srv.scheduler.start()
+
     url = 'http://127.0.0.1:%d/' % port
     win = webview.create_window(
         APP_TITLE,
@@ -337,7 +347,8 @@ def main():
     def on_closing():
         if window_holder['allow_close']:
             return True
-        action = decide_close_action(srv.mgr.state, llm.SETTINGS.get('close_action', 'ask'))
+        has_sch = getattr(srv, 'scheduler', None) is not None and srv.scheduler.has_armed_schedules()
+        action = decide_close_action(srv.mgr.state, llm.SETTINGS.get('close_action', 'ask'), has_armed_schedule=has_sch)
         if action == 'exit':
             threading.Thread(target=exit_cleanly, kwargs={'stop_vm': False}, daemon=True).start()
             return False
@@ -352,8 +363,9 @@ def main():
             threading.Thread(target=exit_cleanly, kwargs={'stop_vm': True}, daemon=True).start()
             return False
         show_window()
+        mode_js = '"schedule"' if action == 'ask_schedule' else '"gpu"'
         try:
-            win.evaluate_js('if (window.__DS_SHOW_CLOSE_DIALOG__) window.__DS_SHOW_CLOSE_DIALOG__();')
+            win.evaluate_js('if (window.__DS_SHOW_CLOSE_DIALOG__) window.__DS_SHOW_CLOSE_DIALOG__(%s);' % mode_js)
         except Exception:
             hide_window()
         return False
@@ -365,6 +377,8 @@ def main():
     try:
         webview.start(gui='edgechromium', icon=icon_file if (icon_file and os.path.isfile(icon_file)) else None)
     finally:
+        if getattr(srv, 'scheduler', None) is not None:
+            srv.scheduler.stop()
         pg.stop()
         tray_ctl.stop()
         try:

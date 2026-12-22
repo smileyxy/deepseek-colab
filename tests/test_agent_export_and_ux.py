@@ -288,7 +288,7 @@ class TestKeysAndAgentExport(unittest.TestCase):
         self.assertEqual(win_app.decide_close_action('ready', 'exit'), 'exit')
         tip = tray.format_tooltip({'state': 'ready', 'idle_enabled': False, 'idle_stop_min': 0}, 199.9, '1214')
         self.assertIn('空闲退租已关', tip)
-        self.assertIn('199.9 CU', tip)
+        self.assertIn('199.90 CU', tip)
 
 
 if __name__ == '__main__':

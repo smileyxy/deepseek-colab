@@ -11,6 +11,24 @@ WM_QUERYENDSESSION = 0x0011
 WM_ENDSESSION = 0x0016
 WM_POWERBROADCAST = 0x0218
 PBT_APMSUSPEND = 0x0004
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def set_system_keep_awake(enable):
+    """Prevent Windows automatic system sleep while allowing the monitor to turn off normally."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+        k32.SetThreadExecutionState.restype = wintypes.DWORD
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if enable else ES_CONTINUOUS
+        return bool(k32.SetThreadExecutionState(flags))
+    except Exception:
+        return False
 
 
 def classify_event(msg, wparam=0):

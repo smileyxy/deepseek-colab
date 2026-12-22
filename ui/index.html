@@ -41,6 +41,7 @@
     </div>
     <nav class="top-nav" aria-label="主导航">
       <button type="button" class="nav-btn active" data-tab="overview">总览</button>
+      <button type="button" class="nav-btn" data-tab="schedule">定时</button>
       <button type="button" class="nav-btn" data-tab="tunnel">隧道</button>
       <button type="button" class="nav-btn" data-tab="keys">密钥</button>
       <button type="button" class="nav-btn" data-tab="sandbox">沙盒</button>
@@ -247,9 +248,111 @@
               <span class="wd-item"><span class="dot" id="wd-gw-dot"></span>网关空闲监控 <strong id="wd-gw-txt" class="mono">待命</strong></span>
               <span class="wd-item"><span class="dot" id="wd-pwr-dot"></span>电源休眠退租钩子 <strong id="wd-pwr-txt" class="mono">就绪</strong></span>
               <span class="wd-item"><span class="dot" id="wd-vm-dot"></span>VM 死人开关 <strong id="wd-vm-txt" class="mono">待武装</strong></span>
+              <span class="wd-item"><span class="dot" id="wd-sch-dot"></span>定时抢卡 <strong id="wd-sch-txt" class="mono">未设置</strong></span>
             </div>
             <div id="boot-error" class="form-error" hidden></div>
             <div class="boot-grid" id="boot-steps"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Schedule -->
+      <div class="tab-panel" id="tab-schedule">
+        <div class="stack">
+          <div class="tray">
+            <div class="tray-head">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <h2 class="tray-title">多时段定时抢 G4（单请求 ID 防重复开卡）</h2>
+                <span class="chip mono" id="sch-next-badge">暂无启用时段</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-xs" id="btn-sch-reset" hidden>重置今日达标锁</button>
+                <span class="muted">总开关</span>
+                <button type="button" class="switch" id="sw-sch-master" role="switch" aria-checked="true" aria-label="定时抢卡总开关"></button>
+              </div>
+            </div>
+
+            <div class="sch-policy-grid">
+              <div class="toggle-row">
+                <div><div class="row-title">当日抢到一次后跳过今日后续时段</div><div class="muted">防止全天蹲守模式重复申请多台机器</div></div>
+                <button type="button" class="switch" id="sw-sch-skip-today" role="switch" aria-checked="true" aria-label="当日抢到后跳过后续时段开关"></button>
+              </div>
+              <div class="toggle-row">
+                <div><div class="row-title">防系统自动休眠（允许正常熄屏）</div><div class="muted">有启用计划时保持系统唤醒待命</div></div>
+                <button type="button" class="switch" id="sw-sch-wake" role="switch" aria-checked="true" aria-label="防系统自动休眠开关"></button>
+              </div>
+              <div class="toggle-row">
+                <div><div class="row-title">就绪后自动开启 Cloudflare 隧道</div><div class="muted">抢到 G4 后自动连通公网访问端点</div></div>
+                <button type="button" class="switch" id="sw-sch-tunnel" role="switch" aria-checked="false" aria-label="就绪后自动开启隧道开关"></button>
+              </div>
+              <div class="toggle-row">
+                <div><div class="row-title">抢到后保底预热等待期</div><div class="muted">有请求或期满后切回全局空闲退租</div></div>
+                <div class="num-unit">
+                  <input id="inp-sch-warmup" type="number" min="5" max="240" step="5" class="input input-compact mono" value="30" aria-label="保底预热等待分钟数" />
+                  <span class="muted">分</span>
+                </div>
+              </div>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);flex-wrap:wrap;">
+              <span class="muted">温和防风控节奏：前 2 次 35–55s，之后退避至 90–150s 随机抖动；全程复用同一持久化 request ID</span>
+              <button type="button" class="btn btn-primary" id="btn-sch-save-policy">保存定时策略</button>
+            </div>
+          </div>
+
+          <div class="tray">
+            <div class="tray-head">
+              <h2 class="tray-title" id="sch-form-title">新增抢卡时段</h2>
+              <button type="button" class="btn btn-xs" id="btn-sch-cancel-edit" hidden>取消编辑</button>
+            </div>
+            <div class="sch-form-row">
+              <div class="sch-field-grow">
+                <label class="field-label" for="sch-label">备注名称</label>
+                <input id="sch-label" class="input" placeholder="例如：早间蹲卡 / 夜间窗口" maxlength="40" />
+              </div>
+              <div>
+                <label class="field-label" for="sch-start">开始时间</label>
+                <input id="sch-start" type="time" class="input mono" value="08:30" />
+              </div>
+              <div>
+                <label class="field-label" for="sch-end">结束时间</label>
+                <input id="sch-end" type="time" class="input mono" value="10:00" />
+              </div>
+              <div>
+                <label class="field-label" for="sch-repeat">重复周期</label>
+                <select id="sch-repeat" class="input">
+                  <option value="daily">每天</option>
+                  <option value="workdays">工作日 (周一~五)</option>
+                  <option value="weekends">周末 (周六~日)</option>
+                  <option value="custom">自定义星期</option>
+                  <option value="once">仅单次</option>
+                </select>
+              </div>
+            </div>
+            <div id="sch-days-wrap" class="preset-chips" style="margin-top:8px;" hidden role="group" aria-label="自定义星期">
+              <button type="button" class="mini-chip active" data-sch-day="1">周一</button>
+              <button type="button" class="mini-chip active" data-sch-day="2">周二</button>
+              <button type="button" class="mini-chip active" data-sch-day="3">周三</button>
+              <button type="button" class="mini-chip active" data-sch-day="4">周四</button>
+              <button type="button" class="mini-chip active" data-sch-day="5">周五</button>
+              <button type="button" class="mini-chip" data-sch-day="6">周六</button>
+              <button type="button" class="mini-chip" data-sch-day="7">周日</button>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap;">
+              <label class="inline-check"><input type="checkbox" id="sch-stop-end" />到时段结束点若无请求自动退租</label>
+              <button type="button" class="btn btn-primary" id="btn-sch-add">添加时段</button>
+            </div>
+
+            <div class="table-wrap" style="margin-top:12px;">
+              <table>
+                <thead><tr><th>备注</th><th>抢卡窗口</th><th>周期</th><th>结束退租</th><th>当前状态</th><th>开关</th><th>操作</th></tr></thead>
+                <tbody id="sch-tbody"><tr><td colspan="7" class="muted">暂无定时时段，请在上方添加</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tray">
+            <div class="tray-head"><h2 class="tray-title">最近定时执行记录</h2></div>
+            <pre class="log-pre mono" id="sch-history" style="max-height:180px;">暂无定时执行记录</pre>
           </div>
         </div>
       </div>

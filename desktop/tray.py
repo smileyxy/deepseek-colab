@@ -34,7 +34,7 @@ def render_tray_icon(state='off', size=64):
 def format_tooltip(status_dict, balance=None, model_gen='1214'):
     st = (status_dict or {}).get('state', 'off')
     if str(st).startswith('ready'):
-        bal_txt = ('%.1f CU' % balance) if balance is not None else '-- CU'
+        bal_txt = ('%.2f CU' % balance) if balance is not None else '-- CU'
         if (status_dict or {}).get('idle_enabled') is False or float((status_dict or {}).get('idle_stop_min') or 0) <= 0:
             return 'DeepSeek %s | 运行中 (空闲退租已关) | %s' % (model_gen, bal_txt)
         idle_s = int((status_dict or {}).get('idle_s') or 0)
@@ -46,7 +46,7 @@ def format_tooltip(status_dict, balance=None, model_gen='1214'):
         return 'DeepSeek %s | 启动/排队中' % model_gen
     if st == 'stopping':
         return 'DeepSeek %s | 正在释放 G4' % model_gen
-    bal_txt = (' | %.1f CU' % balance) if balance is not None else ''
+    bal_txt = (' | %.2f CU' % balance) if balance is not None else ''
     return 'DeepSeek %s | 已释放 (0 CU)%s' % (model_gen, bal_txt)
 
 
@@ -94,6 +94,15 @@ class TrayController:
             except Exception:
                 pass
             self._stop_evt.wait(3.0)
+
+    def notify(self, title, message):
+        if self._icon is not None:
+            try:
+                self._icon.notify(str(message)[:240], str(title)[:60])
+                return True
+            except Exception:
+                return False
+        return False
 
     def stop(self):
         self._stop_evt.set()

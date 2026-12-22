@@ -50,7 +50,7 @@ class TestDesktopAndPowerGuard(unittest.TestCase):
         self.assertIn('0 CU', tip_off)
         tip_run = tray.format_tooltip({'state': 'ready', 'idle_s': 120, 'idle_stop_min': 10}, 182.4, '1214')
         self.assertIn('8:00', tip_run)
-        self.assertIn('182.4 CU', tip_run)
+        self.assertIn('182.40 CU', tip_run)
         if tray.HAS_TRAY:
             img = tray.render_tray_icon('ready', 32)
             self.assertEqual(img.size, (32, 32))

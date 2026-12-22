@@ -29,6 +29,13 @@
   var latestCreatedKeyId = null;
   var pendingConfirmAction = null;
   var agentModalCtx = { keyId: null, epMode: 'local', snipTab: 'cursor', snippets: {} };
+  var lastInputWasKeyboard = false;
+  var schPolicyDraft = { enabled: true, skip_remaining_today: true, prevent_system_sleep: true, auto_start_tunnel: false, warmup_hold_min: 30 };
+  var editingSlotId = null;
+  var lastScheduleState = null;
+
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Tab') lastInputWasKeyboard = true; }, true);
+  document.addEventListener('pointerdown', function () { lastInputWasKeyboard = false; }, true);
 
   function $(id) { return document.getElementById(id); }
 
@@ -177,7 +184,7 @@
     $('wd-vm-txt').textContent = ready ? '已武装' : (gState === 'starting' ? '待武装' : '待武装');
 
     var bal = st.balance;
-    $('kpi-bal').innerHTML = (bal != null ? Number(bal).toFixed(1) : '--') + ' <span class="kpi-unit">CU</span>';
+    $('kpi-bal').innerHTML = (bal != null ? Number(bal).toFixed(2) : '--') + ' <span class="kpi-unit">CU</span>';
     $('kpi-bal-sub').textContent = bal != null ? ('约剩余 ' + (bal / 8.9).toFixed(1) + ' 小时 G4') : '开机时自动读取余额';
     $('kpi-cu').innerHTML = (gpu.cu != null ? Number(gpu.cu).toFixed(2) : '0.00') + ' <span class="kpi-unit">CU</span>';
     $('kpi-ran').textContent = gpu.ran != null ? ('已运行 ' + mmss(gpu.ran) + ' · 8.9 CU/h') : '未运行 · 8.9 CU/h';
@@ -253,6 +260,161 @@
     if (orphans.length) {
       $('orphan-list').textContent = orphans.map(function (o) { return o.name; }).join(', ');
     }
+
+    // Schedule summary & live state
+    if (st.schedule) {
+      renderScheduleState(st.schedule);
+    }
+  }
+
+  var REPEAT_LABELS = { daily: '每天', workdays: '工作日', weekends: '周末', custom: '自定义', once: '仅单次' };
+  var DAY_SHORT = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' };
+
+  function syncSchPolicyUI() {
+    $('sw-sch-master').setAttribute('aria-checked', String(!!schPolicyDraft.enabled));
+    $('sw-sch-skip-today').setAttribute('aria-checked', String(!!schPolicyDraft.skip_remaining_today));
+    $('sw-sch-wake').setAttribute('aria-checked', String(!!schPolicyDraft.prevent_system_sleep));
+    $('sw-sch-tunnel').setAttribute('aria-checked', String(!!schPolicyDraft.auto_start_tunnel));
+    var wInp = $('inp-sch-warmup');
+    if (wInp && document.activeElement !== wInp) wInp.value = String(schPolicyDraft.warmup_hold_min || 30);
+  }
+
+  function renderScheduleState(sch) {
+    lastScheduleState = sch;
+    var nextW = sch.next_window;
+    var wdDot = $('wd-sch-dot');
+    var wdTxt = $('wd-sch-txt');
+    if (sch.armed && nextW) {
+      wdDot.className = 'dot ' + (nextW.active_now ? 'starting' : 'ready');
+      wdTxt.textContent = nextW.display_text;
+      $('sch-next-badge').textContent = nextW.display_text;
+      $('sch-next-badge').className = 'chip mono ' + (nextW.active_now ? 'warn' : 'ok');
+    } else if (sch.daily_locked_today) {
+      wdDot.className = 'dot ready';
+      wdTxt.textContent = '今日已达标跳过后续';
+      $('sch-next-badge').textContent = '今日已达标（次日恢复）';
+      $('sch-next-badge').className = 'chip ok mono';
+    } else {
+      wdDot.className = 'dot';
+      wdTxt.textContent = sch.enabled ? '未设置时段' : '已停用';
+      $('sch-next-badge').textContent = sch.enabled ? '暂无启用时段' : '总开关已关闭';
+      $('sch-next-badge').className = 'chip mono';
+    }
+    $('btn-sch-reset').hidden = !sch.daily_locked_today;
+
+    var slots = sch.slots || [];
+    var tb = $('sch-tbody');
+    if (!slots.length) {
+      tb.innerHTML = '<tr><td colspan="7" class="muted">暂无定时时段，请在上方添加</td></tr>';
+    } else {
+      tb.innerHTML = slots.map(function (s) {
+        var rep = REPEAT_LABELS[s.repeat] || s.repeat;
+        if (s.repeat === 'custom' && s.days && s.days.length) {
+          rep = '周' + s.days.map(function (d) { return DAY_SHORT[d] || d; }).join('/');
+        }
+        var cs = s.computed_status || '等待时段';
+        var chipCls = cs.indexOf('正在') >= 0 ? 'warn' : (cs.indexOf('已抢到') >= 0 ? 'ok' : '');
+        return '<tr><td><strong>' + esc(s.label) + '</strong></td>' +
+          '<td class="mono">' + esc(s.start_time + ' – ' + s.end_time) + '</td>' +
+          '<td>' + esc(rep) + '</td>' +
+          '<td>' + (s.stop_at_end ? '自动退租' : '保留预热') + '</td>' +
+          '<td><span class="chip ' + chipCls + '">' + esc(cs) + '</span></td>' +
+          '<td><button type="button" class="switch" role="switch" aria-checked="' + (s.enabled ? 'true' : 'false') + '" aria-label="切换时段 ' + esc(s.label) + '" data-sch-tog="' + esc(s.id) + '"></button></td>' +
+          '<td><div class="row-actions">' +
+            '<button type="button" class="btn btn-xs" data-sch-edit="' + esc(s.id) + '">编辑</button>' +
+            '<button type="button" class="btn btn-xs btn-danger" data-sch-del="' + esc(s.id) + '" data-label="' + esc(s.label) + '">删除</button>' +
+          '</div></td></tr>';
+      }).join('');
+
+      document.querySelectorAll('[data-sch-tog]').forEach(function (el) {
+        el.addEventListener('click', async function () {
+          var sid = el.getAttribute('data-sch-tog');
+          var found = (lastScheduleState.slots || []).find(function (it) { return it.id === sid; });
+          if (!found) return;
+          el.disabled = true;
+          try {
+            var res = await api('/api/admin/schedules/slot', {
+              method: 'POST',
+              body: JSON.stringify(Object.assign({}, found, { enabled: !found.enabled }))
+            });
+            renderScheduleState(res.schedule);
+            showToast(found.enabled ? '已停用该时段' : '已启用该时段');
+          } catch (err) {
+            showToast('操作失败：' + err.message);
+          } finally {
+            el.disabled = false;
+          }
+        });
+      });
+      document.querySelectorAll('[data-sch-edit]').forEach(function (el) {
+        el.addEventListener('click', function () {
+          var sid = el.getAttribute('data-sch-edit');
+          var found = (lastScheduleState.slots || []).find(function (it) { return it.id === sid; });
+          if (!found) return;
+          editingSlotId = sid;
+          $('sch-form-title').textContent = '编辑抢卡时段：' + found.label;
+          $('btn-sch-add').textContent = '保存修改';
+          $('btn-sch-cancel-edit').hidden = false;
+          $('sch-label').value = found.label || '';
+          $('sch-start').value = found.start_time || '08:30';
+          $('sch-end').value = found.end_time || '10:00';
+          $('sch-repeat').value = found.repeat || 'daily';
+          $('sch-stop-end').checked = !!found.stop_at_end;
+          $('sch-days-wrap').hidden = found.repeat !== 'custom';
+          var dSet = {};
+          (found.days || []).forEach(function (d) { dSet[String(d)] = true; });
+          document.querySelectorAll('[data-sch-day]').forEach(function (db) {
+            db.classList.toggle('active', !!dSet[db.getAttribute('data-sch-day')]);
+          });
+        });
+      });
+      document.querySelectorAll('[data-sch-del]').forEach(function (el) {
+        el.addEventListener('click', function () {
+          var sid = el.getAttribute('data-sch-del');
+          var lbl = el.getAttribute('data-label') || sid;
+          openConfirmDialog('删除定时时段「' + lbl + '」', '删除后该时段将不再自动抢卡，确定继续？', '确认删除', async function (okBtn) {
+            okBtn.disabled = true; okBtn.textContent = '删除中…';
+            try {
+              var res = await api('/api/admin/schedules/slot/' + encodeURIComponent(sid), { method: 'DELETE' });
+              $('confirm-modal').hidden = true;
+              renderScheduleState(res.schedule);
+              showToast('已删除时段：' + lbl);
+            } catch (err) {
+              okBtn.disabled = false; okBtn.textContent = '确认删除';
+              showToast('删除失败：' + err.message);
+            }
+          });
+        });
+      });
+    }
+
+    var hist = sch.history || [];
+    $('sch-history').textContent = hist.length
+      ? hist.map(function (h) { return h.at + ' [' + h.label + '] ' + h.message; }).join('\n')
+      : '暂无定时执行记录';
+  }
+
+  async function loadSchedules() {
+    try {
+      var sch = await api('/api/admin/schedules');
+      schPolicyDraft = {
+        enabled: sch.enabled !== false,
+        skip_remaining_today: sch.skip_remaining_today !== false,
+        prevent_system_sleep: sch.prevent_system_sleep !== false,
+        auto_start_tunnel: !!sch.auto_start_tunnel,
+        warmup_hold_min: Number(sch.warmup_hold_min || 30)
+      };
+      syncSchPolicyUI();
+      renderScheduleState(sch);
+    } catch (_) {}
+  }
+
+  function clearSchEditForm() {
+    editingSlotId = null;
+    $('sch-form-title').textContent = '新增抢卡时段';
+    $('btn-sch-add').textContent = '添加时段';
+    $('btn-sch-cancel-edit').hidden = true;
+    $('sch-label').value = '';
   }
 
   async function loadInitialData() {
@@ -276,6 +438,7 @@
     renderState(st);
     startEvents();
     loadKeys();
+    loadSchedules();
     loadLedger();
     loadLogs();
   }
@@ -575,6 +738,14 @@
     if (token) csrfToken = token;
     $('login-screen').hidden = true;
     $('app-root').hidden = false;
+    // Prevent WebView2 initial auto-focus ring on the first nav button when opening via mouse/auto-unlock
+    var clearNavFocus = function () {
+      if (!lastInputWasKeyboard && document.activeElement && document.activeElement.classList && document.activeElement.classList.contains('nav-btn')) {
+        document.activeElement.blur();
+      }
+    };
+    clearNavFocus();
+    if (window.requestAnimationFrame) requestAnimationFrame(clearNavFocus);
     loadInitialData();
   }
 
@@ -591,12 +762,28 @@
   }
 
   window.__DS_AUTO_UNLOCK__ = function (token) { unlockUI(token); };
-  window.__DS_SHOW_CLOSE_DIALOG__ = function () {
+  window.__DS_SHOW_CLOSE_DIALOG__ = function (mode) {
     $('close-busy-box').hidden = true;
-    $('close-remember-wrap').hidden = false;
     ['btn-close-cancel', 'btn-close-tray', 'btn-close-keep-exit', 'btn-close-stop'].forEach(function (id) {
       $(id).disabled = false;
     });
+    if (mode === 'schedule') {
+      $('close-title').textContent = '存在启用中的定时抢卡计划';
+      $('close-desc').textContent = '彻底退出后后台定时抢卡将暂停触发；收起到系统托盘可在预设时段自动排队抢卡。';
+      $('close-remember-wrap').hidden = true;
+      $('btn-close-tray').textContent = '收起到托盘保持待命';
+      $('btn-close-keep-exit').textContent = '彻底退出（暂停定时）';
+      $('btn-close-keep-exit').hidden = false;
+      $('btn-close-stop').hidden = true;
+    } else {
+      $('close-title').textContent = 'G4 GPU 正在运行或启动中';
+      $('close-desc').textContent = '请选择退出方式。选择「保留云端 G4 仅退出」后，下次打开控制台会自动重新发现并接管；若断连超时 15 分钟，云端死人开关仍会兜底释放。';
+      $('close-remember-wrap').hidden = false;
+      $('btn-close-tray').textContent = '收起到托盘';
+      $('btn-close-keep-exit').textContent = '保留云端 G4 仅退出';
+      $('btn-close-keep-exit').hidden = false;
+      $('btn-close-stop').hidden = false;
+    }
     $('close-modal').hidden = false;
   };
   window.__DS_SHOW_CLOSE_BUSY__ = function (mode) { setCloseModalBusy(mode || 'stop_exit'); };
@@ -630,9 +817,75 @@
       btn.classList.add('active');
       $('tab-' + tab).classList.add('active');
       if (tab === 'keys') loadKeys();
+      if (tab === 'schedule') loadSchedules();
       if (tab === 'ledger') loadLedger();
       if (tab === 'logs') loadLogs();
     });
+  });
+
+  // Schedule tab events
+  [['sw-sch-master', 'enabled'], ['sw-sch-skip-today', 'skip_remaining_today'], ['sw-sch-wake', 'prevent_system_sleep'], ['sw-sch-tunnel', 'auto_start_tunnel']].forEach(function (pair) {
+    $(pair[0]).addEventListener('click', function () { schPolicyDraft[pair[1]] = !schPolicyDraft[pair[1]]; syncSchPolicyUI(); });
+  });
+  $('inp-sch-warmup').addEventListener('change', function () {
+    var v = Math.max(5, Math.min(240, Math.round(Number(this.value || 30))));
+    schPolicyDraft.warmup_hold_min = v; this.value = String(v);
+  });
+  $('btn-sch-save-policy').addEventListener('click', async function () {
+    var btn = this; var oldTxt = btn.textContent;
+    btn.disabled = true; btn.textContent = '保存中…';
+    schPolicyDraft.warmup_hold_min = Math.max(5, Math.min(240, Math.round(Number($('inp-sch-warmup').value || 30))));
+    try {
+      var res = await api('/api/admin/schedules/policy', { method: 'POST', body: JSON.stringify(schPolicyDraft) });
+      renderScheduleState(res.schedule);
+      showToast('定时策略已保存');
+    } catch (err) {
+      showToast('保存失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
+  });
+  $('btn-sch-reset').addEventListener('click', async function () {
+    try {
+      var res = await api('/api/admin/schedules/reset-today', { method: 'POST', body: '{}' });
+      renderScheduleState(res.schedule);
+      showToast('已重置今日达标锁');
+    } catch (err) { showToast('重置失败：' + err.message); }
+  });
+  $('sch-repeat').addEventListener('change', function () {
+    $('sch-days-wrap').hidden = this.value !== 'custom';
+  });
+  document.querySelectorAll('[data-sch-day]').forEach(function (btn) {
+    btn.addEventListener('click', function () { btn.classList.toggle('active'); });
+  });
+  $('btn-sch-cancel-edit').addEventListener('click', clearSchEditForm);
+  $('btn-sch-add').addEventListener('click', async function () {
+    var btn = this; var oldTxt = btn.textContent;
+    btn.disabled = true; btn.textContent = editingSlotId ? '保存中…' : '添加中…';
+    var days = [];
+    document.querySelectorAll('[data-sch-day].active').forEach(function (el) {
+      days.push(Number(el.getAttribute('data-sch-day')));
+    });
+    var payload = {
+      id: editingSlotId || '',
+      label: $('sch-label').value.trim() || '定时抢卡',
+      start_time: $('sch-start').value || '08:30',
+      end_time: $('sch-end').value || '10:00',
+      repeat: $('sch-repeat').value || 'daily',
+      days: days,
+      stop_at_end: $('sch-stop-end').checked,
+      enabled: true
+    };
+    try {
+      var res = await api('/api/admin/schedules/slot', { method: 'POST', body: JSON.stringify(payload) });
+      renderScheduleState(res.schedule);
+      clearSchEditForm();
+      showToast('定时时段已保存');
+    } catch (err) {
+      showToast('保存失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
   });
 
   document.querySelectorAll('[data-gen]').forEach(function (el) {

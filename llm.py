@@ -21,6 +21,7 @@ from core import gateway as admin_gw
 from core import headless_keyring
 from core import ledger as ledger_mod
 from core import power_guard
+from core import scheduler as scheduler_mod
 from core import tunnel as tunnel_mod
 from core import watchdog as wd_mod
 
@@ -231,6 +232,7 @@ _cache = {}
 AUTH = None
 LEDGER = None
 TUNNEL = None
+SCHEDULER = None
 ACTIVE_MGR = [None]
 
 
@@ -263,6 +265,40 @@ def get_tunnel():
             log_fn=lambda m: log(m, echo=False),
         )
     return TUNNEL
+
+
+def get_scheduler(mgr=None, on_notify=None, on_auto_tunnel=None):
+    global SCHEDULER
+    if SCHEDULER is None:
+        def _default_auto_tunnel():
+            if mgr is None:
+                return
+            try:
+                tm = get_tunnel()
+                if tm.status().get('running'):
+                    return
+                if tm.load_config()['mode'] == 'vm' and mgr.ready():
+                    tm.start_vm(vmx)
+                else:
+                    tm.start_gateway(local_port=PORT)
+            except Exception as exc:
+                log('scheduler auto-tunnel warning: %r' % exc, echo=False)
+
+        SCHEDULER = scheduler_mod.ScheduleManager(
+            STATE,
+            mgr=mgr or Manager(),
+            on_notify=on_notify,
+            on_auto_tunnel=on_auto_tunnel or _default_auto_tunnel,
+            log_fn=lambda m: log(m, echo=False),
+        )
+    else:
+        if mgr is not None:
+            SCHEDULER.mgr = mgr
+        if on_notify is not None:
+            SCHEDULER.on_notify = on_notify
+        if on_auto_tunnel is not None:
+            SCHEDULER.on_auto_tunnel = on_auto_tunnel
+    return SCHEDULER
 
 
 def init_console():
@@ -614,8 +650,10 @@ def push_vm_watchdog_overrides_async(mgr=None):
     """Push live idle_min / max_hours changes to a running Colab VM's vm_watchdog.py."""
     if mgr is None or mgr.state != 'ready' or os.environ.get('LLM_COLAB'):
         return False
+    em = effective_idle_min()
+    vm_idle = 0.0 if em <= 0 else round(mgr._effective_idle_limit_s() / 60.0, 2)
     payload = json.dumps({
-        'idle_min': effective_idle_min(),
+        'idle_min': vm_idle,
         'max_hours': float(MAX_HOURS),
         'updated_at': time.time(),
     })
@@ -862,6 +900,8 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None):
         s['stopping'] = True
         save_session(s)
     else:
+        if was_allocated:
+            g4_allocator.clear_persisted_nbh(os.path.join(STATE, 'allocator_nbh.json'))
         cleanup_local(s)
     return still
 
@@ -1062,6 +1102,12 @@ class Manager:
         self.sess, self.closing, self.last_retry = None, False, 0.0
         self.tlock, self.no_tunnel, self.last_stop = threading.Lock(), False, None
         self._no_wait = False
+        self._backoff_profile = 'standard'
+        self._queue_timeout_override_s = None
+        self._pending_warmup_min = 0.0
+        self.scheduled_hold_until = 0.0
+        self.scheduled_first_req_seen = False
+        self.ready_ts = 0.0
 
     def ready(self):
         return self.state == 'ready' and self.tunnel_ok
@@ -1074,10 +1120,17 @@ class Manager:
         return False
 
     def leave(self, served=1):
+        drop_hold = False
         with self.cond:
             self.active -= 1
             self.served += served
             self.last_activity = time.time()
+            if served > 0 and self.scheduled_hold_until > 0 and not self.scheduled_first_req_seen:
+                self.scheduled_first_req_seen = True
+                self.scheduled_hold_until = 0.0
+                drop_hold = True
+        if drop_hold:
+            push_vm_watchdog_overrides_async(self)
 
     def extend_idle(self, minutes_add):
         with self.cond:
@@ -1088,7 +1141,10 @@ class Manager:
         em = effective_idle_min()
         if em <= 0:
             return 0.0
-        return em * 60.0 + self.extra_idle_s
+        base_s = em * 60.0 + self.extra_idle_s
+        if self.scheduled_hold_until > 0 and not self.scheduled_first_req_seen and self.ready_ts > 0:
+            return max(base_s, self.scheduled_hold_until - self.ready_ts)
+        return base_s
 
     def acquire(self, on_tick=None, every=KEEPALIVE_S):
         t0 = time.time()
@@ -1105,6 +1161,9 @@ class Manager:
                 if self.state == 'off':
                     if self.closing:
                         return 'proxy is shutting down'
+                    self._backoff_profile = 'standard'
+                    self._queue_timeout_override_s = None
+                    self._pending_warmup_min = 0.0
                     self._begin(True)
                 if self.state == 'starting':
                     mine = self.attempt
@@ -1164,6 +1223,20 @@ class Manager:
         with self.cond:
             if self.state == 'off' and not self.closing:
                 self._no_wait = bool(no_wait)
+                self._backoff_profile = 'standard'
+                self._queue_timeout_override_s = None
+                self._pending_warmup_min = 0.0
+                self._begin(True)
+                return True
+        return False
+
+    def start_scheduled(self, queue_timeout_s, backoff_profile='gentle', warmup_hold_min=30, slot_label=''):
+        with self.cond:
+            if self.state == 'off' and not self.closing:
+                self._no_wait = False
+                self._backoff_profile = str(backoff_profile or 'gentle')
+                self._queue_timeout_override_s = max(60.0, float(queue_timeout_s))
+                self._pending_warmup_min = max(0.0, float(warmup_hold_min or 0))
                 self._begin(True)
                 return True
         return False
@@ -1187,22 +1260,37 @@ class Manager:
             ok, err = False, str(e)
         except Exception as e:
             ok, err = False, 'internal error: %r' % e
+        push_hold = False
         with self.cond:
             if ok and not self.stop_reason:
-                self.state, self.tunnel_ok, self.last_activity, self.queue_status = 'ready', True, time.time(), ''
-                self.last_heartbeat = time.time()
+                now_ts = time.time()
+                self.state, self.tunnel_ok, self.last_activity, self.queue_status = 'ready', True, now_ts, ''
+                self.last_heartbeat = now_ts
+                self.ready_ts = now_ts
+                if self._pending_warmup_min > 0:
+                    self.scheduled_hold_until = now_ts + self._pending_warmup_min * 60.0
+                    self.scheduled_first_req_seen = False
+                    push_hold = True
+                else:
+                    self.scheduled_hold_until = 0.0
+                    self.scheduled_first_req_seen = False
                 self.cond.notify_all()
-                return
-            if ok:
-                err = 'start cancelled (%s)' % self.stop_reason
-            if err is None:
-                self.state = 'off'
+            else:
+                if ok:
+                    err = 'start cancelled (%s)' % self.stop_reason
+                if err is None:
+                    self.state = 'off'
+                    self.cond.notify_all()
+                    return
+                self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
+                self.state = 'stopping'
+                self.queue_status = ''
                 self.cond.notify_all()
-                return
-            self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
-            self.state = 'stopping'
-            self.queue_status = ''
-            self.cond.notify_all()
+                push_hold = None
+        if push_hold is not None:
+            if push_hold:
+                push_vm_watchdog_overrides_async(self)
+            return
         log('start failed: ' + err)
         self._stop('start failed')
 
@@ -1236,6 +1324,12 @@ class Manager:
             log('stop failed: %r' % e)
         with self.cond:
             self.state, self.tunnel_ok, self.sess, self.extra_idle_s = 'off', False, None, 0.0
+            self.scheduled_hold_until = 0.0
+            self.scheduled_first_req_seen = False
+            self.ready_ts = 0.0
+            self._pending_warmup_min = 0.0
+            self._backoff_profile = 'standard'
+            self._queue_timeout_override_s = None
             self.cond.notify_all()
 
     def _stage(self, s, key, t0):
@@ -1283,7 +1377,9 @@ class Manager:
 
     def _allocate_g4(self, bal):
         no_wait = self._no_wait or os.environ.get('LLM_NO_WAIT') == '1'
-        queue_s = float(QUEUE_TIMEOUT_MIN) * 60.0
+        queue_s = float(self._queue_timeout_override_s if self._queue_timeout_override_s is not None else float(QUEUE_TIMEOUT_MIN) * 60.0)
+        bp = self._backoff_profile or 'standard'
+        nbh_path = os.path.join(STATE, 'allocator_nbh.json')
         # When running against real google-colab-cli (no LLM_COLAB test override), use idempotent allocator
         if not os.environ.get('LLM_COLAB'):
             blocked = g4_allocator.find_inaccessible_colab_locks()
@@ -1299,6 +1395,7 @@ class Manager:
                         queue_timeout_s=queue_s, no_wait=no_wait, colab_exe=colab_exe,
                         cancel_event=self.cancel_event, log_fn=log,
                         status_fn=lambda msg: setattr(self, 'queue_status', msg),
+                        backoff_profile=bp, nbh_file=nbh_path,
                     )
                     self.queue_status = ''
                     return res
@@ -1313,6 +1410,7 @@ class Manager:
                 cancel_event=self.cancel_event, log_fn=log,
                 status_fn=lambda msg: setattr(self, 'queue_status', msg),
                 max_attempts_override=2 if os.environ.get('LLM_COLAB') else None,
+                backoff_profile=bp,
             )
             self.queue_status = ''
             return res
@@ -1837,6 +1935,7 @@ class Handler(BaseHTTPRequestHandler):
             'auth': get_auth(),
             'ledger': get_ledger(),
             'tunnel': get_tunnel(),
+            'scheduler': getattr(self.server, 'scheduler', None) or get_scheduler(mgr),
             'state_dir': STATE,
             'host': HOST,
             'port': getattr(self.server, 'server_port', PORT),
@@ -2108,6 +2207,8 @@ def serve(detached=False):
     srv.mgr = Manager()
     ACTIVE_MGR[0] = srv.mgr
     srv.desktop_mode = False
+    srv.scheduler = get_scheduler(srv.mgr)
+    srv.scheduler.start()
     for sig in ('SIGTERM', 'SIGBREAK', 'SIGHUP'):
         if hasattr(signal, sig):
             signal.signal(getattr(signal, sig), _interrupt)
@@ -2126,6 +2227,7 @@ def serve(detached=False):
     except KeyboardInterrupt:
         log('serve: interrupted')
     finally:
+        srv.scheduler.stop()
         pg.stop()
         srv.server_close()
         try:

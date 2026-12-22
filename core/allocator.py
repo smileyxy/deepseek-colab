@@ -90,8 +90,74 @@ def _safe_unassign(client, endpoints, log_fn):
             log_fn('allocator warn: unassign %s failed: %r' % (ep, exc))
 
 
-def jitter_delay(attempt, base_schedule=(20.0, 30.0, 45.0), retry_after=None, rng=random.uniform):
+def _write_nbh_file(nbh_file, session, u):
+    parent = os.path.dirname(os.path.abspath(nbh_file))
+    os.makedirs(parent, exist_ok=True)
+    tmp = '%s.%d.tmp' % (nbh_file, os.getpid())
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)
+    fd = os.open(tmp, flags, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(json.dumps({'session': session, 'nbh': str(u), 'updated_at': time.time()}).encode('utf-8'))
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, nbh_file)
+
+
+def load_or_create_nbh(nbh_file, session):
+    """Return persisted notebook_hash UUID for `session` so retries reuse one stable request ID."""
+    if nbh_file and os.path.isfile(nbh_file):
+        try:
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get('session') == session and data.get('nbh'):
+                return uuid.UUID(str(data['nbh']))
+        except (OSError, ValueError, TypeError):
+            pass
+    u = uuid.uuid4()
+    if nbh_file:
+        try:
+            _write_nbh_file(nbh_file, session, u)
+        except OSError:
+            pass
+    return u
+
+
+def rotate_nbh(nbh_file, session):
+    """Mint and persist a fresh notebook_hash ONLY after an explicit downgrade unassign."""
+    u = uuid.uuid4()
+    if nbh_file:
+        try:
+            _write_nbh_file(nbh_file, session, u)
+        except OSError:
+            pass
+    return u
+
+
+def clear_persisted_nbh(nbh_file_or_dir):
+    """Remove persisted notebook_hash once a real allocated VM is confirmed stopped."""
+    if not nbh_file_or_dir:
+        return
+    path = os.path.join(nbh_file_or_dir, 'allocator_nbh.json') if os.path.isdir(nbh_file_or_dir) else nbh_file_or_dir
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def jitter_delay(attempt, base_schedule=(20.0, 30.0, 45.0), retry_after=None, rng=random.uniform, backoff_profile='standard'):
     """Decorrelated jitter backoff obeying optional Retry-After header."""
+    if backoff_profile == 'gentle':
+        delay = (45.0 + rng(-10.0, 10.0)) if attempt <= 2 else (120.0 + rng(-30.0, 30.0))
+        if retry_after is not None:
+            try:
+                ra = float(retry_after)
+                if ra > 0:
+                    delay = max(delay, min(300.0, ra + rng(0.0, 3.0)))
+            except (TypeError, ValueError):
+                pass
+        return max(30.0, delay)
     if retry_after is not None:
         try:
             ra = float(retry_after)
@@ -125,6 +191,8 @@ def grab_with_client(
     log_fn=None,
     status_fn=None,
     rng=random.uniform,
+    backoff_profile='standard',
+    nbh_file=None,
     # Injectable class overrides for clean offline unit tests
     exc_too_many=None,
     exc_request=None,
@@ -216,11 +284,18 @@ def grab_with_client(
             code=3,
         )
 
+    for a in assignments:
+        if _acc_value(a) == gpu:
+            raise AllocationError(
+                'account already has an active %s instance (%s); skipping duplicate assign' % (gpu, getattr(a, 'endpoint', '?')),
+                code=4,
+            )
+
     shape = resolve_shape_fn(target_acc, high_mem=False)
     start_t = clock_fn()
     deadline = start_t + (0.0 if no_wait else max(0.0, float(queue_timeout_s)))
     attempt = 0
-    nbh = uuid.uuid4()
+    nbh = load_or_create_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
     nbh_history = []
     recovered_ep = None
 
@@ -244,6 +319,33 @@ def grab_with_client(
                 _sweep_leaked()
                 raise AllocationError('allocation cancelled', code=130)
             attempt += 1
+            if attempt >= 2:
+                try:
+                    ls2, ca2 = state_obj.sync_sessions()
+                    if session in ls2:
+                        ex2 = ls2[session]
+                        live2 = {x.endpoint: x for x in ca2}.get(getattr(ex2, 'endpoint', ''))
+                        if _acc_value(live2 or ex2) == gpu:
+                            log('allocator: pre-retry check adopted live %s session [%s]' % (gpu, session))
+                            return {
+                                'ok': True,
+                                'adopted': True,
+                                'endpoint': getattr(ex2, 'endpoint', ''),
+                                'balance': balance,
+                                'vram_info': gpu,
+                                'attempts': attempt - 1,
+                                'nbh_history': nbh_history,
+                            }
+                    for a in ca2:
+                        if _acc_value(a) == gpu:
+                            raise AllocationError(
+                                'account already has an active %s instance (%s); skipping duplicate assign' % (gpu, getattr(a, 'endpoint', '?')),
+                                code=4,
+                            )
+                except AllocationError:
+                    raise
+                except Exception as exc:
+                    log('allocator warn: pre-retry sync skipped (%r)' % exc)
             nbh_history.append(str(nbh))
             res = None
             on_status('requesting %s (attempt #%d, waited %ds)' % (gpu, attempt, int(clock_fn() - start_t)))
@@ -266,7 +368,7 @@ def grab_with_client(
                     else:
                         log('allocator: 412 race returned %s, unassigning immediately' % _acc_value(picked))
                         _safe_unassign(state_obj.client, {picked.endpoint}, log)
-                        nbh = uuid.uuid4()
+                        nbh = rotate_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
                 else:
                     blocking = [
                         a for a in cur_list
@@ -280,10 +382,9 @@ def grab_with_client(
                         )
                     if no_wait or clock_fn() >= deadline:
                         raise AllocationError('no %s free (HTTP 412 stockout) after %ds' % (gpu, int(clock_fn() - start_t)), code=5)
-                    delay = jitter_delay(attempt, rng=rng)
-                    on_status('%s temporarily out of stock, retrying in %.0fs (attempt #%d)' % (gpu, delay, attempt))
-                    log('allocator: %s 412 stockout, retry in %.0fs' % (gpu, delay))
-                    nbh = uuid.uuid4()  # Clean 412 refusal with 0 new endpoints -> fresh UUID next try
+                    delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile)
+                    on_status('%s temporarily out of stock, keeping id %s, retrying in %.0fs (attempt #%d)' % (gpu, nbh.hex[:8], delay, attempt))
+                    log('allocator: %s 412 stockout, preserving nbh=%s, retry in %.0fs' % (gpu, nbh.hex[:8], delay))
                     sleep_fn(delay)
                     continue
             except exc_request as exc:
@@ -294,7 +395,7 @@ def grab_with_client(
                     if no_wait or clock_fn() >= deadline:
                         raise AllocationError('Colab returned HTTP %s until timeout' % code, code=7)
                     # KEEP identical nbh across uncertain 429/5xx to prevent zombie double allocation!
-                    delay = jitter_delay(attempt, retry_after=_extract_retry_after(exc), rng=rng)
+                    delay = jitter_delay(attempt, retry_after=_extract_retry_after(exc), rng=rng, backoff_profile=backoff_profile)
                     on_status('Colab HTTP %s, keeping request id %s, retry in %.0fs' % (code, nbh.hex[:8], delay))
                     log('allocator: HTTP %s, preserving nbh=%s, retry in %.0fs' % (code, nbh.hex[:8], delay))
                     sleep_fn(delay)
@@ -304,7 +405,7 @@ def grab_with_client(
                 if no_wait or clock_fn() >= deadline:
                     raise AllocationError('allocation network error after timeout: %s' % exc, code=8)
                 # KEEP identical nbh across timeout/drop so server can return silently created VM!
-                delay = jitter_delay(attempt, rng=rng)
+                delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile)
                 on_status('network timeout, keeping request id %s, retry in %.0fs' % (nbh.hex[:8], delay))
                 log('allocator: timeout (%r), preserving nbh=%s, retry in %.0fs' % (exc, nbh.hex[:8], delay))
                 sleep_fn(delay)
@@ -327,10 +428,10 @@ def grab_with_client(
             if assigned_acc and assigned_acc != gpu:
                 log('allocator: downgrade detected (%s != %s), unassigning %s immediately' % (assigned_acc, gpu, assigned_ep))
                 _safe_unassign(state_obj.client, {assigned_ep}, log)
-                nbh = uuid.uuid4()
+                nbh = rotate_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
                 if no_wait or clock_fn() >= deadline:
                     raise AllocationError('received downgraded GPU %s instead of %s' % (assigned_acc, gpu), code=9)
-                sleep_fn(jitter_delay(attempt, rng=rng))
+                sleep_fn(jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile))
                 continue
 
             # Persist SessionState matching google-colab-cli schema
@@ -371,10 +472,10 @@ def grab_with_client(
                         state_obj.store.remove(session)
                     except Exception:
                         pass
-                    nbh = uuid.uuid4()
+                    nbh = rotate_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
                     if no_wait or clock_fn() >= deadline:
                         raise AllocationError('GPU hardware verification failed: %s' % vram_info, code=10)
-                    sleep_fn(jitter_delay(attempt, rng=rng))
+                    sleep_fn(jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile))
                     continue
 
             log('allocator: %s ready (%s, endpoint=%s)' % (gpu, vram_info, assigned_ep))
@@ -404,6 +505,7 @@ def allocate_via_cli_fallback(
     log_fn=None,
     status_fn=None,
     max_attempts_override=None,
+    backoff_profile='standard',
 ):
     """Fallback queue allocator driving `colab new -s NAME --gpu G4` (used when LLM_COLAB is mocked)."""
     log = log_fn or (lambda msg: None)
@@ -429,7 +531,7 @@ def allocate_via_cli_fallback(
                 'no %s GPU from Colab (none free, or plan has no compute units for it): %s' % (gpu, last_out[-200:]),
                 code=5,
             )
-        delay = jitter_delay(attempt)
+        delay = jitter_delay(attempt, backoff_profile=backoff_profile)
         on_status('%s temporarily unavailable, retrying in %.0fs' % (gpu, delay))
         sleep_fn(delay)
 
@@ -445,6 +547,8 @@ def run_allocator_subprocess(
     cancel_event=None,
     log_fn=None,
     status_fn=None,
+    backoff_profile='standard',
+    nbh_file=None,
 ):
     """Run grab_with_client inside google-colab-cli's Python interpreter with live streamed logs & cancel support."""
     log = log_fn or (lambda msg: None)
@@ -477,7 +581,7 @@ def run_allocator_subprocess(
         'except Exception:\n'
         '    print("ALLOC_BASELINE=[]", flush=True)\n'
         'try:\n'
-        '    res = grab_with_client(session=%r, state_obj=state_obj, gpu=%r, min_balance=%r, queue_timeout_s=%r, no_wait=%r, verify_vram_fn=verify_vram, log_fn=lambda m: _emit("ALLOC_LOG=", m), status_fn=lambda m: _emit("ALLOC_STATUS=", m))\n'
+        '    res = grab_with_client(session=%r, state_obj=state_obj, gpu=%r, min_balance=%r, queue_timeout_s=%r, no_wait=%r, verify_vram_fn=verify_vram, backoff_profile=%r, nbh_file=%r, log_fn=lambda m: _emit("ALLOC_LOG=", m), status_fn=lambda m: _emit("ALLOC_STATUS=", m))\n'
         '    print("ALLOC_JSON=" + json.dumps(res), flush=True)\n'
         'except AllocationError as e:\n'
         '    print("ALLOC_ERR=" + json.dumps({"message": str(e), "code": e.code}), flush=True)\n'
@@ -486,7 +590,7 @@ def run_allocator_subprocess(
         '    import traceback; traceback.print_exc()\n'
         '    print("ALLOC_ERR=" + json.dumps({"message": repr(e), "code": 1}), flush=True)\n'
         '    sys.exit(1)\n'
-    ) % (repo_root, colab_exe or shutil.which('colab') or 'colab', session, gpu, float(min_balance), float(queue_timeout_s), bool(no_wait))
+    ) % (repo_root, colab_exe or shutil.which('colab') or 'colab', session, gpu, float(min_balance), float(queue_timeout_s), bool(no_wait), str(backoff_profile or 'standard'), nbh_file)
     sub_env = dict(
         os.environ,
         COLAB_CLI_ASSIGN_RETRIES='0',
