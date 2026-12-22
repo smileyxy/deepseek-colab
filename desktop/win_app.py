@@ -20,6 +20,82 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 MUTEX_NAME = 'Local\\DeepSeekColabDesktopMutex_v1'
+APP_AUMID = 'DeepSeekColab.Desktop.Console.v1'
+APP_TITLE = 'DeepSeek-Colab 控制台'
+ICON_PATH = os.path.join(ROOT, 'desktop', 'assets', 'app.ico')
+
+
+def _set_windows_app_id(aumid=APP_AUMID):
+    """Give the desktop window its own taskbar identity instead of grouping under pythonw.exe."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        shell32 = ctypes.windll.shell32
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [ctypes.c_wchar_p]
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        return shell32.SetCurrentProcessExplicitAppUserModelID(aumid) == 0
+    except Exception:
+        return False
+
+
+def _ensure_icon_file(path=ICON_PATH):
+    if os.path.isfile(path):
+        return path
+    try:
+        from desktop import icon_gen
+        return icon_gen.generate_ico(path)
+    except Exception:
+        return None
+
+
+def _apply_win32_window_icon(win, icon_path, title=APP_TITLE, hold_list=None):
+    """Load native-DPI small/big HICON handles and bind them via WM_SETICON on 64-bit Windows."""
+    if os.name != 'nt' or not icon_path or not os.path.isfile(icon_path):
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        hwnd = None
+        try:
+            native = getattr(win, 'native', None)
+            if native is not None and getattr(native, 'Handle', None) is not None:
+                hwnd = int(native.Handle.ToInt64())
+        except Exception:
+            hwnd = None
+        if not hwnd:
+            hwnd = user32.FindWindowW(None, title)
+        if not hwnd:
+            return False
+
+        cx_sm = max(16, user32.GetSystemMetrics(49))  # SM_CXSMICON
+        cy_sm = max(16, user32.GetSystemMetrics(50))  # SM_CYSMICON
+        cx_bg = max(32, user32.GetSystemMetrics(11))  # SM_CXICON
+        cy_bg = max(32, user32.GetSystemMetrics(12))  # SM_CYICON
+        h_sm = user32.LoadImageW(None, icon_path, 1, cx_sm, cy_sm, 0x0010)  # IMAGE_ICON, LR_LOADFROMFILE
+        h_bg = user32.LoadImageW(None, icon_path, 1, cx_bg, cy_bg, 0x0010)
+        if h_sm:
+            user32.SendMessageW(hwnd, 0x0080, 0, int(h_sm))  # WM_SETICON, ICON_SMALL
+            if hold_list is not None:
+                hold_list.append(h_sm)
+        if h_bg:
+            user32.SendMessageW(hwnd, 0x0080, 1, int(h_bg))  # WM_SETICON, ICON_BIG
+            if hold_list is not None:
+                hold_list.append(h_bg)
+        return bool(h_sm or h_bg)
+    except Exception:
+        return False
 
 
 def decide_close_action(gpu_state, saved_pref='ask'):
@@ -96,6 +172,9 @@ def main():
     from core import power_guard
     from desktop import tray
 
+    _set_windows_app_id()
+    icon_file = _ensure_icon_file(ICON_PATH)
+
     llm.get_auth().ensure_initialized()
     if not os.path.exists(llm.KEY_FILE):
         llm.setup()
@@ -117,7 +196,7 @@ def main():
     srv = llm.Server(('127.0.0.1', port), llm.Handler)
     srv.mgr = llm.Manager()
     srv.desktop_mode = True
-    window_holder = {'win': None, 'allow_close': False, 'tray': None}
+    window_holder = {'win': None, 'allow_close': False, 'tray': None, 'icons': []}
 
     def show_window():
         w = window_holder['win']
@@ -211,7 +290,7 @@ def main():
 
     url = 'http://127.0.0.1:%d/' % port
     win = webview.create_window(
-        'DeepSeek-Colab 控制台',
+        APP_TITLE,
         url=url,
         width=1360,
         height=860,
@@ -219,7 +298,11 @@ def main():
     )
     window_holder['win'] = win
 
+    def on_shown():
+        _apply_win32_window_icon(win, icon_file, APP_TITLE, window_holder['icons'])
+
     def on_loaded():
+        _apply_win32_window_icon(win, icon_file, APP_TITLE, window_holder['icons'])
         try:
             js = (
                 "document.cookie = 'ds_admin_sess=%s; Path=/; SameSite=Strict';"
@@ -249,11 +332,12 @@ def main():
             hide_window()
         return False
 
+    win.events.shown += on_shown
     win.events.loaded += on_loaded
     win.events.closing += on_closing
 
     try:
-        webview.start(gui='edgechromium')
+        webview.start(gui='edgechromium', icon=icon_file if (icon_file and os.path.isfile(icon_file)) else None)
     finally:
         pg.stop()
         tray_ctl.stop()

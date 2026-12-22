@@ -11,19 +11,24 @@ except ImportError:
 
 
 def render_tray_icon(state='off', size=64):
-    """Draw dynamic status badge icon: green=ready, cyan=starting/stopping, slate=off."""
-    colors = {
-        'ready': (16, 185, 129, 255),
-        'starting': (34, 211, 238, 255),
-        'stopping': (245, 158, 11, 255),
-        'off': (100, 116, 139, 255),
+    """Draw dynamic Precision Optical Reticle tray icon with state-coded core & corner pip."""
+    palette = {
+        'ready': ((52, 211, 153, 255), (16, 185, 129, 255)),
+        'starting': ((96, 165, 250, 255), (56, 189, 248, 255)),
+        'stopping': ((251, 191, 36, 255), (245, 158, 11, 255)),
+        'off': ((226, 232, 240, 255), (100, 116, 139, 255)),
     }
-    dot = colors.get('ready' if str(state).startswith('ready') else state, colors['off'])
-    img = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle([4, 4, size - 4, size - 4], radius=14, fill=(20, 27, 36, 255), outline=(226, 232, 240, 255), width=3)
-    d.ellipse([18, 18, size - 18, size - 18], fill=dot)
-    return img
+    key = 'ready' if str(state).startswith('ready') else state
+    core_col, dot_col = palette.get(key, palette['off'])
+    try:
+        from desktop import icon_gen
+        return icon_gen.draw_icon(size=size, core_color=core_col, status_color=dot_col)
+    except Exception:
+        img = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([4, 4, size - 4, size - 4], radius=14, fill=(20, 27, 36, 255), outline=(226, 232, 240, 255), width=3)
+        d.ellipse([18, 18, size - 18, size - 18], fill=dot_col)
+        return img
 
 
 def format_tooltip(status_dict, balance=None, model_gen='1214'):

@@ -24,3 +24,16 @@ foreach ($ShortcutPath in $Targets) {
     $Shortcut.Save()
     Write-Host "Created shortcut: $ShortcutPath" -ForegroundColor Green
 }
+
+# Notify Windows Explorer to refresh cached shortcut icons immediately
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ShellRefresh {
+    [DllImport("shell32.dll")]
+    public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+"@ -ErrorAction SilentlyContinue
+if ([System.Management.Automation.PSTypeName]'ShellRefresh'.Type) {
+    [ShellRefresh]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+}

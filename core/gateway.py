@@ -81,6 +81,11 @@ def serve_static_ui(handler, path, ui_root=None):
     if not full.startswith(os.path.normpath(root)):
         return _send_json(handler, 403, {'error': {'code': 403, 'message': 'forbidden'}})
     if not os.path.isfile(full):
+        if rel == 'favicon.ico':
+            fallback_ico = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'desktop', 'assets', 'app.ico')
+            if os.path.isfile(fallback_ico):
+                with open(fallback_ico, 'rb') as f:
+                    return _send_bytes(handler, 200, 'image/x-icon', f.read())
         if '.' not in os.path.basename(rel):
             full = os.path.join(root, 'index.html')
         if not os.path.isfile(full):
