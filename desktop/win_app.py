@@ -106,7 +106,7 @@ def decide_close_action(gpu_state, saved_pref='ask'):
     st = str(gpu_state or 'off')
     if st in ('off',):
         return 'exit'
-    if saved_pref in ('tray', 'stop_exit'):
+    if saved_pref in ('tray', 'stop_exit', 'exit'):
         return saved_pref
     return 'ask'
 
@@ -195,8 +195,9 @@ def main():
     # Start unified gateway on loopback
     srv = llm.Server(('127.0.0.1', port), llm.Handler)
     srv.mgr = llm.Manager()
+    llm.ACTIVE_MGR[0] = srv.mgr
     srv.desktop_mode = True
-    window_holder = {'win': None, 'allow_close': False, 'tray': None, 'icons': []}
+    window_holder = {'win': None, 'allow_close': False, 'exiting': False, 'tray': None, 'icons': []}
 
     def show_window():
         w = window_holder['win']
@@ -216,18 +217,25 @@ def main():
                 pass
 
     def exit_cleanly(stop_vm=False):
+        if window_holder.get('exiting'):
+            return
+        window_holder['exiting'] = True
         window_holder['allow_close'] = True
+        try:
+            srv.shutting_down.set()
+        except Exception:
+            pass
         if stop_vm and (srv.mgr.state != 'off' or os.path.exists(llm.SESSION)):
             srv.mgr.request_stop('desktop exit')
-            srv.mgr.wait_off(limit=90)
+            srv.mgr.wait_off(limit=75)
         if window_holder['tray'] is not None:
             window_holder['tray'].stop()
         try:
-            llm.get_tunnel().stop_all(vmx_exec_fn=llm.vmx if srv.mgr.ready() else None)
-        except Exception:
-            pass
-        try:
-            srv.shutdown()
+            tm = llm.get_tunnel()
+            if stop_vm:
+                tm.stop_all(vmx_exec_fn=llm.vmx if srv.mgr.ready() else None)
+            else:
+                tm.stop_gateway()
         except Exception:
             pass
         w = window_holder['win']
@@ -236,6 +244,7 @@ def main():
                 w.destroy()
             except Exception:
                 pass
+        threading.Thread(target=srv.shutdown, daemon=True).start()
 
     def on_close_decision(action):
         if action == 'tray':
@@ -256,6 +265,7 @@ def main():
     pg.start()
     threading.Thread(target=srv.mgr.monitor, daemon=True).start()
     threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
+    srv.mgr.discover_cloud_async()
 
     # Pre-mint a local Admin session cookie for the embedded WebView2 owner window
     sid, csrf = llm.get_auth().create_session('127.0.0.1')
@@ -273,15 +283,26 @@ def main():
         except Exception:
             pass
 
+    def _on_tray_exit():
+        if srv.mgr.state != 'off':
+            show_window()
+            w = window_holder['win']
+            if w is not None:
+                try:
+                    w.evaluate_js('if (window.__DS_SHOW_CLOSE_DIALOG__) window.__DS_SHOW_CLOSE_DIALOG__();')
+                    return
+                except Exception:
+                    pass
+        threading.Thread(target=exit_cleanly, kwargs={'stop_vm': False}, daemon=True).start()
+
     tray_ctl = tray.TrayController(
         callbacks={
             'show': show_window,
             'copy_url': lambda: copy_to_clipboard('http://127.0.0.1:%d/v1' % port),
             'copy_key': lambda: copy_to_clipboard(llm.api_key() if os.path.exists(llm.KEY_FILE) else ''),
-            'extend_idle': lambda: srv.mgr.extend_idle(30),
             'toggle_tunnel': lambda: threading.Thread(target=_toggle_tunnel, daemon=True).start(),
             'stop_gpu': lambda: srv.mgr.request_stop('tray stop'),
-            'exit_app': lambda: threading.Thread(target=exit_cleanly, kwargs={'stop_vm': False}, daemon=True).start(),
+            'exit_app': _on_tray_exit,
         },
         get_state_fn=lambda: (srv.mgr.status(), srv.mgr.last_balance, llm.active_model_gen()),
     )
@@ -318,14 +339,19 @@ def main():
             return True
         action = decide_close_action(srv.mgr.state, llm.SETTINGS.get('close_action', 'ask'))
         if action == 'exit':
-            exit_cleanly(stop_vm=False)
-            return True
+            threading.Thread(target=exit_cleanly, kwargs={'stop_vm': False}, daemon=True).start()
+            return False
         if action == 'tray':
             hide_window()
             return False
         if action == 'stop_exit':
+            try:
+                win.evaluate_js('if (window.__DS_SHOW_CLOSE_BUSY__) window.__DS_SHOW_CLOSE_BUSY__("stop_exit");')
+            except Exception:
+                pass
             threading.Thread(target=exit_cleanly, kwargs={'stop_vm': True}, daemon=True).start()
             return False
+        show_window()
         try:
             win.evaluate_js('if (window.__DS_SHOW_CLOSE_DIALOG__) window.__DS_SHOW_CLOSE_DIALOG__();')
         except Exception:

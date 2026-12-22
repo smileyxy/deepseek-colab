@@ -53,7 +53,7 @@ def effective_idle_seconds(now, local_last_activity, vm_activity=None):
 
 
 def should_send_host_heartbeat(now, last_heartbeat_ts, idle_s, idle_min, interval_s=600.0):
-    """Send kernel/VM heartbeat ONLY inside the legal active window (never extend an idle VM)."""
-    if idle_s >= float(idle_min) * 60.0:
+    """Send kernel/VM heartbeat inside the active window, or continuously when idle stop is disabled (idle_min <= 0)."""
+    if float(idle_min) > 0 and idle_s >= float(idle_min) * 60.0:
         return False
     return (float(now) - float(last_heartbeat_ts or 0.0)) >= float(interval_s)

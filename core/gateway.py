@@ -7,6 +7,7 @@ import time
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlparse
 
+from . import agent_export
 from . import auth as auth_mod
 from . import watchdog as wd_mod
 
@@ -250,12 +251,18 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         for k, v in auth_mod.security_headers(is_html=False).items():
             handler.send_header(k, v)
         handler.end_headers()
+        shut_evt = ctx.get('shutting_down')
         try:
             for _ in range(180):
+                if shut_evt is not None and shut_evt.is_set():
+                    break
                 payload = json.dumps(build_admin_state(ctx), ensure_ascii=False).encode('utf-8')
                 handler.chunk(b'data: ' + payload + b'\n\n')
                 handler.wfile.flush()
-                time.sleep(2.0)
+                for _tick in range(8):
+                    if shut_evt is not None and shut_evt.is_set():
+                        break
+                    time.sleep(0.25)
             handler.wfile.write(b'0\r\n\r\n')
         except OSError:
             pass
@@ -294,7 +301,7 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         return _send_json(handler, 200, {'ok': True, 'cleaned': cleaned})
 
     if path == '/api/admin/keys' and handler.command == 'GET':
-        return _send_json(handler, 200, {'keys': auth_mgr.list_client_keys()})
+        return _send_json(handler, 200, {'keys': auth_mgr.list_client_keys(include_raw=True)})
 
     if path == '/api/admin/keys' and handler.command == 'POST':
         payload = _read_json(body)
@@ -302,7 +309,7 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         allow_cs = bool(payload.get('allow_cold_start', False))
         rpm = int(payload.get('rpm_limit') or 60)
         created = auth_mgr.add_client_key(label=label, allow_cold_start=allow_cs, rpm_limit=rpm)
-        ctx['sync_vm_keys']()
+        (ctx.get('sync_vm_keys_async') or ctx['sync_vm_keys'])()
         return _send_json(handler, 201, {'ok': True, 'key': created})
 
     if path == '/api/admin/keys/toggle' and handler.command == 'POST':
@@ -317,8 +324,25 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         )
         if not updated:
             return _send_json(handler, 404, {'error': {'code': 404, 'message': 'key not found'}})
-        ctx['sync_vm_keys']()
+        (ctx.get('sync_vm_keys_async') or ctx['sync_vm_keys'])()
         return _send_json(handler, 200, {'ok': True, 'key': updated})
+
+    if path == '/api/admin/keys/rotate' and handler.command == 'POST':
+        payload = _read_json(body)
+        kid = str(payload.get('id') or '')
+        if kid == 'local-default' and mgr.state != 'off':
+            return _send_json(
+                handler,
+                409,
+                {'error': {'code': 409, 'message': 'G4 运行中无法轮换本机默认主密钥，请先退租或直接签发/轮换独立子密钥'}},
+            )
+        rotated = auth_mgr.rotate_client_key(kid)
+        if not rotated:
+            return _send_json(handler, 404, {'error': {'code': 404, 'message': 'key not found'}})
+        if ctx.get('on_key_rotated'):
+            ctx['on_key_rotated'](kid)
+        (ctx.get('sync_vm_keys_async') or ctx['sync_vm_keys'])()
+        return _send_json(handler, 200, {'ok': True, 'key': rotated})
 
     if path.startswith('/api/admin/keys/') and handler.command == 'DELETE':
         kid = path.rsplit('/', 1)[-1]
@@ -328,8 +352,74 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
         if not ok:
             return _send_json(handler, 404, {'error': {'code': 404, 'message': 'key not found'}})
-        ctx['sync_vm_keys']()
+        (ctx.get('sync_vm_keys_async') or ctx['sync_vm_keys'])()
         return _send_json(handler, 200, {'ok': True})
+
+    if path == '/api/admin/agents/status' and handler.command == 'GET':
+        kid = str((qs.get('key_id') or ['local-default'])[0])
+        endpoint_mode = str((qs.get('endpoint_mode') or ['local'])[0])
+        key_rec = auth_mgr.get_client_key(kid, include_raw=True)
+        raw_key = (key_rec or {}).get('raw_key', '')
+        tun_st = ctx['tunnel'].status()
+        local_url = 'http://%s:%d/v1' % (ctx['host'], ctx['port'])
+        public_url = (tun_st['url'].rstrip('/') + '/v1') if tun_st.get('url') else ''
+        active_url = public_url if (endpoint_mode == 'tunnel' and public_url) else local_url
+        settings = ctx['get_settings']()
+        gen = str(settings.get('model_gen', '1214'))
+        ctx_win = int(settings.get('context', 262144))
+        return _send_json(handler, 200, {
+            'key': key_rec,
+            'endpoint_mode': endpoint_mode,
+            'local_url': local_url,
+            'public_url': public_url,
+            'active_url': active_url,
+            'tunnel_running': bool(tun_st.get('running')),
+            'targets': agent_export.detect_targets(ctx.get('state_dir') or auth_mgr.state_dir),
+            'snippets': agent_export.build_agent_snippets(raw_key, active_url, model_gen=gen, context_window=ctx_win),
+        })
+
+    if path == '/api/admin/agents/import' and handler.command == 'POST':
+        payload = _read_json(body)
+        kid = str(payload.get('key_id') or 'local-default')
+        target = str(payload.get('target') or '').strip().lower()
+        endpoint_mode = str(payload.get('endpoint_mode') or 'local').strip().lower()
+        set_default = bool(payload.get('set_default', False))
+        key_rec = auth_mgr.get_client_key(kid, include_raw=True)
+        if not key_rec:
+            return _send_json(handler, 404, {'error': {'code': 404, 'message': '找不到指定密钥'}})
+        raw_key = key_rec.get('raw_key') or ''
+        if not raw_key:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': '该旧密钥仅存哈希，请先点击「轮换」生成可读明文后再导入'}})
+        tun_st = ctx['tunnel'].status()
+        local_url = 'http://%s:%d/v1' % (ctx['host'], ctx['port'])
+        public_url = (tun_st['url'].rstrip('/') + '/v1') if tun_st.get('url') else ''
+        if endpoint_mode == 'tunnel':
+            if not public_url:
+                return _send_json(handler, 400, {'error': {'code': 400, 'message': 'Cloudflare 公网隧道尚未启用，请先开启隧道或改用本地端点'}})
+            base_url = public_url
+        else:
+            base_url = local_url
+        settings = ctx['get_settings']()
+        gen = str(settings.get('model_gen', '1214'))
+        ctx_win = int(settings.get('context', 262144))
+        images = bool(settings.get('images', True))
+        effort = str(settings.get('effort', '50'))
+        state_dir = ctx.get('state_dir') or auth_mgr.state_dir
+        try:
+            if target == 'dsh':
+                res = agent_export.import_to_dsh(raw_key, base_url, model_gen=gen, context_window=ctx_win, images=images, set_default=set_default)
+            elif target == 'codex':
+                res = agent_export.import_to_codex(raw_key, base_url, model_gen=gen, set_default=set_default)
+            elif target == 'opencode':
+                res = agent_export.import_to_opencode(raw_key, base_url, model_gen=gen, context_window=ctx_win, images=images, effort=effort, set_default=set_default, state_dir=state_dir)
+            elif target == 'continue':
+                res = agent_export.import_to_continue(raw_key, base_url, model_gen=gen, context_window=ctx_win)
+            else:
+                return _send_json(handler, 400, {'error': {'code': 400, 'message': '不支持的目标工具: ' + target}})
+        except (OSError, ValueError) as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        res['base_url'] = base_url
+        return _send_json(handler, 200, res)
 
     if path == '/api/admin/tunnel/config' and handler.command == 'POST':
         payload = _read_json(body)
@@ -399,7 +489,7 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         action = str(payload.get('action') or '')
         if action not in ('tray', 'stop_exit', 'exit'):
             return _send_json(handler, 400, {'error': {'code': 400, 'message': 'invalid close action'}})
-        if payload.get('remember') and action in ('tray', 'stop_exit'):
+        if payload.get('remember') and action in ('tray', 'stop_exit', 'exit'):
             ctx['save_settings']({'close_action': action})
         cb = ctx.get('on_close_decision')
         if cb:

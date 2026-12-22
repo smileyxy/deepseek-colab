@@ -18,11 +18,17 @@
   var appState = null;
   var draftCfg = {
     model_gen: '1214', engram_mode: 'full', context: 262144,
-    images: true, draft: true, uncensor: true, build_cache: true, tunnel_mode: 'gateway'
+    images: true, draft: true, uncensor: true, build_cache: true, tunnel_mode: 'gateway',
+    idle_enabled: true, idle_min: 10, max_hours: 6
   };
   var evtSource = null;
   var pendingImageUrl = null;
   var toastTimer = null;
+  var lastKeysList = [];
+  var revealedKeys = {};
+  var latestCreatedKeyId = null;
+  var pendingConfirmAction = null;
+  var agentModalCtx = { keyId: null, epMode: 'local', snipTab: 'cursor', snippets: {} };
 
   function $(id) { return document.getElementById(id); }
 
@@ -124,8 +130,23 @@
     setActiveSeg('data-engram', draftCfg.engram_mode);
     setActiveSeg('data-ctx', draftCfg.context);
     setActiveSeg('data-tunmode', draftCfg.tunnel_mode);
-    [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache']].forEach(function (p) {
+    [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache'], ['sw-idle', 'idle_enabled']].forEach(function (p) {
       $(p[0]).setAttribute('aria-checked', String(!!draftCfg[p[1]]));
+    });
+    var idleInp = $('inp-idle-min');
+    if (idleInp) {
+      idleInp.disabled = !draftCfg.idle_enabled;
+      if (document.activeElement !== idleInp) idleInp.value = String(draftCfg.idle_min || 10);
+    }
+    var maxHInp = $('inp-max-hours');
+    if (maxHInp && document.activeElement !== maxHInp) {
+      maxHInp.value = String(draftCfg.max_hours || 6);
+    }
+    document.querySelectorAll('[data-idle-preset]').forEach(function (el) {
+      el.classList.toggle('active', !!draftCfg.idle_enabled && Number(el.getAttribute('data-idle-preset')) === Number(draftCfg.idle_min));
+    });
+    document.querySelectorAll('[data-maxh-preset]').forEach(function (el) {
+      el.classList.toggle('active', Number(el.getAttribute('data-maxh-preset')) === Number(draftCfg.max_hours));
     });
   }
 
@@ -138,20 +159,18 @@
     dot.className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : (gState === 'stopping' ? ' stopping' : '')));
     $('status-text').textContent = ready ? 'G4 运行中' : (gState === 'starting' ? '启动/排队中' : (gState === 'stopping' ? '正在释放' : '已释放'));
     var pBtn = $('btn-power');
-    var extBtn = $('btn-extend');
     if (gState === 'off') {
       pBtn.textContent = '申请 G4'; pBtn.className = 'btn btn-primary'; pBtn.disabled = false;
-      extBtn.disabled = true;
     } else if (gState === 'stopping') {
       pBtn.textContent = '释放中…'; pBtn.className = 'btn btn-danger'; pBtn.disabled = true;
-      extBtn.disabled = true;
     } else {
       pBtn.textContent = '立即退租'; pBtn.className = 'btn btn-danger'; pBtn.disabled = false;
-      extBtn.disabled = false;
     }
 
+    var idleEnabled = (gpu.idle_enabled !== undefined) ? !!gpu.idle_enabled : ((st.settings && st.settings.idle_enabled) !== false);
+    var cfgMaxH = gpu.max_hours || (st.settings && st.settings.max_hours) || 6;
     $('wd-gw-dot').className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : ''));
-    $('wd-gw-txt').textContent = ready ? '运行中' : (gState === 'starting' ? '守护启动' : '待命');
+    $('wd-gw-txt').textContent = ready ? (idleEnabled ? '运行中' : ('仅硬上限 ' + cfgMaxH + 'h')) : (gState === 'starting' ? '守护启动' : '待命');
     $('wd-pwr-dot').className = 'dot ready';
     $('wd-pwr-txt').textContent = '就绪';
     $('wd-vm-dot').className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : ''));
@@ -165,9 +184,12 @@
     $('kpi-reqs').innerHTML = String(gpu.served || 0) + ' <span class="kpi-unit">请求</span>';
     $('kpi-bans').textContent = '活跃封禁 ' + ((st.security && st.security.active_bans_count) || 0) + ' IP';
 
-    if (ready) {
-      var left = Math.max(0, (gpu.idle_stop_min || 10) * 60 - (gpu.idle_s || 0));
-      $('idle-timer').textContent = mmss(left) + ' / ' + mmss((gpu.idle_stop_min || 10) * 60);
+    if (!idleEnabled) {
+      $('idle-timer').textContent = '已关闭 (上限 ' + cfgMaxH + 'h)';
+    } else if (ready) {
+      var limMin = Number(gpu.idle_stop_min || (st.settings && st.settings.idle_min) || 10);
+      var left = Math.max(0, limMin * 60 - (gpu.idle_s || 0));
+      $('idle-timer').textContent = mmss(left) + ' / ' + mmss(limMin * 60);
     } else {
       $('idle-timer').textContent = '--:-- / ' + mmss(((st.settings && st.settings.idle_min) || 10) * 60);
     }
@@ -244,7 +266,10 @@
         draft: st.settings.draft !== false,
         uncensor: st.settings.uncensor !== false,
         build_cache: st.settings.build_cache !== false,
-        tunnel_mode: st.settings.tunnel_mode || 'gateway'
+        tunnel_mode: st.settings.tunnel_mode || 'gateway',
+        idle_enabled: st.settings.idle_enabled !== false,
+        idle_min: Number(st.settings.idle_min || 10),
+        max_hours: Number(st.settings.max_hours || 6)
       });
     }
     updateDraftPreview();
@@ -268,41 +293,251 @@
     } catch (_) {}
   }
 
+  function copyText(txt, okMsg) {
+    if (!txt) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(function () {
+        showToast(okMsg || '已复制到剪贴板');
+      }).catch(function () {
+        fallbackCopy(txt, okMsg);
+      });
+    } else {
+      fallbackCopy(txt, okMsg);
+    }
+  }
+
+  function fallbackCopy(txt, okMsg) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = txt; ta.style.position = 'fixed'; ta.style.left = '-9999px';
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+      showToast(okMsg || '已复制到剪贴板');
+    } catch (_) {
+      showToast('复制失败，请手动选中复制');
+    }
+  }
+
+  function openConfirmDialog(title, desc, okLabel, onConfirm) {
+    $('confirm-title').textContent = title;
+    $('confirm-desc').textContent = desc;
+    var okBtn = $('btn-confirm-ok');
+    okBtn.textContent = okLabel || '确认';
+    okBtn.disabled = false;
+    $('btn-confirm-cancel').disabled = false;
+    pendingConfirmAction = onConfirm;
+    $('confirm-modal').hidden = false;
+  }
+
+  function renderKeysTable() {
+    var list = lastKeysList || [];
+    if (!list.length) {
+      $('keys-tbody').innerHTML = '<tr><td colspan="7" class="muted">暂无密钥</td></tr>';
+      return;
+    }
+    $('keys-tbody').innerHTML = list.map(function (k) {
+      var hasRaw = !!(k.has_raw_key && k.raw_key);
+      var shown = !!revealedKeys[k.id];
+      var keyText = hasRaw ? (shown ? k.raw_key : k.masked) : (k.masked + '（旧哈希）');
+      var keyCell = '<div class="key-val-cell"><code class="mono key-val-text" title="' + esc(shown && hasRaw ? k.raw_key : k.masked) + '">' + esc(keyText) + '</code>' +
+        (hasRaw
+          ? '<button type="button" class="btn btn-xs" data-rev="' + esc(k.id) + '">' + (shown ? '隐藏' : '显示') + '</button>' +
+            '<button type="button" class="btn btn-xs" data-copykey="' + esc(k.id) + '">复制</button>'
+          : '') +
+        '</div>';
+      var impBtn = hasRaw ? '<button type="button" class="btn btn-xs" data-import="' + esc(k.id) + '">接入 Agent</button>' : '';
+      var rotBtn = '<button type="button" class="btn btn-xs" data-rot="' + esc(k.id) + '" data-label="' + esc(k.label) + '">轮换</button>';
+      var delBtn = k.id === 'local-default'
+        ? ''
+        : '<button type="button" class="btn btn-xs btn-danger" data-del="' + esc(k.id) + '" data-label="' + esc(k.label) + '">删除</button>';
+      return '<tr><td><strong>' + esc(k.label) + '</strong></td><td>' + keyCell + '</td>' +
+        '<td><button type="button" class="chip ' + (k.allow_cold_start ? 'ok' : 'warn') + '" style="border:0;cursor:pointer" data-wake="' + esc(k.id) + '" data-cur="' + (k.allow_cold_start ? '1' : '0') + '">' + (k.allow_cold_start ? '允许唤醒' : '禁止唤醒') + '</button></td>' +
+        '<td class="mono">' + esc(k.rpm_limit) + '</td><td class="mono">' + esc(k.total_requests || 0) + '</td>' +
+        '<td><button type="button" class="chip ' + (k.enabled ? 'ok' : 'danger') + '" style="border:0;cursor:pointer" data-en="' + esc(k.id) + '" data-cur="' + (k.enabled ? '1' : '0') + '">' + (k.enabled ? '生效' : '已冻结') + '</button></td>' +
+        '<td><div class="row-actions">' + impBtn + rotBtn + delBtn + '</div></td></tr>';
+    }).join('');
+
+    document.querySelectorAll('[data-rev]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        var kid = el.getAttribute('data-rev');
+        revealedKeys[kid] = !revealedKeys[kid];
+        renderKeysTable();
+      });
+    });
+    document.querySelectorAll('[data-copykey]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        var kid = el.getAttribute('data-copykey');
+        var found = lastKeysList.find(function (it) { return it.id === kid; });
+        if (found && found.raw_key) copyText(found.raw_key, '已复制密钥：' + found.label);
+      });
+    });
+    document.querySelectorAll('[data-import]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        openAgentModal(el.getAttribute('data-import'));
+      });
+    });
+    document.querySelectorAll('[data-wake]').forEach(function (el) {
+      el.addEventListener('click', async function () {
+        var oldTxt = el.textContent;
+        el.disabled = true; el.textContent = '更新中…';
+        try {
+          await api('/api/admin/keys/toggle', { method: 'POST', body: JSON.stringify({ id: el.getAttribute('data-wake'), allow_cold_start: el.getAttribute('data-cur') !== '1' }) });
+          await loadKeys();
+          showToast('已更新唤醒开卡权限');
+        } catch (err) {
+          el.disabled = false; el.textContent = oldTxt;
+          showToast('更新失败：' + err.message);
+        }
+      });
+    });
+    document.querySelectorAll('[data-en]').forEach(function (el) {
+      el.addEventListener('click', async function () {
+        var oldTxt = el.textContent;
+        el.disabled = true; el.textContent = '更新中…';
+        try {
+          await api('/api/admin/keys/toggle', { method: 'POST', body: JSON.stringify({ id: el.getAttribute('data-en'), enabled: el.getAttribute('data-cur') !== '1' }) });
+          await loadKeys();
+          showToast('已更新密钥状态');
+        } catch (err) {
+          el.disabled = false; el.textContent = oldTxt;
+          showToast('更新失败：' + err.message);
+        }
+      });
+    });
+    document.querySelectorAll('[data-rot]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        var kid = el.getAttribute('data-rot');
+        var lbl = el.getAttribute('data-label') || kid;
+        var extra = kid === 'local-default' ? '（仅在 G4 释放后允许轮换，会同步更新 state/api_key 与 state/opencode.json）' : '（旧密钥将立即失效，需重新导入 Agent）';
+        openConfirmDialog('轮换密钥「' + lbl + '」', '确定生成新的密钥值吗？' + extra, '确认轮换', async function (okBtn) {
+          okBtn.disabled = true; okBtn.textContent = '轮换中…';
+          try {
+            var res = await api('/api/admin/keys/rotate', { method: 'POST', body: JSON.stringify({ id: kid }) });
+            revealedKeys[kid] = true;
+            $('confirm-modal').hidden = true;
+            await loadKeys();
+            if (res.key && res.key.raw_key) {
+              $('new-key-raw').textContent = res.key.raw_key;
+              latestCreatedKeyId = kid;
+              $('new-key-banner').hidden = false;
+            }
+            showToast('已生成新密钥');
+          } catch (err) {
+            okBtn.disabled = false; okBtn.textContent = '确认轮换';
+            showToast('轮换失败：' + err.message);
+          }
+        });
+      });
+    });
+    document.querySelectorAll('[data-del]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        var kid = el.getAttribute('data-del');
+        var lbl = el.getAttribute('data-label') || kid;
+        openConfirmDialog('删除密钥「' + lbl + '」', '删除后该密钥将立即吊销，所有使用此密钥的 Agent / 客户端会断开认证。确定继续？', '确认删除', async function (okBtn) {
+          okBtn.disabled = true; okBtn.textContent = '删除中…';
+          try {
+            await api('/api/admin/keys/' + encodeURIComponent(kid), { method: 'DELETE' });
+            $('confirm-modal').hidden = true;
+            await loadKeys();
+            showToast('已删除密钥：' + lbl);
+          } catch (err) {
+            okBtn.disabled = false; okBtn.textContent = '确认删除';
+            showToast('删除失败：' + err.message);
+          }
+        });
+      });
+    });
+  }
+
   async function loadKeys() {
     try {
       var data = await api('/api/admin/keys');
-      var list = data.keys || [];
-      if (!list.length) {
-        $('keys-tbody').innerHTML = '<tr><td colspan="7" class="muted">暂无密钥</td></tr>';
-        return;
-      }
-      $('keys-tbody').innerHTML = list.map(function (k) {
-        var delBtn = k.id === 'local-default' ? '<span class="muted">内置</span>' : '<button type="button" class="btn btn-xs btn-danger" data-del="' + esc(k.id) + '">删除</button>';
-        return '<tr><td><strong>' + esc(k.label) + '</strong></td><td class="mono">' + esc(k.masked) + '</td>' +
-          '<td><button type="button" class="chip ' + (k.allow_cold_start ? 'ok' : 'warn') + '" style="border:0;cursor:pointer" data-wake="' + esc(k.id) + '" data-cur="' + (k.allow_cold_start ? '1' : '0') + '">' + (k.allow_cold_start ? '允许唤醒' : '禁止唤醒') + '</button></td>' +
-          '<td class="mono">' + esc(k.rpm_limit) + '</td><td class="mono">' + esc(k.total_requests || 0) + '</td>' +
-          '<td><button type="button" class="chip ' + (k.enabled ? 'ok' : 'danger') + '" style="border:0;cursor:pointer" data-en="' + esc(k.id) + '" data-cur="' + (k.enabled ? '1' : '0') + '">' + (k.enabled ? '生效' : '已冻结') + '</button></td>' +
-          '<td>' + delBtn + '</td></tr>';
-      }).join('');
-      document.querySelectorAll('[data-wake]').forEach(function (el) {
-        el.addEventListener('click', async function () {
-          await api('/api/admin/keys/toggle', { method: 'POST', body: JSON.stringify({ id: el.getAttribute('data-wake'), allow_cold_start: el.getAttribute('data-cur') !== '1' }) });
-          loadKeys(); showToast('已更新唤醒权限');
-        });
-      });
-      document.querySelectorAll('[data-en]').forEach(function (el) {
-        el.addEventListener('click', async function () {
-          await api('/api/admin/keys/toggle', { method: 'POST', body: JSON.stringify({ id: el.getAttribute('data-en'), enabled: el.getAttribute('data-cur') !== '1' }) });
-          loadKeys(); showToast('已更新密钥状态');
-        });
-      });
-      document.querySelectorAll('[data-del]').forEach(function (el) {
-        el.addEventListener('click', async function () {
-          await api('/api/admin/keys/' + encodeURIComponent(el.getAttribute('data-del')), { method: 'DELETE' });
-          loadKeys(); showToast('已删除密钥');
-        });
-      });
+      lastKeysList = data.keys || [];
+      renderKeysTable();
     } catch (_) {}
+  }
+
+  function renderAgentSnippet() {
+    var snip = (agentModalCtx.snippets || {})[agentModalCtx.snipTab];
+    $('agent-snip-body').textContent = snip ? snip.text : '暂无片段';
+    document.querySelectorAll('[data-snip]').forEach(function (b) {
+      var active = b.getAttribute('data-snip') === agentModalCtx.snipTab;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', String(active));
+    });
+  }
+
+  async function refreshAgentModal() {
+    if (!agentModalCtx.keyId) return;
+    $('agent-result').hidden = true;
+    $('agent-ep-warn').hidden = true;
+    try {
+      var data = await api('/api/admin/agents/status?key_id=' + encodeURIComponent(agentModalCtx.keyId) + '&endpoint_mode=' + encodeURIComponent(agentModalCtx.epMode));
+      var k = data.key || {};
+      $('agent-key-subtitle').textContent = '当前密钥：' + (k.label || agentModalCtx.keyId) + ' (' + (k.masked || '--') + ')';
+      $('agent-active-url').textContent = data.active_url || data.local_url || '';
+      if (agentModalCtx.epMode === 'tunnel' && !data.public_url) {
+        $('agent-ep-warn').textContent = '公网 Cloudflare 隧道当前未开启，下方暂预览本地端点；如需外网接入请先在「隧道」页开启隧道。';
+        $('agent-ep-warn').hidden = false;
+      }
+      setActiveSeg('data-epmode', agentModalCtx.epMode);
+      agentModalCtx.snippets = data.snippets || {};
+      renderAgentSnippet();
+
+      var targets = data.targets || [];
+      $('agent-targets').innerHTML = targets.map(function (t) {
+        var chip = t.detected ? '<span class="chip ok">已检测到本机安装</span>' : '<span class="chip">未检测到（可预写）</span>';
+        return '<div class="agent-card ' + (t.featured ? 'featured' : '') + '">' +
+          '<div class="agent-card-head"><strong>' + esc(t.name) + '</strong>' + chip + '</div>' +
+          '<div class="muted">' + esc(t.desc) + '</div>' +
+          '<div class="agent-card-path mono" title="' + esc(t.path) + '">' + esc(t.path) + '</div>' +
+          '<div style="display:flex;justify-content:flex-end;margin-top:2px;">' +
+            '<button type="button" class="btn btn-xs ' + (t.featured ? 'btn-primary' : '') + '" data-agent-write="' + esc(t.id) + '">' +
+              (t.featured ? '一键写入并热生效' : '一键写入配置') +
+            '</button>' +
+          '</div></div>';
+      }).join('');
+
+      document.querySelectorAll('[data-agent-write]').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          var target = btn.getAttribute('data-agent-write');
+          var orig = btn.textContent;
+          btn.disabled = true; btn.textContent = '写入中…';
+          $('agent-result').hidden = true;
+          try {
+            var res = await api('/api/admin/agents/import', {
+              method: 'POST',
+              body: JSON.stringify({
+                key_id: agentModalCtx.keyId,
+                target: target,
+                endpoint_mode: agentModalCtx.epMode,
+                set_default: $('agent-set-default').checked
+              })
+            });
+            var lines = '<div><strong>' + esc(res.message || '写入成功') + '</strong></div>' +
+              '<div class="mono" style="font-size:12px;">文件：' + esc((res.files_written || []).join(' , ')) + '</div>' +
+              ((res.backup_files && res.backup_files.length) ? '<div class="mono" style="font-size:12px;">备份：' + esc(res.backup_files.join(' , ')) + '</div>' : '') +
+              (res.command_hint ? '<div class="mono" style="font-size:12px;">提示：' + esc(res.command_hint) + '</div>' : '');
+            $('agent-result').innerHTML = lines;
+            $('agent-result').hidden = false;
+            showToast('已完成 ' + target + ' 配置导入');
+          } catch (err) {
+            $('agent-ep-warn').textContent = '导入失败：' + err.message;
+            $('agent-ep-warn').hidden = false;
+          } finally {
+            btn.disabled = false; btn.textContent = orig;
+          }
+        });
+      });
+    } catch (err) {
+      $('agent-ep-warn').textContent = '读取 Agent 状态失败：' + err.message;
+      $('agent-ep-warn').hidden = false;
+    }
+  }
+
+  function openAgentModal(keyId) {
+    agentModalCtx.keyId = keyId || 'local-default';
+    $('agent-modal').hidden = false;
+    refreshAgentModal();
   }
 
   async function loadLedger() {
@@ -343,8 +578,28 @@
     loadInitialData();
   }
 
+  function setCloseModalBusy(mode) {
+    $('close-modal').hidden = false;
+    $('close-busy-box').hidden = false;
+    $('close-busy-text').textContent = mode === 'stop_exit'
+      ? '正在安全退租并释放云端 G4 资源，完成后将自动退出，请稍候…'
+      : '正在关闭本地控制台并保留云端 G4，请稍候…';
+    $('close-remember-wrap').hidden = true;
+    ['btn-close-cancel', 'btn-close-tray', 'btn-close-keep-exit', 'btn-close-stop'].forEach(function (id) {
+      $(id).disabled = true;
+    });
+  }
+
   window.__DS_AUTO_UNLOCK__ = function (token) { unlockUI(token); };
-  window.__DS_SHOW_CLOSE_DIALOG__ = function () { $('close-modal').hidden = false; };
+  window.__DS_SHOW_CLOSE_DIALOG__ = function () {
+    $('close-busy-box').hidden = true;
+    $('close-remember-wrap').hidden = false;
+    ['btn-close-cancel', 'btn-close-tray', 'btn-close-keep-exit', 'btn-close-stop'].forEach(function (id) {
+      $(id).disabled = false;
+    });
+    $('close-modal').hidden = false;
+  };
+  window.__DS_SHOW_CLOSE_BUSY__ = function (mode) { setCloseModalBusy(mode || 'stop_exit'); };
 
   // Bind UI events
   $('login-form').addEventListener('submit', async function (ev) {
@@ -392,15 +647,45 @@
   document.querySelectorAll('[data-tunmode]').forEach(function (el) {
     el.addEventListener('click', function () { draftCfg.tunnel_mode = el.getAttribute('data-tunmode'); updateDraftPreview(); });
   });
-  [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache']].forEach(function (pair) {
+  [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache'], ['sw-idle', 'idle_enabled']].forEach(function (pair) {
     $(pair[0]).addEventListener('click', function () { draftCfg[pair[1]] = !draftCfg[pair[1]]; updateDraftPreview(); });
+  });
+  document.querySelectorAll('[data-idle-preset]').forEach(function (el) {
+    el.addEventListener('click', function () {
+      draftCfg.idle_enabled = true;
+      draftCfg.idle_min = Number(el.getAttribute('data-idle-preset'));
+      updateDraftPreview();
+    });
+  });
+  document.querySelectorAll('[data-maxh-preset]').forEach(function (el) {
+    el.addEventListener('click', function () {
+      draftCfg.max_hours = Number(el.getAttribute('data-maxh-preset'));
+      updateDraftPreview();
+    });
+  });
+  $('inp-idle-min').addEventListener('change', function () {
+    var v = Math.max(1, Math.min(720, Math.round(Number(this.value || 10))));
+    draftCfg.idle_min = v; this.value = String(v); updateDraftPreview();
+  });
+  $('inp-max-hours').addEventListener('change', function () {
+    var v = Math.max(1, Math.min(24, Math.round(Number(this.value || 6))));
+    draftCfg.max_hours = v; this.value = String(v); updateDraftPreview();
   });
 
   $('btn-save-cfg').addEventListener('click', async function () {
+    var btn = this;
+    var oldTxt = btn.textContent;
+    btn.disabled = true; btn.textContent = '保存中…';
     try {
       await api('/api/admin/settings', { method: 'POST', body: JSON.stringify(draftCfg) });
-      showToast('配置已保存（下次开卡生效）');
-    } catch (err) { showToast('保存失败：' + err.message); }
+      var gState = (appState && appState.gpu && appState.gpu.state) || 'off';
+      showToast(gState !== 'off' ? '已保存（退租与硬上限已实时同步到运行中 G4）' : '默认配置已保存');
+      renderState(await api('/api/admin/state'));
+    } catch (err) {
+      showToast('保存失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
   });
 
   $('btn-power').addEventListener('click', async function () {
@@ -415,14 +700,6 @@
       }
       renderState(await api('/api/admin/state'));
     } catch (err) { showToast('操作失败：' + err.message); }
-  });
-
-  $('btn-extend').addEventListener('click', async function () {
-    try {
-      await api('/api/admin/extend', { method: 'POST', body: JSON.stringify({ minutes: 30 }) });
-      showToast('空闲退租已续期 +30 分钟');
-      renderState(await api('/api/admin/state'));
-    } catch (err) { showToast('续期失败：' + err.message); }
   });
 
   $('btn-clean-orphans').addEventListener('click', async function () {
@@ -454,29 +731,67 @@
   });
 
   $('btn-copy-local').addEventListener('click', function () {
-    navigator.clipboard && navigator.clipboard.writeText($('local-url').textContent);
-    showToast('已复制本地端点');
+    copyText($('local-url').textContent, '已复制本地端点');
   });
   $('btn-copy-pub').addEventListener('click', function () {
-    navigator.clipboard && navigator.clipboard.writeText($('pub-url').textContent);
-    showToast('已复制公网端点');
+    copyText($('pub-url').textContent, '已复制公网端点');
   });
 
   $('btn-add-key').addEventListener('click', async function () {
+    var btn = this;
+    var oldTxt = btn.textContent;
+    btn.disabled = true; btn.textContent = '签发中…';
     try {
       var res = await api('/api/admin/keys', {
         method: 'POST',
         body: JSON.stringify({ label: $('new-key-label').value.trim() || '新调用端', allow_cold_start: $('new-key-wake').checked, rpm_limit: 60 })
       });
+      latestCreatedKeyId = res.key.id;
       $('new-key-raw').textContent = res.key.raw_key;
       $('new-key-banner').hidden = false;
       $('new-key-label').value = '';
-      loadKeys();
-    } catch (err) { showToast('签发失败：' + err.message); }
+      await loadKeys();
+      showToast('新密钥已签发');
+    } catch (err) {
+      showToast('签发失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
   });
   $('btn-copy-newkey').addEventListener('click', function () {
-    navigator.clipboard && navigator.clipboard.writeText($('new-key-raw').textContent);
-    showToast('已复制新密钥');
+    copyText($('new-key-raw').textContent, '已复制新密钥');
+  });
+  $('btn-import-newkey').addEventListener('click', function () {
+    openAgentModal(latestCreatedKeyId || 'local-default');
+  });
+
+  // Secondary confirmation modal
+  $('btn-confirm-cancel').addEventListener('click', function () {
+    pendingConfirmAction = null;
+    $('confirm-modal').hidden = true;
+  });
+  $('btn-confirm-ok').addEventListener('click', async function () {
+    if (typeof pendingConfirmAction === 'function') {
+      await pendingConfirmAction(this);
+    }
+  });
+
+  // Agent import modal events
+  $('btn-agent-close').addEventListener('click', function () { $('agent-modal').hidden = true; });
+  document.querySelectorAll('[data-epmode]').forEach(function (el) {
+    el.addEventListener('click', function () {
+      agentModalCtx.epMode = el.getAttribute('data-epmode');
+      refreshAgentModal();
+    });
+  });
+  document.querySelectorAll('[data-snip]').forEach(function (el) {
+    el.addEventListener('click', function () {
+      agentModalCtx.snipTab = el.getAttribute('data-snip');
+      renderAgentSnippet();
+    });
+  });
+  $('btn-copy-snippet').addEventListener('click', function () {
+    copyText($('agent-snip-body').textContent, '已复制当前配置片段');
   });
 
   // Sandbox chat + image upload/paste
@@ -554,8 +869,14 @@
     $('close-modal').hidden = true;
     await api('/api/admin/app/close-decision', { method: 'POST', body: JSON.stringify({ action: 'tray', remember: $('close-remember').checked }) });
   });
+  $('btn-close-keep-exit').addEventListener('click', async function () {
+    if (evtSource) { evtSource.close(); evtSource = null; }
+    setCloseModalBusy('exit');
+    await api('/api/admin/app/close-decision', { method: 'POST', body: JSON.stringify({ action: 'exit', remember: $('close-remember').checked }) });
+  });
   $('btn-close-stop').addEventListener('click', async function () {
-    $('close-modal').hidden = true;
+    if (evtSource) { evtSource.close(); evtSource = null; }
+    setCloseModalBusy('stop_exit');
     await api('/api/admin/app/close-decision', { method: 'POST', body: JSON.stringify({ action: 'stop_exit', remember: $('close-remember').checked }) });
   });
 

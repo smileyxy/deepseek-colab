@@ -71,7 +71,7 @@ def evaluate_triggers(
             if crash_count >= 2:
                 return 'server_crashed', crash_count
 
-        if inflight == 0 and now - last_active > idle_min * 60.0 + grace_s:
+        if idle_min and idle_min > 0 and inflight == 0 and now - last_active > idle_min * 60.0 + grace_s:
             return 'vm_idle_timeout', crash_count
 
         if (
@@ -140,6 +140,29 @@ def self_destruct(reason, res_dir='/content/res', secrets_dir='/content/secrets'
         pass
 
 
+def load_runtime_overrides(res_dir, default_idle_min, default_max_hours):
+    """Read optional live watchdog_overrides.json pushed by the host console."""
+    data = _read_json(os.path.join(res_dir, 'watchdog_overrides.json'))
+    idle_min = float(default_idle_min)
+    max_hours = float(default_max_hours)
+    if isinstance(data, dict):
+        if data.get('idle_min') is not None:
+            try:
+                val = float(data['idle_min'])
+                if val >= 0:
+                    idle_min = val
+            except (TypeError, ValueError):
+                pass
+        if data.get('max_hours') is not None:
+            try:
+                val = float(data['max_hours'])
+                if 1.0 <= val <= 24.0:
+                    max_hours = val
+            except (TypeError, ValueError):
+                pass
+    return idle_min, max_hours
+
+
 def run_loop():
     res_dir = os.environ.get('VM_RES_DIR', '/content/res')
     secrets_dir = os.environ.get('VM_SECRETS_DIR', '/content/secrets')
@@ -156,6 +179,7 @@ def run_loop():
         flush=True,
     )
     while True:
+        idle_min, max_hours = load_runtime_overrides(res_dir, idle_min, max_hours)
         now = time.time()
         ready_exists = os.path.exists(os.path.join(res_dir, 'READY'))
         activity = _read_json(os.path.join(res_dir, 'activity.json'))

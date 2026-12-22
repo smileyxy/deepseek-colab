@@ -34,11 +34,13 @@ def render_tray_icon(state='off', size=64):
 def format_tooltip(status_dict, balance=None, model_gen='1214'):
     st = (status_dict or {}).get('state', 'off')
     if str(st).startswith('ready'):
+        bal_txt = ('%.1f CU' % balance) if balance is not None else '-- CU'
+        if (status_dict or {}).get('idle_enabled') is False or float((status_dict or {}).get('idle_stop_min') or 0) <= 0:
+            return 'DeepSeek %s | 运行中 (空闲退租已关) | %s' % (model_gen, bal_txt)
         idle_s = int((status_dict or {}).get('idle_s') or 0)
         limit_s = int(float((status_dict or {}).get('idle_stop_min') or 10) * 60)
         rem = max(0, limit_s - idle_s)
         mm, ss = divmod(rem, 60)
-        bal_txt = ('%.1f CU' % balance) if balance is not None else '-- CU'
         return 'DeepSeek %s | 运行中 剩余 %d:%02d | %s' % (model_gen, mm, ss, bal_txt)
     if st == 'starting':
         return 'DeepSeek %s | 启动/排队中' % model_gen
@@ -64,7 +66,6 @@ class TrayController:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem('复制本地 API 地址', lambda *_: self.callbacks['copy_url']()),
             pystray.MenuItem('复制默认 API Key', lambda *_: self.callbacks['copy_key']()),
-            pystray.MenuItem('空闲续期 +30 分钟', lambda *_: self.callbacks['extend_idle']()),
             pystray.MenuItem('开关 Cloudflare 隧道', lambda *_: self.callbacks['toggle_tunnel']()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem('立即退租释放 G4', lambda *_: self.callbacks['stop_gpu']()),

@@ -165,6 +165,13 @@ class AuthManager:
     def _save_locked(self):
         self._write_private_text(self.auth_file, json.dumps(self._data, indent=2, ensure_ascii=False))
 
+    def _public_key_view(self, item, include_raw=False):
+        pub = {k: v for k, v in item.items() if k != 'key_hash'}
+        pub['has_raw_key'] = bool(item.get('raw_key'))
+        if not include_raw:
+            pub.pop('raw_key', None)
+        return pub
+
     def _sync_legacy_key_locked(self):
         if not os.path.exists(self.legacy_api_key_file):
             return
@@ -177,11 +184,15 @@ class AuthManager:
             return
         h = sha256_hex(raw)
         if any(k.get('id') == 'local-default' for k in self._data.get('client_keys', [])):
-            # Update hash if legacy api_key file changed externally
+            changed = False
             for k in self._data['client_keys']:
-                if k.get('id') == 'local-default' and k.get('key_hash') != h:
+                if k.get('id') == 'local-default' and (k.get('key_hash') != h or k.get('raw_key') != raw):
                     k['key_hash'] = h
                     k['masked'] = mask_secret(raw)
+                    k['raw_key'] = raw
+                    changed = True
+            if changed:
+                self._save_locked()
             return
         if not any(k.get('key_hash') == h for k in self._data.get('client_keys', [])):
             self._data.setdefault('client_keys', []).append({
@@ -189,6 +200,7 @@ class AuthManager:
                 'label': '本机默认密钥 (api_key)',
                 'masked': mask_secret(raw),
                 'key_hash': h,
+                'raw_key': raw,
                 'allow_cold_start': True,
                 'rpm_limit': 120,
                 'enabled': True,
@@ -274,6 +286,7 @@ class AuthManager:
             'label': (label or 'Client Key').strip()[:60],
             'masked': mask_secret(raw),
             'key_hash': sha256_hex(raw),
+            'raw_key': raw,
             'allow_cold_start': bool(allow_cold_start),
             'rpm_limit': max(1, min(6000, int(rpm_limit or 60))),
             'enabled': True,
@@ -284,15 +297,22 @@ class AuthManager:
         with self._lock:
             self._data.setdefault('client_keys', []).append(rec)
             self._save_locked()
-        pub = {k: v for k, v in rec.items() if k != 'key_hash'}
-        pub['raw_key'] = raw
-        return pub
+        return self._public_key_view(rec, include_raw=True)
 
-    def list_client_keys(self):
+    def list_client_keys(self, include_raw=False):
         self._ensure_loaded()
         with self._lock:
             self._sync_legacy_key_locked()
-            return [{k: v for k, v in item.items() if k != 'key_hash'} for item in self._data.get('client_keys', [])]
+            return [self._public_key_view(item, include_raw=include_raw) for item in self._data.get('client_keys', [])]
+
+    def get_client_key(self, key_id, include_raw=False):
+        self._ensure_loaded()
+        with self._lock:
+            self._sync_legacy_key_locked()
+            for item in self._data.get('client_keys', []):
+                if item.get('id') == key_id:
+                    return self._public_key_view(item, include_raw=include_raw)
+        return None
 
     def update_client_key(self, key_id, enabled=None, allow_cold_start=None, rpm_limit=None, label=None):
         self._ensure_loaded()
@@ -308,7 +328,26 @@ class AuthManager:
                     if label is not None:
                         item['label'] = str(label).strip()[:60]
                     self._save_locked()
-                    return {k: v for k, v in item.items() if k != 'key_hash'}
+                    return self._public_key_view(item, include_raw=True)
+        return None
+
+    def rotate_client_key(self, key_id):
+        """Generate a new secret value for an existing key ID (updating api_key for local-default)."""
+        self._ensure_loaded()
+        raw = 'sk-ds41-' + secrets.token_hex(24)
+        h = sha256_hex(raw)
+        with self._lock:
+            self._sync_legacy_key_locked()
+            for item in self._data.get('client_keys', []):
+                if item.get('id') == key_id:
+                    if key_id == 'local-default':
+                        self._write_private_text(self.legacy_api_key_file, raw + '\n')
+                    item['raw_key'] = raw
+                    item['key_hash'] = h
+                    item['masked'] = mask_secret(raw)
+                    self._save_locked()
+                    self._record_event('KEY-ROTATE', 'local', '/api/admin/keys/rotate', key_id)
+                    return self._public_key_view(item, include_raw=True)
         return None
 
     def delete_client_key(self, key_id):
@@ -335,7 +374,7 @@ class AuthManager:
                 if not item.get('enabled', True):
                     continue
                 if hmac.compare_digest(digest, item.get('key_hash', '')):
-                    return {k: v for k, v in item.items() if k != 'key_hash'}
+                    return self._public_key_view(item, include_raw=False)
         return None
 
     def check_and_consume_rpm(self, key_rec):

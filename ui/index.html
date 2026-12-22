@@ -115,11 +115,48 @@
         <button type="button" class="switch" id="sw-cache" role="switch" aria-checked="true" aria-label="编译缓存秒传开关"></button>
       </div>
 
-      <div class="rack-actions">
-        <button type="button" class="btn" style="flex:1" id="btn-save-cfg">保存默认配置</button>
-        <button type="button" class="btn" id="btn-extend" disabled>续期 +30m</button>
+      <div class="rack-divider"></div>
+
+      <div class="field">
+        <div class="field-label">
+          <span>空闲自动退租</span>
+          <button type="button" class="switch" id="sw-idle" role="switch" aria-checked="true" aria-label="空闲自动退租开关"></button>
+        </div>
+        <div class="inline-num-row">
+          <div class="preset-chips" role="group" aria-label="空闲退租预设">
+            <button type="button" class="mini-chip" data-idle-preset="10">10m</button>
+            <button type="button" class="mini-chip" data-idle-preset="30">30m</button>
+            <button type="button" class="mini-chip" data-idle-preset="60">60m</button>
+          </div>
+          <div class="num-unit">
+            <input id="inp-idle-min" type="number" min="1" max="720" step="1" class="input input-compact mono" value="10" aria-label="空闲自动退租分钟数" />
+            <span class="muted">分</span>
+          </div>
+        </div>
       </div>
-      <div class="rack-hint muted" id="cfg-hint">申请 G4 时直接应用当前配置</div>
+
+      <div class="field" style="margin-bottom:6px;">
+        <div class="field-label">
+          <span>最长硬性上限</span>
+          <span class="muted">Colab 上限 24h</span>
+        </div>
+        <div class="inline-num-row">
+          <div class="preset-chips" role="group" aria-label="最长运行上限预设">
+            <button type="button" class="mini-chip" data-maxh-preset="6">6h</button>
+            <button type="button" class="mini-chip" data-maxh-preset="12">12h</button>
+            <button type="button" class="mini-chip" data-maxh-preset="24">24h</button>
+          </div>
+          <div class="num-unit">
+            <input id="inp-max-hours" type="number" min="1" max="24" step="1" class="input input-compact mono" value="6" aria-label="最长硬性上限小时数" />
+            <span class="muted">时</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="rack-actions">
+        <button type="button" class="btn btn-primary" style="flex:1" id="btn-save-cfg">保存配置</button>
+      </div>
+      <div class="rack-hint muted" id="cfg-hint">退租与上限保存后实时生效（含运行中 G4）</div>
       <div class="rack-foot mono">
         <span>空闲退租倒计时</span>
         <strong id="idle-timer">--:-- / 10:00</strong>
@@ -268,12 +305,15 @@
             </div>
           </div>
           <div id="new-key-banner" class="banner banner-ok" hidden>
-            <span>请立即保存新密钥（仅显示一次）：<code id="new-key-raw" class="mono"></code></span>
-            <button type="button" class="btn btn-xs" id="btn-copy-newkey">复制密钥</button>
+            <span>新密钥已就绪（随时可在下方复制或一键接入 Agent）：<code id="new-key-raw" class="mono"></code></span>
+            <div style="display:flex;gap:6px;flex-shrink:0;">
+              <button type="button" class="btn btn-xs" id="btn-copy-newkey">复制密钥</button>
+              <button type="button" class="btn btn-xs btn-primary" id="btn-import-newkey">接入 Agent</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>名称</th><th>掩码</th><th>唤醒开卡权限</th><th>RPM</th><th>调用量</th><th>状态</th><th>操作</th></tr></thead>
+              <thead><tr><th>名称</th><th>密钥</th><th>唤醒开卡权限</th><th>RPM</th><th>调用量</th><th>状态</th><th>操作</th></tr></thead>
               <tbody id="keys-tbody"></tbody>
             </table>
           </div>
@@ -337,16 +377,71 @@
   </main>
 </div>
 
+<!-- Secondary Confirmation Modal (Delete / Rotate Key) -->
+<div id="confirm-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+  <div class="modal-card">
+    <h2 id="confirm-title" style="margin:0 0 8px;font-size:15px;">确认操作</h2>
+    <p class="muted" id="confirm-desc" style="margin:0 0 16px;"></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+      <button type="button" class="btn" id="btn-confirm-cancel">取消</button>
+      <button type="button" class="btn btn-danger" id="btn-confirm-ok">确认</button>
+    </div>
+  </div>
+</div>
+
+<!-- One-Click Agent / DeepSeek Harness Import Modal -->
+<div id="agent-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="agent-modal-title" hidden>
+  <div class="modal-card modal-wide">
+    <div class="tray-head" style="margin-bottom:10px;">
+      <div>
+        <h2 id="agent-modal-title" style="margin:0;font-size:15px;">一键接入 Agent / DeepSeek Harness</h2>
+        <div class="muted mono" id="agent-key-subtitle" style="margin-top:2px;">密钥：--</div>
+      </div>
+      <button type="button" class="btn btn-xs" id="btn-agent-close" aria-label="关闭导入窗口">关闭</button>
+    </div>
+
+    <div class="agent-toolbar">
+      <div class="seg-group" style="max-width:260px;" role="group" aria-label="接入端点类型">
+        <button type="button" class="seg-opt selected" data-epmode="local">本地端点</button>
+        <button type="button" class="seg-opt" data-epmode="tunnel">公网隧道</button>
+      </div>
+      <label class="inline-check"><input type="checkbox" id="agent-set-default" />设为默认模型</label>
+      <code class="mono agent-ep-preview" id="agent-active-url">http://127.0.0.1:18080/v1</code>
+    </div>
+    <div id="agent-ep-warn" class="form-error" style="margin-bottom:10px;" hidden></div>
+
+    <div class="agent-section-label">自动写入本机配置（自动备份 .bak）</div>
+    <div class="agent-grid" id="agent-targets"></div>
+    <div id="agent-result" class="banner banner-ok" style="margin:10px 0 0;flex-direction:column;align-items:flex-start;gap:4px;" hidden></div>
+
+    <div class="agent-section-label" style="margin-top:14px;">手动复制配置 / 启动命令</div>
+    <div class="preset-chips" style="margin-bottom:8px;" role="tablist" aria-label="其他客户端配置片段" id="agent-snip-tabs">
+      <button type="button" class="mini-chip active" data-snip="cursor" role="tab" aria-selected="true">Cursor</button>
+      <button type="button" class="mini-chip" data-snip="cline" role="tab" aria-selected="false">Cline / Roo</button>
+      <button type="button" class="mini-chip" data-snip="claude_env" role="tab" aria-selected="false">环境变量 / CLI</button>
+      <button type="button" class="mini-chip" data-snip="cherry_aider" role="tab" aria-selected="false">Cherry / Aider</button>
+    </div>
+    <pre class="log-pre mono snippet-pre" id="agent-snip-body">加载中...</pre>
+    <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+      <button type="button" class="btn btn-primary" id="btn-copy-snippet">复制当前配置片段</button>
+    </div>
+  </div>
+</div>
+
 <!-- Desktop Close Protection Modal -->
 <div id="close-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="close-title" hidden>
-  <div class="modal-card">
+  <div class="modal-card modal-close">
     <h2 id="close-title" style="margin:0 0 8px;font-size:15px;">G4 GPU 正在运行或启动中</h2>
-    <p class="muted" style="margin:0 0 12px;">直接关闭窗口可能忘记释放算力（约 8.9 CU/h）。请选择操作：</p>
-    <label class="inline-check" style="margin-bottom:14px;"><input type="checkbox" id="close-remember" />记住我的选择</label>
+    <p class="muted" id="close-desc" style="margin:0 0 12px;">请选择退出方式。选择「保留云端 G4 仅退出」后，下次打开控制台会自动重新发现并接管；若断连超时 15 分钟，云端死人开关仍会兜底释放。</p>
+    <div id="close-busy-box" class="banner banner-warn" style="margin:0 0 12px;" hidden>
+      <span id="close-busy-text">正在安全退租并释放云端 G4 资源，完成后将自动退出…</span>
+    </div>
+    <label class="inline-check" id="close-remember-wrap" style="margin-bottom:14px;"><input type="checkbox" id="close-remember" />记住我的选择</label>
     <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
       <button type="button" class="btn" id="btn-close-cancel">取消</button>
       <button type="button" class="btn btn-primary" id="btn-close-tray">收起到托盘</button>
-      <button type="button" class="btn btn-danger" id="btn-close-stop">立即退租并退出</button>
+      <button type="button" class="btn" id="btn-close-keep-exit">保留云端 G4 仅退出</button>
+      <button type="button" class="btn btn-danger" id="btn-close-stop">立即退租释放 G4 并退出</button>
     </div>
   </div>
 </div>

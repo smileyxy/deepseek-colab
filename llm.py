@@ -63,6 +63,7 @@ DEFAULTS = {
     'draft': True,
     'context': 262144,
     'effort': '50',
+    'idle_enabled': True,
     'idle_min': 10,
     'max_hours': 6,
     'uncensor': True,
@@ -84,9 +85,10 @@ def load_settings():
 
 
 def save_settings_dict(updates):
-    """Validate and atomically persist updated settings, refreshing module globals."""
+    """Validate and atomically persist updated settings, refreshing module globals and live watchdogs."""
     global IDLE_MIN, MAX_HOURS, QUEUE_TIMEOUT_MIN
     cur = load_settings()
+    wd_changed = False
     for k, v in (updates or {}).items():
         if k not in DEFAULTS:
             continue
@@ -108,15 +110,29 @@ def save_settings_dict(updates):
             if not ev:
                 raise ValueError('effort must be 1-100, low, high, or max')
             cur[k] = ev
+        elif k == 'idle_enabled':
+            nv_b = bool(v)
+            if nv_b != bool(cur.get('idle_enabled', True)):
+                wd_changed = True
+            cur[k] = nv_b
         elif k == 'idle_min':
-            nv = number(v, 1, 120)
-            if nv is None:
-                raise ValueError('idle_min must be 1-120')
-            cur[k] = nv
+            nv0 = number(v, 0, 720)
+            if nv0 is None:
+                raise ValueError('idle_min must be 1-720 (or 0 to disable)')
+            if nv0 == 0:
+                cur['idle_enabled'] = False
+                cur['idle_min'] = max(1, int(cur.get('idle_min') or 10))
+                wd_changed = True
+            else:
+                if nv0 != cur.get('idle_min'):
+                    wd_changed = True
+                cur[k] = nv0
         elif k == 'max_hours':
             nv = number(v, 1, 24)
             if nv is None:
                 raise ValueError('max_hours must be 1-24')
+            if nv != cur.get('max_hours'):
+                wd_changed = True
             cur[k] = nv
         elif k == 'queue_timeout_min':
             nv = number(v, 1, 180)
@@ -128,8 +144,8 @@ def save_settings_dict(updates):
                 raise ValueError('tunnel_mode must be gateway or vm')
             cur[k] = str(v)
         elif k == 'close_action':
-            if str(v) not in ('ask', 'tray', 'stop_exit'):
-                raise ValueError('close_action must be ask, tray, or stop_exit')
+            if str(v) not in ('ask', 'tray', 'stop_exit', 'exit'):
+                raise ValueError('close_action must be ask, tray, stop_exit, or exit')
             cur[k] = str(v)
         elif k in ('images', 'draft', 'uncensor', 'build_cache', 'stop_on_sleep'):
             cur[k] = bool(v)
@@ -143,7 +159,22 @@ def save_settings_dict(updates):
     IDLE_MIN = float(os.environ.get('LLM_IDLE_MIN') or cur['idle_min'])
     MAX_HOURS = float(os.environ.get('LLM_MAX_HOURS') or cur['max_hours'])
     QUEUE_TIMEOUT_MIN = float(os.environ.get('LLM_QUEUE_TIMEOUT_MIN') or cur['queue_timeout_min'])
+    if wd_changed and ACTIVE_MGR[0] is not None:
+        push_vm_watchdog_overrides_async(ACTIVE_MGR[0])
     return dict(cur)
+
+
+def effective_idle_min():
+    """Return effective idle timeout in minutes (0.0 means idle auto-stop disabled)."""
+    env_val = os.environ.get('LLM_IDLE_MIN')
+    if env_val is not None and str(env_val).strip() != '':
+        try:
+            return max(0.0, float(env_val))
+        except ValueError:
+            pass
+    if not SETTINGS.get('idle_enabled', True):
+        return 0.0
+    return max(0.0, float(IDLE_MIN))
 
 
 SETTINGS = load_settings()
@@ -200,6 +231,7 @@ _cache = {}
 AUTH = None
 LEDGER = None
 TUNNEL = None
+ACTIVE_MGR = [None]
 
 
 def get_auth():
@@ -435,7 +467,7 @@ def profile():
         'MODEL_GEN': gen,
         'ENGRAM_MODE': active_engram_mode(),
         'DRAFT': '1' if active_draft() else '0',
-        'IDLE_MIN': str(int(IDLE_MIN) if IDLE_MIN == int(IDLE_MIN) else IDLE_MIN),
+        'IDLE_MIN': '0' if effective_idle_min() <= 0 else str(int(IDLE_MIN) if IDLE_MIN == int(IDLE_MIN) else IDLE_MIN),
         'MAX_HOURS': str(int(MAX_HOURS) if MAX_HOURS == int(MAX_HOURS) else MAX_HOURS),
         'HOST_HEARTBEAT_TIMEOUT_S': str(int(os.environ.get('HOST_HEARTBEAT_TIMEOUT_S', '900'))),
     }
@@ -568,6 +600,41 @@ def sync_vm_client_keys():
     ) % payload
     rc, out = colab(['exec', '-s', NAME, '--timeout', '30'], 45, code)
     return rc == 0 and 'KEYS_SYNCED' in (out or '')
+
+
+def sync_vm_client_keys_async(mgr=None):
+    """Non-blocking VM key sync: instant no-op when GPU is off; background thread when ready."""
+    if mgr is not None and mgr.state != 'ready':
+        return False
+    threading.Thread(target=sync_vm_client_keys, daemon=True).start()
+    return True
+
+
+def push_vm_watchdog_overrides_async(mgr=None):
+    """Push live idle_min / max_hours changes to a running Colab VM's vm_watchdog.py."""
+    if mgr is None or mgr.state != 'ready' or os.environ.get('LLM_COLAB'):
+        return False
+    payload = json.dumps({
+        'idle_min': effective_idle_min(),
+        'max_hours': float(MAX_HOURS),
+        'updated_at': time.time(),
+    })
+
+    def _push():
+        code = (
+            'import os\n'
+            'os.makedirs("/content/res", exist_ok=True)\n'
+            'p="/content/res/watchdog_overrides.json"\n'
+            'open(p+".tmp","w").write(%r)\n'
+            'os.replace(p+".tmp", p)\n'
+            'print("WD_OVERRIDES_OK")\n'
+        ) % payload
+        rc, out = colab(['exec', '-s', NAME, '--timeout', '30'], 45, code)
+        if rc == 0 and 'WD_OVERRIDES_OK' in (out or ''):
+            log('pushed live watchdog overrides to VM: %s' % payload, echo=False)
+
+    threading.Thread(target=_push, daemon=True).start()
+    return True
 
 
 def _win_start(pid):
@@ -748,6 +815,12 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None):
             t_mgr.stop_vm(vmx)
     except Exception:
         pass
+    was_allocated = bool(s.get('adopted') or 'allocated' in (s.get('stages') or {}) or 'stages' not in s)
+    if not was_allocated and not session_alive():
+        _cache['stopped'] = (None, None)
+        log('down (%s): cancelled before GPU allocation (0.00 CU)' % reason)
+        cleanup_local(s)
+        return False
     if session_alive():
         vmx('rm -rf /content/secrets; echo CLEANED', 30)
         for _ in range(3):
@@ -758,14 +831,14 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None):
     still = session_alive()
     bal, rate = usage()
     eff_rate = rate if (rate and rate > 0) else G4_CU_PER_HOUR
-    ran = time.time() - s['t0'] if s.get('t0') else None
+    ran = time.time() - s['t0'] if (s.get('t0') and was_allocated) else None
     cu = ran / 3600 * eff_rate if ran is not None else None
     log('down (%s): session %s, balance %s CU%s' % (
         reason, 'STILL ACTIVE, run: llm.py down' if still else 'stopped', bal,
         ', ran %s, about %.2f CU' % (mmss(ran), cu) if ran is not None else ''
     ))
     _cache['stopped'] = (cu, ran)
-    if s.get('t0') and not still:
+    if s.get('t0') and was_allocated and not still:
         try:
             get_ledger().record_session(
                 session_name=NAME,
@@ -928,18 +1001,25 @@ def spawn_watchdog(t0):
 
 
 def watchdog(name, t0, deadline):
-    poll, orphan = max(1.0, min(30.0, IDLE_MIN * 6)), None
+    orphan = None
     while os.path.exists(SESSION):
         s = load_session()
         if s is not None and (s.get('name') != name or abs(s.get('t0', 0) - t0) > 1e-3):
             return
+        cur_cfg = load_settings()
+        eff_max_h = float(os.environ.get('LLM_MAX_HOURS') or cur_cfg.get('max_hours') or MAX_HOURS)
+        eff_deadline = t0 + eff_max_h * 3600.0 + min(120.0, eff_max_h * 180.0)
+        eff_idle_on = bool(cur_cfg.get('idle_enabled', True))
+        orphan_wait_min = float(os.environ.get('LLM_IDLE_MIN') or cur_cfg.get('idle_min') or IDLE_MIN) if eff_idle_on else 15.0
+        orphan_wait_min = max(1.0, orphan_wait_min)
+        poll = max(1.0, min(30.0, orphan_wait_min * 6))
         now, why = time.time(), None
-        if now >= deadline:
-            why = 'hard stop after %.2f h' % MAX_HOURS
+        if now >= eff_deadline:
+            why = 'hard stop after %.2f h' % eff_max_h
         elif s is not None:
             orphan = None if alive(s.get('serve')) else (orphan or now)
-            if orphan and now - orphan >= IDLE_MIN * 60:
-                why = 'proxy gone for %.1f min' % IDLE_MIN
+            if orphan and now - orphan >= orphan_wait_min * 60:
+                why = 'proxy gone for %.1f min' % orphan_wait_min
         if why:
             log('watchdog %s: %s, stopping the VM' % (name, why))
             kill_rec((s or {}).get('tunnel'))
@@ -950,7 +1030,7 @@ def watchdog(name, t0, deadline):
                 time.sleep(5)
             log('watchdog %s: session %s' % (name, 'STILL ACTIVE' if session_alive(name) else 'stopped'))
             return
-        time.sleep(max(0.2, min(poll, deadline - now)))
+        time.sleep(max(0.2, min(poll, eff_deadline - now)))
 
 
 def drain(p, on_create=None):
@@ -1005,7 +1085,10 @@ class Manager:
             self.extra_idle_s += max(0.0, float(minutes_add) * 60.0)
 
     def _effective_idle_limit_s(self):
-        return IDLE_MIN * 60.0 + self.extra_idle_s
+        em = effective_idle_min()
+        if em <= 0:
+            return 0.0
+        return em * 60.0 + self.extra_idle_s
 
     def acquire(self, on_tick=None, every=KEEPALIVE_S):
         t0 = time.time()
@@ -1049,6 +1132,33 @@ class Manager:
         with self.cond:
             if self.state == 'off':
                 self._begin(False)
+
+    def discover_cloud_async(self):
+        """Adopt local session immediately if present and proactively scan Colab cloud sessions + balance."""
+        if os.path.exists(SESSION):
+            self.adopt()
+        if os.environ.get('LLM_COLAB') and not os.path.exists(SESSION):
+            return
+
+        def _probe():
+            try:
+                rc, out = colab(['sessions'], 45)
+                if rc == 0:
+                    self.orphans = wd_mod.find_orphan_sessions(out, NAME)
+                    if ('[%s]' % NAME) in (out or '') and self.state == 'off':
+                        log('discovered live cloud session %s on startup, adopting it' % NAME)
+                        self.adopt()
+            except Exception:
+                pass
+            if self.last_balance is None:
+                try:
+                    bal, _ = usage()
+                    if bal is not None:
+                        self.last_balance, self.last_balance_ts = bal, time.time()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_probe, daemon=True).start()
 
     def start_async(self, no_wait=False):
         with self.cond:
@@ -1098,9 +1208,10 @@ class Manager:
 
     def request_stop(self, reason, only_idle=False):
         with self.cond:
-            if only_idle and not (self.state == 'ready' and self.active == 0 and
-                                  time.time() - self.last_activity > self._effective_idle_limit_s()):
-                return
+            if only_idle:
+                lim = self._effective_idle_limit_s()
+                if lim <= 0 or not (self.state == 'ready' and self.active == 0 and time.time() - self.last_activity > lim):
+                    return
             if self.state == 'starting':
                 self.stop_reason = reason
                 self.cancel_event.set()
@@ -1149,6 +1260,7 @@ class Manager:
         if session_alive():
             log('session %s is running, adopting it' % NAME)
             s = s or {'name': NAME, 'started': time.strftime('%Y-%m-%dT%H:%M:%S'), 't0': time.time(), 'stages': {}}
+            s['adopted'] = True
             s.pop('stopping', None)
             s['serve'] = me()
             if not alive(s.get('watchdog')):
@@ -1476,14 +1588,18 @@ class Manager:
                                 idle_s = fused_idle
                     except Exception:
                         pass
-                # Send compliant activity-coupled kernel heartbeat every 10 min ONLY inside active window
-                if not os.environ.get('LLM_COLAB') and wd_mod.should_send_host_heartbeat(now, last_hb, idle_s, IDLE_MIN + self.extra_idle_s / 60.0):
+                # Send compliant activity-coupled kernel heartbeat every 10 min (or continuously when idle stop is off)
+                em = effective_idle_min()
+                hb_idle_min = 0.0 if em <= 0 else (em + self.extra_idle_s / 60.0)
+                if not os.environ.get('LLM_COLAB') and wd_mod.should_send_host_heartbeat(now, last_hb, idle_s, hb_idle_min):
                     self.last_heartbeat = now
                     try:
                         vmx('date +%s > /content/res/host_heartbeat', 20)
                     except Exception:
                         pass
-                self.request_stop('idle %.1f min' % (self._effective_idle_limit_s() / 60.0), only_idle=True)
+                idle_lim_s = self._effective_idle_limit_s()
+                if idle_lim_s > 0:
+                    self.request_stop('idle %.1f min' % (idle_lim_s / 60.0), only_idle=True)
                 if p is not None and p.poll() is not None:
                     self._start_repair()
             elif st == 'off' and os.path.exists(SESSION) and now - self.last_retry > 60:
@@ -1518,7 +1634,8 @@ class Manager:
                 'cu': ran / 3600 * G4_CU_PER_HOUR if ran is not None else None,
                 'last_stop': self.last_stop,
                 'idle_s': round(time.time() - self.last_activity),
-                'idle_stop_min': round(self._effective_idle_limit_s() / 60.0, 1),
+                'idle_enabled': effective_idle_min() > 0,
+                'idle_stop_min': 0 if effective_idle_min() <= 0 else round(self._effective_idle_limit_s() / 60.0, 1),
                 'max_hours': MAX_HOURS,
                 'started': s.get('started'),
                 'stages': s.get('stages'),
@@ -1707,11 +1824,20 @@ class Handler(BaseHTTPRequestHandler):
                 return []
             return [redact(l) for l in raw.decode('utf-8', 'replace').splitlines()[-limit:]]
 
+        def _on_key_rotated(key_id):
+            if key_id == 'local-default':
+                _cache.pop('key', None)
+                try:
+                    write_opencode()
+                except Exception:
+                    pass
+
         return {
             'mgr': mgr,
             'auth': get_auth(),
             'ledger': get_ledger(),
             'tunnel': get_tunnel(),
+            'state_dir': STATE,
             'host': HOST,
             'port': getattr(self.server, 'server_port', PORT),
             'get_settings': lambda: dict(SETTINGS),
@@ -1721,6 +1847,9 @@ class Handler(BaseHTTPRequestHandler):
             'get_orphans': lambda: list(mgr.orphans),
             'clean_orphans': lambda: [colab(['stop', '-s', o['name']], 60)[0] == 0 for o in list(mgr.orphans) if o.get('name') != '?'],
             'sync_vm_keys': sync_vm_client_keys,
+            'sync_vm_keys_async': lambda: sync_vm_client_keys_async(mgr),
+            'on_key_rotated': _on_key_rotated,
+            'shutting_down': getattr(self.server, 'shutting_down', None),
             'vmx_fn': vmx,
             'master_key': api_key,
             'start_async': mgr.start_async,
@@ -1942,6 +2071,10 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = not IS_WIN
 
+    def __init__(self, *args, **kwargs):
+        self.shutting_down = threading.Event()
+        super().__init__(*args, **kwargs)
+
     def server_bind(self):
         if IS_WIN:
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -1973,12 +2106,12 @@ def serve(detached=False):
         release_lock()
         sys.exit('cannot serve on %s:%d: %s (another program on this port? set LLM_PORT)' % (BIND, PORT, e))
     srv.mgr = Manager()
+    ACTIVE_MGR[0] = srv.mgr
     srv.desktop_mode = False
     for sig in ('SIGTERM', 'SIGBREAK', 'SIGHUP'):
         if hasattr(signal, sig):
             signal.signal(getattr(signal, sig), _interrupt)
-    if os.path.exists(SESSION):
-        srv.mgr.adopt()
+    srv.mgr.discover_cloud_async()
     pg = power_guard.WindowsPowerGuard(
         on_event=lambda r: srv.mgr.request_stop(r),
         enabled=bool(SETTINGS.get('stop_on_sleep', True)),
@@ -2087,7 +2220,7 @@ def settings_summary():
         describe(*choice()),
         'draft %s' % ('on' if active_draft() else 'off'),
         'effort %s' % SETTINGS['effort'],
-        'idle stop %g min' % IDLE_MIN,
+        'idle stop off' if effective_idle_min() <= 0 else ('idle stop %g min' % effective_idle_min()),
         'hard stop %g h' % MAX_HOURS,
         'uncensored' if active_uncensor() else 'standard model',
     ))
@@ -2115,7 +2248,12 @@ def choose_settings(force=False):
     new['context'] = pick('Context', '32K, 64K, 131K or 262K', short_context(context_value(old['context']) or 262144), context_value)
     print('  %s%s' % (' ' * 12, paint(speed_note(new['images'], new['context']), 'dim')))
     new['effort'] = pick('Effort', 'ds41: 1-100, low, high, max', old['effort'], effort_value)
-    new['idle_min'] = pick('Idle stop', 'minutes, 1-120', old['idle_min'], lambda t: number(t, 1, 120))
+    new['idle_min'] = pick('Idle stop', 'minutes, 1-720 (0 off)', old['idle_min'], lambda t: number(t, 0, 720))
+    if new['idle_min'] == 0:
+        new['idle_enabled'] = False
+        new['idle_min'] = max(1, int(old.get('idle_min') or 10))
+    else:
+        new['idle_enabled'] = True
     new['max_hours'] = pick('Hard stop', 'hours, 1-24', old['max_hours'], lambda t: number(t, 1, 24))
     new['uncensor'] = pick('Safety', 'y uncensored, n standard', 'y' if old['uncensor'] else 'n', yes_no)
     save_settings_dict(new)
@@ -2142,9 +2280,14 @@ def watch(port):
             prev = state
             spent = 'ran %s · %s' % (mmss(st['ran']), units(st['cu'])) if st.get('ran') is not None else ''
             if state == 'ready':
-                left = min(st['idle_stop_min'] * 60 - st['idle_s'], st['max_hours'] * 3600 - (st['ran'] or 0))
-                doing = ('answering %d request%s' % (st['active'], '' if st['active'] == 1 else 's') if st['active']
-                         else 'idle %s · stops in %s' % (mmss(st['idle_s']), mmss(left)))
+                idle_lim = float(st.get('idle_stop_min') or 0)
+                if idle_lim <= 0:
+                    cap_left = max(0, st['max_hours'] * 3600 - (st['ran'] or 0))
+                    idle_txt = 'idle stop off · cap %s' % mmss(cap_left)
+                else:
+                    left = min(idle_lim * 60 - st['idle_s'], st['max_hours'] * 3600 - (st['ran'] or 0))
+                    idle_txt = 'idle %s · stops in %s' % (mmss(st['idle_s']), mmss(left))
+                doing = ('answering %d request%s' % (st['active'], '' if st['active'] == 1 else 's') if st['active'] else idle_txt)
                 live.put([('  ', ()), (dots[0] + ' GPU running', ('green', 'bold')), ('   ' + doing + '   ', ()), (spent, ('dim',))])
             elif state in ('starting', 'stopping'):
                 what = 'starting · ' + st['stage'] if state == 'starting' else 'stopping'
@@ -2405,8 +2548,10 @@ def cmd_status():
             conn.close()
             gpu = {'off': 'off, starts on the next request', 'starting': 'starting: ' + st['stage']}.get(st['state'], st['state'])
             if st['state'].startswith('ready'):
+                idle_lim = float(st.get('idle_stop_min') or 0)
+                idle_label = 'off' if idle_lim <= 0 else minutes(idle_lim)
                 gpu = '%s, idle %s of %s, %d request%s served, ran %s, %s' % (
-                    st['state'], mmss(st['idle_s']), minutes(st['idle_stop_min']), st['served'], '' if st['served'] == 1 else 's',
+                    st['state'], mmss(st['idle_s']), idle_label, st['served'], '' if st['served'] == 1 else 's',
                     mmss(st['ran'] or 0), units(st['cu'] or 0))
             rows += [('Endpoint', 'http://%s:%d/v1 · %s' % (HOST, held['port'], describe(*held['choice']) if held.get('choice') else '')),
                      ('GPU', gpu)]

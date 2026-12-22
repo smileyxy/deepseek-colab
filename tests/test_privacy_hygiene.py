@@ -27,6 +27,7 @@ SECRET_PATTERNS = (
 LOCAL_PATH_PATTERNS = (
     ('Hardcoded Colab path', re.compile(r'[Dd]:[\\/]{1,2}Colab')),
     ('Hardcoded Project path', re.compile(r'[Dd]:[\\/]{1,2}Project')),
+    ('Hardcoded DeepSeekHarness path', re.compile(r'[Dd]:[\\/]{1,2}DeepSeekHarness')),
     ('Hardcoded PythonEnv', re.compile(r'PythonEnv', re.IGNORECASE)),
     ('Hardcoded user home', re.compile(r'[Cc]:[\\/]{1,2}Users[\\/]{1,2}Administrator', re.IGNORECASE)),
 )
