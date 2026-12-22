@@ -1,0 +1,64 @@
+services:
+  deepseek-colab:
+    build: .
+    container_name: deepseek-colab
+    restart: unless-stopped
+    stop_grace_period: 45s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Asia/Shanghai}
+      LLM_STATE: /data/state
+      LLM_BIND: 0.0.0.0
+      LLM_PORT: 18080
+      LLM_TRUST_PROXY: ${LLM_TRUST_PROXY:-1}
+      LLM_ALLOWED_HOSTS: ${LLM_ALLOWED_HOSTS:-}
+      LLM_ADMIN_KEY: ${LLM_ADMIN_KEY:-}
+      LLM_MODEL_GEN: ${LLM_MODEL_GEN:-1214}
+      LLM_ENGRAM_MODE: ${LLM_ENGRAM_MODE:-full}
+      LLM_IMAGES: ${LLM_IMAGES:-1}
+      LLM_DRAFT: ${LLM_DRAFT:-1}
+      LLM_CONTEXT: ${LLM_CONTEXT:-262144}
+      UNCENSOR: ${UNCENSOR:-1}
+      LLM_IDLE_MIN: ${LLM_IDLE_MIN:-10}
+      LLM_MAX_HOURS: ${LLM_MAX_HOURS:-6}
+      LLM_MIN_BALANCE: ${LLM_MIN_BALANCE:-5}
+      LLM_QUEUE_TIMEOUT_MIN: ${LLM_QUEUE_TIMEOUT_MIN:-30}
+      STOP_VM_ON_EXIT: ${STOP_VM_ON_EXIT:-1}
+      CF_TUNNEL_DOMAIN: ${CF_TUNNEL_DOMAIN:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+      LLM_KEYRING_PASSPHRASE: ${LLM_KEYRING_PASSPHRASE:-}
+      PYTHON_KEYRING_BACKEND: core.headless_keyring.FileKeyring
+    volumes:
+      - ./state:/data/state
+    ports:
+      # Bound to loopback by default; SWAG / cloudflared reach it over Docker network
+      - "127.0.0.1:18080:18080"
+    networks:
+      - default
+      # Uncomment if attaching directly to an existing LinuxServer SWAG network:
+      # - swag
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: deepseek-colab-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      deepseek-colab:
+        condition: service_healthy
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate run
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+
+networks:
+  default:
+    driver: bridge
+  # swag:
+  #   external: true

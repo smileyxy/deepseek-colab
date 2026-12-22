@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs uncensored DeepSeek-V4.1-Flash on a Google Colab G4 behind a local OpenAI-compatible endpoint; see README.md."""
+"""Runs DeepSeek-V4.1-Flash (1214 default + 1017 preserved) on a Google Colab G4 behind an authenticated OpenAI-compatible gateway."""
 import sys
 
 if sys.version_info < (3, 9):
@@ -8,40 +8,142 @@ import hmac, http.client, io, json, os, re, secrets, shlex, shutil, signal, sock
 import threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-USAGE = '''usage: python3 llm.py COMMAND [--fast]
-  up            set up on first use, start the GPU and print the endpoint (base URL, API key, models)
-  down          stop the GPU and the local endpoint
-  status        endpoint state, Colab balance and session
-  watch         live view: GPU on or off, idle countdown to the auto-stop, cost so far (up shows it too)
-  settings      change the saved defaults: image input, context, reasoning effort, idle stop, hard stop, uncensored
+ROOT = os.path.dirname(os.path.realpath(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+if os.path.join(ROOT, 'vm') not in sys.path:
+    sys.path.insert(0, os.path.join(ROOT, 'vm'))
+
+import models as vm_models
+from core import allocator as g4_allocator
+from core import auth as auth_mod
+from core import gateway as admin_gw
+from core import headless_keyring
+from core import ledger as ledger_mod
+from core import power_guard
+from core import tunnel as tunnel_mod
+from core import watchdog as wd_mod
+
+headless_keyring.enable_headless_keyring_env()
+
+USAGE = '''usage: python3 llm.py COMMAND [OPTIONS]
+  up            set up on first use, start the G4 GPU and print the endpoint
+  down          stop the GPU and the local endpoint (--all also stops foreground serve)
+  status        endpoint state, Colab balance, orphans, and session
+  watch         live view: GPU on or off, idle countdown to the auto-stop, cost so far
+  settings      change the saved defaults (model 1214/1017, Engram, vision, DSpark, effort, idle/hard stop)
+  desktop       launch the Windows native tray + WebView2 desktop console
+  key ...       manage keys: list | add LABEL [--no-cold-start] [--rpm N] | revoke ID | admin-rotate
+  tunnel ...    manage Cloudflare Tunnel: on [--mode gateway|vm] | off | status | config --domain D [--token-stdin]
+  auth ...      portable headless OAuth2 bundle: export FILE | import FILE
   ask TEXT      send one question and stream the answer (--max for reasoning effort max)
-  opencode ...  start opencode with this endpoint configured, in any shell; arguments go to opencode
+  opencode ...  start opencode with this endpoint configured; arguments go to opencode
   logs          local log plus the GPU's boot timeline and server log
   setup         install and log in only, start nothing
-  serve         run the endpoint in the foreground (Ctrl+C stops the GPU too)
-  --fast        this run only: text only, 131K context, the faster layout (118.7 instead of 105.6 tok/s)
-env: LLM_PORT (18080) LLM_IDLE_MIN (10) LLM_MAX_HOURS (6) LLM_MIN_BALANCE (5) LLM_IMAGES (0|1) LLM_CONTEXT (4096-262144)
-     LLM_PROFILE (default|fast presets) LLM_BIND (127.0.0.1)
-     HF_TOKEN (optional Hugging Face token for the downloads) LLM_YES=1 (answer yes to install prompts) LLM_BOOT_ENV ("K=V ...")
-     LLM_SESSION LLM_COLAB LLM_STATE LLM_VM_DIR; tests: LLM_SSH_CMD LLM_TUNNEL_PORT LLM_POLL_S'''
+  serve         run the unified gateway in the foreground (Ctrl+C stops the GPU too)
+options for up: --model 1214|1017  --engram full|compact|lite  --fast  --no-vision  --no-draft  --censored  --no-wait
+env: LLM_MODEL_GEN (1214|1017) LLM_ENGRAM_MODE (full|compact|lite) LLM_DRAFT (0|1) LLM_IMAGES (0|1) LLM_CONTEXT
+     LLM_PROFILE (default|fast) LLM_PORT (18080) LLM_BIND (127.0.0.1) LLM_ADMIN_KEY LLM_ALLOWED_HOSTS LLM_TRUST_PROXY
+     LLM_IDLE_MIN (10) LLM_MAX_HOURS (6) LLM_MIN_BALANCE (5) LLM_QUEUE_TIMEOUT_MIN (30) LLM_BUILD_CACHE (1)
+     CF_TUNNEL_DOMAIN CF_TUNNEL_TOKEN HF_TOKEN LLM_YES=1 LLM_SESSION LLM_COLAB LLM_STATE LLM_VM_DIR'''
 
 IS_WIN = os.name == 'nt'
-ROOT = os.path.dirname(os.path.realpath(__file__))
 STATE = os.path.abspath(os.environ.get('LLM_STATE') or os.path.join(ROOT, 'state'))
 KEY_FILE, SSH_KEY = os.path.join(STATE, 'api_key'), os.path.join(STATE, 'id_ed25519')
 SESSION, LOCK, LOG = (os.path.join(STATE, f) for f in ('session.json', 'serve.lock', 'llm.log'))
 SETTINGS_FILE = os.path.join(STATE, 'settings.json')
+CACHE_DIR = os.path.join(STATE, 'cache')
+BUILD_CACHE_TGZ = os.path.join(CACHE_DIR, 'llama-b11963-sm120.tgz')
+BUILD_CACHE_SHA = os.path.join(CACHE_DIR, 'llama-b11963-sm120.sha256')
 VM_DIR = os.path.abspath(os.environ.get('LLM_VM_DIR') or os.path.join(ROOT, 'vm'))
-DEFAULTS = {'images': True, 'context': 262144, 'effort': '50', 'idle_min': 10, 'max_hours': 6, 'uncensor': True}
+DEFAULTS = {
+    'model_gen': '1214',
+    'engram_mode': 'full',
+    'images': True,
+    'draft': True,
+    'context': 262144,
+    'effort': '50',
+    'idle_min': 10,
+    'max_hours': 6,
+    'uncensor': True,
+    'queue_timeout_min': 30,
+    'build_cache': True,
+    'tunnel_mode': 'gateway',
+    'stop_on_sleep': True,
+    'close_action': 'ask',
+}
 
 
 def load_settings():
     try:
-        with open(SETTINGS_FILE) as f:
+        with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
             saved = json.load(f)
     except (OSError, ValueError):
         saved = {}
     return dict(DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}) if isinstance(saved, dict) else dict(DEFAULTS)
+
+
+def save_settings_dict(updates):
+    """Validate and atomically persist updated settings, refreshing module globals."""
+    global IDLE_MIN, MAX_HOURS, QUEUE_TIMEOUT_MIN
+    cur = load_settings()
+    for k, v in (updates or {}).items():
+        if k not in DEFAULTS:
+            continue
+        if k == 'model_gen':
+            if str(v) not in vm_models.VALID_GENS:
+                raise ValueError('model_gen must be 1214 or 1017')
+            cur[k] = str(v)
+        elif k == 'engram_mode':
+            if str(v) not in vm_models.VALID_ENGRAM_MODES:
+                raise ValueError('engram_mode must be full, compact, or lite')
+            cur[k] = str(v)
+        elif k == 'context':
+            cv = context_value(v)
+            if not cv:
+                raise ValueError('context must be 4096-262144 or 32K/64K/131K/262K')
+            cur[k] = cv
+        elif k == 'effort':
+            ev = effort_value(v)
+            if not ev:
+                raise ValueError('effort must be 1-100, low, high, or max')
+            cur[k] = ev
+        elif k == 'idle_min':
+            nv = number(v, 1, 120)
+            if nv is None:
+                raise ValueError('idle_min must be 1-120')
+            cur[k] = nv
+        elif k == 'max_hours':
+            nv = number(v, 1, 24)
+            if nv is None:
+                raise ValueError('max_hours must be 1-24')
+            cur[k] = nv
+        elif k == 'queue_timeout_min':
+            nv = number(v, 1, 180)
+            if nv is None:
+                raise ValueError('queue_timeout_min must be 1-180')
+            cur[k] = nv
+        elif k == 'tunnel_mode':
+            if str(v) not in ('gateway', 'vm'):
+                raise ValueError('tunnel_mode must be gateway or vm')
+            cur[k] = str(v)
+        elif k == 'close_action':
+            if str(v) not in ('ask', 'tray', 'stop_exit'):
+                raise ValueError('close_action must be ask, tray, or stop_exit')
+            cur[k] = str(v)
+        elif k in ('images', 'draft', 'uncensor', 'build_cache', 'stop_on_sleep'):
+            cur[k] = bool(v)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    tmp = '%s.%d.tmp' % (SETTINGS_FILE, os.getpid())
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(cur, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, SETTINGS_FILE)
+    SETTINGS.clear()
+    SETTINGS.update(cur)
+    IDLE_MIN = float(os.environ.get('LLM_IDLE_MIN') or cur['idle_min'])
+    MAX_HOURS = float(os.environ.get('LLM_MAX_HOURS') or cur['max_hours'])
+    QUEUE_TIMEOUT_MIN = float(os.environ.get('LLM_QUEUE_TIMEOUT_MIN') or cur['queue_timeout_min'])
+    return dict(cur)
 
 
 SETTINGS = load_settings()
@@ -52,6 +154,7 @@ HOST = BIND if BIND not in ('', '0.0.0.0', '::') else '127.0.0.1'
 LOOPBACK = BIND in ('127.0.0.1', 'localhost', '::1')
 IDLE_MIN = float(os.environ.get('LLM_IDLE_MIN') or SETTINGS['idle_min'])
 MAX_HOURS = float(os.environ.get('LLM_MAX_HOURS') or SETTINGS['max_hours'])
+QUEUE_TIMEOUT_MIN = float(os.environ.get('LLM_QUEUE_TIMEOUT_MIN') or SETTINGS['queue_timeout_min'])
 MIN_BALANCE = float(os.environ.get('LLM_MIN_BALANCE', '5'))
 TUNNEL_PORT = int(os.environ.get('LLM_TUNNEL_PORT', '0'))
 POLL_S = float(os.environ.get('LLM_POLL_S', '15'))
@@ -59,31 +162,75 @@ HEALTH_S = min(1.0, POLL_S)
 BOOT_TIMEOUT, FAIL_COOLDOWN, KEEPALIVE_S, MAX_BODY, UPSTREAM_TIMEOUT = 1500, 60, 5, 64 << 20, 3600
 COLAB_CLI = 'google-colab-cli==0.7.5'
 G4_CU_PER_HOUR = 8.9
-# the two GPU memory layouts measured on the G4: 'default' fits images and 262K per request, 'fast' text only up to 131K
-LAYOUTS = {'default': {'UBATCH': '2048', 'MOE_CACHE_MIB': '70430', 'DYN': '110', 'DMA': '0', 'SPEED': '105.6'},
-           'fast': {'UBATCH': '3072', 'MOE_CACHE_MIB': '74231', 'DYN': '166', 'DMA': '1', 'SPEED': '118.7'}}
+# Preserved default layout table (1017 baseline; active generation layouts live in vm/models.py)
+LAYOUTS = {
+    'default': {'UBATCH': '2048', 'MOE_CACHE_MIB': '70430', 'DYN': '110', 'DMA': '0', 'SPEED': '105.6'},
+    'fast': {'UBATCH': '3072', 'MOE_CACHE_MIB': '74231', 'DYN': '166', 'DMA': '1', 'SPEED': '118.7'},
+}
 CONTEXTS = {'32k': 32768, '64k': 65536, '128k': 131072, '131k': 131072, '256k': 262144, '262k': 262144}
-BOOT_KEYS = ('CTX', 'UBATCH', 'MMPROJ', 'MOE_CACHE_MIB', 'DYN', 'DMA', 'DRAFT', 'UNCENSOR', 'WORKERS')
+BOOT_KEYS = ('CTX', 'UBATCH', 'MMPROJ', 'MOE_CACHE_MIB', 'DYN', 'DMA', 'DRAFT', 'UNCENSOR', 'WORKERS',
+             'MODEL_GEN', 'ENGRAM_MODE', 'IDLE_MIN', 'MAX_HOURS', 'HOST_HEARTBEAT_TIMEOUT_S', 'USE_BUILD_CACHE')
 VM_PORT = 18080
 NO_WINDOW, DETACHED, NEW_GROUP, BREAKAWAY = 0x08000000, 0x00000008, 0x00000200, 0x01000000
 CHILD_FLAGS = NO_WINDOW if IS_WIN else 0
 CHILD_ENV = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
 HOP = {'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
        'content-length', 'host', 'accept-encoding', 'expect', 'server', 'date'}
-STEPS = (('encoder', r'image encoder fetched', 'image encoder downloaded (1 GB)'),
-         ('patch', r'uncensor patch fetched', 'uncensored tensors downloaded (1.7 GB)'),
-         ('draft', r'draft fetched', 'draft model downloaded (8 GB)'),
-         ('model', r'backbone fetched', 'model downloaded (138 GB)'),
-         ('build', r'llama\.cpp built', 'llama.cpp built'),
-         ('loaded', r'healthy', 'model loaded onto the GPU'),
-         ('pinned', r'pin: ', 'RAM freed, cold experts pinned'),
-         ('engram', r'engram done', 'Engram table loaded (110 GB)'),
-         ('warm', r'first token', 'warmup answer done'))
-LATER = (('loaded', 'loading the model onto the GPU'), ('pinned', 'freeing RAM and pinning experts'),
-         ('engram', 'loading the Engram table (110 GB)'), ('warm', 'warming up'))
+STEPS = (
+    ('encoder', r'image encoder fetched', 'image encoder downloaded (1 GB)'),
+    ('patch', r'uncensor patch fetched', 'uncensored tensors ready'),
+    ('draft', r'draft fetched', 'draft model downloaded (8 GB)'),
+    ('model', r'backbone fetched', 'model downloaded (138 GB)'),
+    ('build', r'llama\.cpp built', 'llama.cpp ready'),
+    ('loaded', r'healthy', 'model loaded onto the GPU'),
+    ('pinned', r'pin: ', 'RAM freed, cold experts pinned'),
+    ('engram', r'engram done', 'Engram table ready'),
+    ('warm', r'first token', 'warmup answer done'),
+    ('watchdog', r'vm watchdog armed', 'VM dead-man watchdog armed'),
+)
+LATER = (
+    ('loaded', 'loading the model onto the GPU'),
+    ('pinned', 'freeing RAM and pinning experts'),
+    ('engram', 'loading the Engram table'),
+    ('warm', 'warming up'),
+)
 ECHO, TTY, COLOR = [True], [False], [False]
 _log_lock = threading.Lock()
 _cache = {}
+AUTH = None
+LEDGER = None
+TUNNEL = None
+
+
+def get_auth():
+    global AUTH
+    if AUTH is None:
+        AUTH = auth_mod.AuthManager(
+            STATE,
+            legacy_api_key_file=KEY_FILE,
+            admin_key_override=os.environ.get('LLM_ADMIN_KEY') or None,
+            log_fn=lambda m: log(m, echo=False),
+        )
+    return AUTH
+
+
+def get_ledger():
+    global LEDGER
+    if LEDGER is None:
+        LEDGER = ledger_mod.BillingLedger(STATE, default_rate_cu_per_hour=G4_CU_PER_HOUR)
+    return LEDGER
+
+
+def get_tunnel():
+    global TUNNEL
+    if TUNNEL is None:
+        TUNNEL = tunnel_mod.CloudflareTunnelManager(
+            STATE,
+            local_port=PORT,
+            on_host_change=lambda h: get_auth().set_dynamic_host(h),
+            log_fn=lambda m: log(m, echo=False),
+        )
+    return TUNNEL
 
 
 def init_console():
@@ -109,7 +256,6 @@ def paint(text, *styles):
 
 
 def glyph(fancy, plain):
-    # the classic Windows console font lacks these symbols; Windows Terminal (WT_SESSION) has them
     utf = 'utf' in (getattr(sys.stdout, 'encoding', None) or '').lower()
     return fancy if utf and (not IS_WIN or os.environ.get('WT_SESSION')) else plain
 
@@ -127,7 +273,6 @@ def minutes(n):
 
 
 def cli():
-    """This script's command as the user would type it here, for the hints we print."""
     py = 'python3'
     if IS_WIN:
         names = [n for n in ('python3', 'python') if shutil.which(n) and 'windowsapps' not in shutil.which(n).lower()]
@@ -139,8 +284,6 @@ def cli():
 
 
 class Live:
-    """The one status line under the step list: redrawn in place on a terminal, silent on a pipe."""
-
     def __init__(self):
         self.width, self.n = 0, 0
 
@@ -150,10 +293,9 @@ class Live:
             self.width = 0
 
     def put(self, parts):
-        """Draws (text, styles) parts; a line wider than the terminal is cut and drawn without colors."""
         if not TTY[0]:
             return
-        cols, plain = shutil.get_terminal_size((80, 24)).columns - 1, ''.join(t for t, styles in parts)
+        cols, plain = shutil.get_terminal_size((80, 24)).columns - 1, ''.join(t for t, _ in parts)
         self.clear()
         sys.stdout.write(plain[:cols] if len(plain) > cols else ''.join(paint(t, *styles) for t, styles in parts))
         sys.stdout.flush()
@@ -201,7 +343,6 @@ def colab_cmd():
 
 
 def context_value(text):
-    """Tokens per request: 32K, 64K, 131K, 262K or a number from 4096 to 262144 (rounded up to 256); None otherwise."""
     t = str(text).strip().lower().replace(',', '')
     if t in CONTEXTS:
         return CONTEXTS[t]
@@ -212,8 +353,32 @@ def short_context(n):
     return next((k.upper() for k, v in CONTEXTS.items() if v == n and k not in ('128k', '256k')), '{:,}'.format(n))
 
 
+def active_model_gen():
+    g = str(os.environ.get('LLM_MODEL_GEN') or SETTINGS.get('model_gen') or '1214')
+    return g if g in vm_models.VALID_GENS else '1214'
+
+
+def active_engram_mode():
+    m = str(os.environ.get('LLM_ENGRAM_MODE') or SETTINGS.get('engram_mode') or 'full').lower()
+    return m if m in vm_models.VALID_ENGRAM_MODES else 'full'
+
+
+def active_draft():
+    if os.environ.get('DRAFT') is not None:
+        return os.environ['DRAFT'] not in ('0', 'false', 'False', '')
+    if os.environ.get('LLM_DRAFT') is not None:
+        return os.environ['LLM_DRAFT'] not in ('0', 'false', 'False', '')
+    return bool(SETTINGS.get('draft', True))
+
+
+def active_uncensor():
+    if os.environ.get('UNCENSOR') is not None:
+        return os.environ['UNCENSOR'] not in ('0', 'false', 'False', '')
+    return bool(SETTINGS.get('uncensor', True))
+
+
 def choice():
-    """Image input and context per request in effect: LLM_PROFILE or --fast presets, then LLM_IMAGES and LLM_CONTEXT, then the settings."""
+    """Image input and context per request in effect."""
     images, context = bool(SETTINGS['images']), context_value(SETTINGS['context']) or 262144
     preset = os.environ.get('LLM_PROFILE')
     if preset:
@@ -231,20 +396,49 @@ def layout(images, context):
     return 'fast' if not images and context <= 131072 else 'default'
 
 
+def layout_info(model_gen=None, images=None, context=None):
+    gen = model_gen or active_model_gen()
+    if images is None or context is None:
+        images, context = choice()
+    name = layout(images, context)
+    info = vm_models.get_layout(gen, name)
+    info['name'] = name
+    return info
+
+
 def describe(images, context):
-    return '%s context · image input %s' % (short_context(context), 'on' if images else 'off')
+    gen = active_model_gen()
+    em = active_engram_mode()
+    return 'DeepSeek %s · %s context · image %s · engram %s' % (
+        gen, short_context(context), 'on' if images else 'off', em
+    )
 
 
 def model_efforts():
-    return (('ds41', str(SETTINGS['effort'])), ('ds41-max', 'max'))
+    gen = active_model_gen()
+    eff = str(SETTINGS['effort'])
+    return (('ds41', eff), ('ds41-max', 'max'), ('deepseek-v4.1-flash-' + gen, eff))
 
 
 def profile():
-    """Boot values for the chosen images and context; CTX is the total of the 2 request slots."""
+    """Boot values for chosen model generation, Engram tier, vision, draft, and context."""
     images, context = choice()
-    lay = LAYOUTS[layout(images, context)]
-    return {'CTX': str(2 * context), 'UBATCH': lay['UBATCH'], 'MMPROJ': '1' if images else '0', 'MOE_CACHE_MIB': lay['MOE_CACHE_MIB'],
-            'DYN': lay['DYN'], 'DMA': lay['DMA']}
+    gen = active_model_gen()
+    lay = vm_models.get_layout(gen, layout(images, context))
+    return {
+        'CTX': str(2 * context),
+        'UBATCH': lay['UBATCH'],
+        'MMPROJ': '1' if images else '0',
+        'MOE_CACHE_MIB': lay['MOE_CACHE_MIB'],
+        'DYN': lay['DYN'],
+        'DMA': lay['DMA'],
+        'MODEL_GEN': gen,
+        'ENGRAM_MODE': active_engram_mode(),
+        'DRAFT': '1' if active_draft() else '0',
+        'IDLE_MIN': str(int(IDLE_MIN) if IDLE_MIN == int(IDLE_MIN) else IDLE_MIN),
+        'MAX_HOURS': str(int(MAX_HOURS) if MAX_HOURS == int(MAX_HOURS) else MAX_HOURS),
+        'HOST_HEARTBEAT_TIMEOUT_S': str(int(os.environ.get('HOST_HEARTBEAT_TIMEOUT_S', '900'))),
+    }
 
 
 COLAB = colab_cmd()
@@ -252,17 +446,28 @@ COLAB = colab_cmd()
 
 def api_key():
     if 'key' not in _cache:
-        with open(KEY_FILE) as f:
+        with open(KEY_FILE, 'r', encoding='utf-8') as f:
             _cache['key'] = f.read().strip()
     return _cache['key']
 
 
 def redact(text):
-    text = re.sub(r'(Bearer\s+)\S+', r'\1***', text)
+    extras = []
     try:
-        return text.replace(api_key(), '***') if api_key() else text
+        extras.append(api_key())
     except OSError:
-        return text
+        pass
+    try:
+        ak = get_auth().get_admin_key_value()
+        if ak:
+            extras.append(ak)
+    except Exception:
+        pass
+    if os.environ.get('HF_TOKEN'):
+        extras.append(os.environ['HF_TOKEN'].strip())
+    if os.environ.get('CF_TUNNEL_TOKEN'):
+        extras.append(os.environ['CF_TUNNEL_TOKEN'].strip())
+    return auth_mod.redact_secrets(text, extra_secrets=extras)
 
 
 def log(msg, echo=None):
@@ -336,8 +541,33 @@ def session_alive(name=NAME):
     return ('[%s]' % name) in out
 
 
+def list_orphans():
+    rc, out = colab(['sessions'], 60)
+    if rc != 0:
+        return []
+    return wd_mod.find_orphan_sessions(out, NAME)
+
+
 def vm_timeline():
     return vmx('cat /content/res/timeline.txt 2>/dev/null; ls /content/res/READY 2>/dev/null', 40)
+
+
+def sync_vm_client_keys():
+    """Push current enabled client key SHA256 hashes (zero raw secrets) to running VM gate.py."""
+    if not session_alive():
+        return False
+    payload = json.dumps(get_auth().export_vm_client_keys())
+    code = (
+        'import os\n'
+        'os.makedirs("/content/secrets", exist_ok=True)\n'
+        'p="/content/secrets/client_keys.json"\n'
+        'open(p+".tmp","w").write(%r)\n'
+        'os.chmod(p+".tmp", 0o600)\n'
+        'os.replace(p+".tmp", p)\n'
+        'print("KEYS_SYNCED")\n'
+    ) % payload
+    rc, out = colab(['exec', '-s', NAME, '--timeout', '30'], 45, code)
+    return rc == 0 and 'KEYS_SYNCED' in (out or '')
 
 
 def _win_start(pid):
@@ -366,7 +596,6 @@ def _win_start(pid):
 
 
 def proc_start(pid):
-    """Start-time token of a live process ('?' if alive but unknown), None if it is gone."""
     if not pid:
         return None
     if IS_WIN:
@@ -414,8 +643,7 @@ def kill_rec(rec):
 
 
 def remove(path):
-    # Windows refuses to delete a file another process has open for a moment (the watchdog reads session.json)
-    for k in range(30):
+    for _ in range(30):
         try:
             os.remove(path)
             return
@@ -448,9 +676,8 @@ def read_lock():
 
 
 def take_lock(info):
-    """Creates the serve lock with O_EXCL; returns None when taken, else the record of the live holder."""
     os.makedirs(STATE, exist_ok=True)
-    for attempt in range(5):
+    for _ in range(5):
         try:
             fd = os.open(LOCK, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -463,7 +690,7 @@ def take_lock(info):
                 except OSError:
                     time.sleep(0.2)
             continue
-        with os.fdopen(fd, 'w') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(dict(info, **me()), f)
         return None
     return read_lock() or {'pid': None, 'busy': True}
@@ -481,9 +708,9 @@ def serve_running():
 
 
 def load_session():
-    for k in range(5):
+    for _ in range(5):
         try:
-            with open(SESSION) as f:
+            with open(SESSION, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except FileNotFoundError:
             return None
@@ -494,9 +721,9 @@ def load_session():
 
 def save_session(s):
     tmp = '%s.%d.%d.tmp' % (SESSION, os.getpid(), threading.get_ident())
-    with open(tmp, 'w') as f:
+    with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(s, f, indent=1)
-    for k in range(30):
+    for _ in range(30):
         try:
             os.replace(tmp, SESSION)
             return
@@ -511,25 +738,53 @@ def cleanup_local(s):
     remove(SESSION)
 
 
-def stop_cloud(s, reason):
-    """Kills the tunnel, wipes secrets on the VM, stops it and logs the cost; returns True if it is still running."""
+def stop_cloud(s, reason, served=0, avg_tok_per_s=None):
+    """Kills tunnels, wipes VM secrets, stops the VM, and writes dual-track CCU settlement."""
     s = s or {'name': NAME}
     kill_rec(s.get('tunnel'))
+    try:
+        t_mgr = get_tunnel()
+        if t_mgr.status().get('mode') == 'vm' and t_mgr.status().get('running'):
+            t_mgr.stop_vm(vmx)
+    except Exception:
+        pass
     if session_alive():
         vmx('rm -rf /content/secrets; echo CLEANED', 30)
-        for attempt in range(3):
+        for _ in range(3):
             colab(['stop', '-s', NAME], 120)
             if not session_alive():
                 break
             time.sleep(5)
     still = session_alive()
     bal, rate = usage()
-    # Colab books usage minutes late, so the cost comes from the running time, not from the balance
+    eff_rate = rate if (rate and rate > 0) else G4_CU_PER_HOUR
     ran = time.time() - s['t0'] if s.get('t0') else None
-    cu = ran / 3600 * G4_CU_PER_HOUR if ran is not None else None
-    log('down (%s): session %s, balance %s CU%s' % (reason, 'STILL ACTIVE, run: llm.py down' if still else 'stopped', bal,
-                                                  ', ran %s, about %.2f CU' % (mmss(ran), cu) if ran is not None else ''))
+    cu = ran / 3600 * eff_rate if ran is not None else None
+    log('down (%s): session %s, balance %s CU%s' % (
+        reason, 'STILL ACTIVE, run: llm.py down' if still else 'stopped', bal,
+        ', ran %s, about %.2f CU' % (mmss(ran), cu) if ran is not None else ''
+    ))
     _cache['stopped'] = (cu, ran)
+    if s.get('t0') and not still:
+        try:
+            get_ledger().record_session(
+                session_name=NAME,
+                started_ts=s['t0'],
+                stopped_ts=time.time(),
+                reason=reason,
+                model_gen=s.get('model_gen', active_model_gen()),
+                engram_mode=s.get('engram_mode', active_engram_mode()),
+                images=bool(s['choice'][0]) if s.get('choice') else True,
+                draft=bool(s.get('draft', True)),
+                uncensor=bool(s.get('uncensor', True)),
+                balance_start=s.get('balance_start'),
+                balance_end=bal,
+                rate_cu_per_hour=eff_rate,
+                requests_served=served,
+                avg_tok_per_s=avg_tok_per_s,
+            )
+        except Exception as exc:
+            log('ledger write failed: %r' % exc, echo=False)
     if still:
         s['stopping'] = True
         save_session(s)
@@ -547,15 +802,14 @@ def vm_files():
 
 
 def missing_vm_files():
-    """Files that boot.sh, serve.sh, build.sh or patches/series name but vm/ lacks; a start is refused before allocation."""
     have, refs = set(vm_files()), set()
     for f in ('boot.sh', 'serve.sh', 'build.sh'):
         try:
             with open(os.path.join(VM_DIR, f), encoding='utf-8', errors='replace') as fh:
-                refs |= set(re.findall(r'(?:\$V|/content/vm)/([\w.-]+\.(?:py|sh|txt|c))\b', fh.read()))
+                refs |= set(re.findall(r'(?:\$V|/content/vm)/([\w.-]+\.(?:py|sh|txt|c|jinja))\b', fh.read()))
         except OSError:
             refs.add(f)
-    refs |= {f for f in ('boot.sh', 'serve.sh', 'build.sh', 'patches/series')}
+    refs |= {'boot.sh', 'serve.sh', 'build.sh', 'models.py', 'vm_watchdog.py', 'patches/series'}
     if 'patches/series' in have:
         with open(os.path.join(VM_DIR, 'patches', 'series'), encoding='utf-8') as fh:
             refs |= {'patches/' + l.strip() for l in fh if l.strip() and not l.startswith('#')}
@@ -563,8 +817,15 @@ def missing_vm_files():
 
 
 def build_bundle(path):
-    """Writes the VM tarball with LF line endings (Windows checkouts may have CRLF) and fixed file modes."""
-    items = [(os.path.join(VM_DIR, f), 'vm/' + f, 0o644, None) for f in vm_files()] + [(KEY_FILE, 'secrets/key', 0o600, None)]
+    """Writes VM tarball with LF endings, secrets/key, SHA256-only client_keys.json, and optional hf_hdr."""
+    items = [(os.path.join(VM_DIR, f), 'vm/' + f, 0o644, None) for f in vm_files()]
+    items.append((KEY_FILE, 'secrets/key', 0o600, None))
+    # Sync enabled client key SHA256 hashes (zero raw client keys on disk)
+    try:
+        ck_bytes = json.dumps(get_auth().export_vm_client_keys()).encode('utf-8')
+        items.append((None, 'secrets/client_keys.json', 0o600, ck_bytes))
+    except Exception:
+        pass
     if os.environ.get('HF_TOKEN'):
         items.append((None, 'secrets/hf_hdr', 0o600, ('Authorization: Bearer %s\n' % os.environ['HF_TOKEN'].strip()).encode()))
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o600)
@@ -579,7 +840,11 @@ def build_bundle(path):
 
 
 def boot_vars():
-    env = dict(profile(), UNCENSOR='1' if SETTINGS['uncensor'] else '0')
+    env = dict(
+        profile(),
+        UNCENSOR='1' if active_uncensor() else '0',
+        USE_BUILD_CACHE='1' if SETTINGS.get('build_cache', True) else '0',
+    )
     env.update({k: os.environ[k] for k in BOOT_KEYS if k in os.environ})
     for kv in os.environ.get('LLM_BOOT_ENV', '').split():
         k, sep, v = kv.partition('=')
@@ -657,14 +922,12 @@ def spawn_detached(args, out=None):
 
 
 def spawn_watchdog(t0):
-    # the grace lets the proxy's own hard stop (wipes secrets, logs the cost) go first; the watchdog is the backstop
     deadline = t0 + MAX_HOURS * 3600 + min(120.0, MAX_HOURS * 180)
     p = spawn_detached([sys.executable, os.path.realpath(__file__), '_watchdog', NAME, repr(t0), repr(deadline)])
     return {'pid': p.pid, 'start': proc_start(p.pid)}
 
 
 def watchdog(name, t0, deadline):
-    """Detached guard: stops the VM at the hard deadline, or after LLM_IDLE_MIN once the proxy process is gone."""
     poll, orphan = max(1.0, min(30.0, IDLE_MIN * 6)), None
     while os.path.exists(SESSION):
         s = load_session()
@@ -680,7 +943,7 @@ def watchdog(name, t0, deadline):
         if why:
             log('watchdog %s: %s, stopping the VM' % (name, why))
             kill_rec((s or {}).get('tunnel'))
-            for k in range(3):
+            for _ in range(3):
                 colab(['stop', '-s', name], 120)
                 if not session_alive(name):
                     break
@@ -700,16 +963,25 @@ def drain(p, on_create=None):
 
 
 class Manager:
-    """VM lifecycle inside serve: start on demand, hold waiters, keep the tunnel up, stop on idle, hard cap or request."""
+    """VM lifecycle inside serve: idempotent G4 queueing, multi-layer watchdog, tunnel repair, and ledger settlement."""
 
     def __init__(self):
         self.cond = threading.Condition()
         self.state, self.steps, self.attempt, self.errors, self.begun = 'off', [], 0, {}, 0.0
         self.fail_until, self.fail_msg, self.stop_reason = 0.0, '', None
         self.active, self.last_activity, self.served = 0, time.time(), 0
+        self.extra_idle_s = 0.0
+        self.queue_status = ''
+        self.last_heartbeat = 0.0
+        self.last_vm_poll = 0.0
+        self.last_balance = None
+        self.last_balance_ts = 0.0
+        self.orphans = []
+        self.cancel_event = threading.Event()
         self.tunnel, self.port, self.tunnel_ok, self.repairing = None, None, False, False
         self.sess, self.closing, self.last_retry = None, False, 0.0
         self.tlock, self.no_tunnel, self.last_stop = threading.Lock(), False, None
+        self._no_wait = False
 
     def ready(self):
         return self.state == 'ready' and self.tunnel_ok
@@ -727,8 +999,15 @@ class Manager:
             self.served += served
             self.last_activity = time.time()
 
+    def extend_idle(self, minutes_add):
+        with self.cond:
+            self.last_activity = time.time()
+            self.extra_idle_s += max(0.0, float(minutes_add) * 60.0)
+
+    def _effective_idle_limit_s(self):
+        return IDLE_MIN * 60.0 + self.extra_idle_s
+
     def acquire(self, on_tick=None, every=KEEPALIVE_S):
-        """Waits until the VM serves requests and counts the caller as active; returns None or an error message."""
         t0 = time.time()
         tick, mine = t0 + every, None
         while True:
@@ -771,14 +1050,25 @@ class Manager:
             if self.state == 'off':
                 self._begin(False)
 
+    def start_async(self, no_wait=False):
+        with self.cond:
+            if self.state == 'off' and not self.closing:
+                self._no_wait = bool(no_wait)
+                self._begin(True)
+                return True
+        return False
+
     def _begin(self, new):
         self.attempt += 1
+        self.cancel_event.clear()
         self.state, self.steps, self.stop_reason, self.no_tunnel, self.begun = 'starting', [], None, False, time.time()
+        self.extra_idle_s = 0.0
+        self.queue_status = ''
         threading.Thread(target=self._run_start, args=(self.attempt, new), daemon=True).start()
 
     def _check_stop(self):
-        if self.stop_reason:
-            raise StartError('start cancelled (%s)' % self.stop_reason)
+        if self.stop_reason or self.cancel_event.is_set():
+            raise StartError('start cancelled (%s)' % (self.stop_reason or 'cancelled'))
 
     def _run_start(self, attempt, new):
         try:
@@ -789,7 +1079,8 @@ class Manager:
             ok, err = False, 'internal error: %r' % e
         with self.cond:
             if ok and not self.stop_reason:
-                self.state, self.tunnel_ok, self.last_activity = 'ready', True, time.time()
+                self.state, self.tunnel_ok, self.last_activity, self.queue_status = 'ready', True, time.time(), ''
+                self.last_heartbeat = time.time()
                 self.cond.notify_all()
                 return
             if ok:
@@ -800,6 +1091,7 @@ class Manager:
                 return
             self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
             self.state = 'stopping'
+            self.queue_status = ''
             self.cond.notify_all()
         log('start failed: ' + err)
         self._stop('start failed')
@@ -807,10 +1099,11 @@ class Manager:
     def request_stop(self, reason, only_idle=False):
         with self.cond:
             if only_idle and not (self.state == 'ready' and self.active == 0 and
-                                  time.time() - self.last_activity > IDLE_MIN * 60):
+                                  time.time() - self.last_activity > self._effective_idle_limit_s()):
                 return
             if self.state == 'starting':
                 self.stop_reason = reason
+                self.cancel_event.set()
                 return
             if self.state == 'stopping' or (self.state == 'off' and not os.path.exists(SESSION)):
                 return
@@ -824,13 +1117,14 @@ class Manager:
             self.no_tunnel = True
             self._kill_tunnel()
         try:
-            stop_cloud(load_session(), reason)
+            served_cnt = self.served
+            stop_cloud(load_session(), reason, served=served_cnt)
             cu, ran = _cache.get('stopped', (None, None))
             self.last_stop = {'reason': reason, 'cu': cu, 'ran': ran, 'at': time.time()}
         except Exception as e:
             log('stop failed: %r' % e)
         with self.cond:
-            self.state, self.tunnel_ok, self.sess = 'off', False, None
+            self.state, self.tunnel_ok, self.sess, self.extra_idle_s = 'off', False, None, 0.0
             self.cond.notify_all()
 
     def _stage(self, s, key, t0):
@@ -838,8 +1132,9 @@ class Manager:
         save_session(s)
 
     def activity(self):
-        """What the start is doing now, derived from the steps done so far."""
-        done = {key for key, at, label in self.steps}
+        if self.queue_status:
+            return self.queue_status
+        done = {key for key, _, _ in self.steps}
         if 'allocated' not in done:
             return 'allocating a G4 GPU'
         if 'uploaded' not in done:
@@ -874,6 +1169,83 @@ class Manager:
             self._await_ready(s, adopted=False)
         return True
 
+    def _allocate_g4(self, bal):
+        no_wait = self._no_wait or os.environ.get('LLM_NO_WAIT') == '1'
+        queue_s = float(QUEUE_TIMEOUT_MIN) * 60.0
+        # When running against real google-colab-cli (no LLM_COLAB test override), use idempotent allocator
+        if not os.environ.get('LLM_COLAB'):
+            blocked = g4_allocator.find_inaccessible_colab_locks()
+            if blocked:
+                raise StartError('Windows lock permission error (WinError 5) on: %s' % ', '.join(blocked))
+            colab_exe = COLAB[0] if COLAB else None
+            colab_py = g4_allocator.find_colab_python(colab_exe)
+            if colab_py:
+                try:
+                    self.queue_status = 'requesting G4 via official OAuth2 API'
+                    res = g4_allocator.run_allocator_subprocess(
+                        colab_py, NAME, gpu='G4', min_balance=MIN_BALANCE,
+                        queue_timeout_s=queue_s, no_wait=no_wait, colab_exe=colab_exe,
+                        cancel_event=self.cancel_event, log_fn=log,
+                        status_fn=lambda msg: setattr(self, 'queue_status', msg),
+                    )
+                    self.queue_status = ''
+                    return res
+                except g4_allocator.AllocationError as exc:
+                    self.queue_status = ''
+                    raise StartError(str(exc))
+                except Exception as exc:
+                    log('direct allocator unavailable (%r), falling back to CLI' % exc, echo=False)
+        try:
+            res = g4_allocator.allocate_via_cli_fallback(
+                NAME, colab, gpu='G4', queue_timeout_s=queue_s, no_wait=no_wait,
+                cancel_event=self.cancel_event, log_fn=log,
+                status_fn=lambda msg: setattr(self, 'queue_status', msg),
+                max_attempts_override=2 if os.environ.get('LLM_COLAB') else None,
+            )
+            self.queue_status = ''
+            return res
+        except g4_allocator.AllocationError as exc:
+            self.queue_status = ''
+            raise StartError(str(exc))
+
+    def _maybe_upload_build_cache(self):
+        if not SETTINGS.get('build_cache', True):
+            return
+        if not (os.path.exists(BUILD_CACHE_TGZ) and os.path.exists(BUILD_CACHE_SHA)):
+            return
+        try:
+            want_fp = vm_models.compute_build_fingerprint(VM_DIR)
+            have_fp = open(BUILD_CACHE_SHA, 'r', encoding='utf-8').read().strip()
+            if want_fp != have_fp:
+                return
+            rc1, _ = colab(['upload', '-s', NAME, BUILD_CACHE_TGZ, '/content/llama_cache.tgz'], 180)
+            rc2, _ = colab(['upload', '-s', NAME, BUILD_CACHE_SHA, '/content/llama_cache.sha256'], 60)
+            if rc1 == 0 and rc2 == 0:
+                log('uploaded verified llama.cpp build cache (fp=%s)' % want_fp[:12], echo=False)
+        except Exception as exc:
+            log('build cache upload skipped: %r' % exc, echo=False)
+
+    def _maybe_save_build_cache(self):
+        if not SETTINGS.get('build_cache', True) or os.environ.get('LLM_COLAB'):
+            return
+        if os.path.exists(BUILD_CACHE_TGZ) and os.path.exists(BUILD_CACHE_SHA):
+            try:
+                if open(BUILD_CACHE_SHA, 'r', encoding='utf-8').read().strip() == vm_models.compute_build_fingerprint(VM_DIR):
+                    return
+            except OSError:
+                pass
+        try:
+            rc, out = vmx('test -s /content/res/llama_built.tgz && echo HAS_CACHE || echo NO_CACHE', 30)
+            if rc != 0 or 'HAS_CACHE' not in (out or ''):
+                return
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            rc1, _ = colab(['download', '-s', NAME, '/content/res/llama_built.tgz', BUILD_CACHE_TGZ], 180)
+            rc2, _ = colab(['download', '-s', NAME, '/content/res/llama_built.sha256', BUILD_CACHE_SHA], 60)
+            if rc1 == 0 and rc2 == 0:
+                log('saved llama.cpp build cache for faster future cold starts', echo=False)
+        except Exception as exc:
+            log('build cache save skipped: %r' % exc, echo=False)
+
     def _launch(self):
         envs = boot_env()
         try:
@@ -888,26 +1260,40 @@ class Manager:
         bal, rate = usage()
         if bal is None:
             raise StartError('the Colab CLI cannot read your balance (login expired?); run: python3 llm.py setup')
+        self.last_balance, self.last_balance_ts = bal, time.time()
         if bal < MIN_BALANCE:
             raise StartError('Colab balance %.2f compute units is below LLM_MIN_BALANCE %.0f' % (bal, MIN_BALANCE))
         self._check_stop()
         t0 = time.time()
-        s = {'name': NAME, 'started': time.strftime('%Y-%m-%dT%H:%M:%S'), 'balance_start': bal, 't0': t0, 'stages': {}, 'serve': me(),
-             'choice': list(choice())}
+        s = {
+            'name': NAME,
+            'started': time.strftime('%Y-%m-%dT%H:%M:%S'),
+            'balance_start': bal,
+            't0': t0,
+            'stages': {},
+            'serve': me(),
+            'choice': list(choice()),
+            'model_gen': active_model_gen(),
+            'engram_mode': active_engram_mode(),
+            'draft': active_draft(),
+            'uncensor': active_uncensor(),
+        }
         save_session(s)
         s['watchdog'] = spawn_watchdog(t0)
         save_session(s)
         self.sess = s
-        log('up: %s, balance %.2f CU, hard stop after %.1f h, idle stop after %.1f min' % (describe(*choice()), bal, MAX_HOURS, IDLE_MIN))
-        for attempt in range(2):
-            rc, out = colab(['new', '-s', NAME, '--gpu', 'G4'], 300)
-            if rc == 0 and 'READY' in out:
-                break
-            log('allocation attempt %d failed: %s' % (attempt + 1, out.strip()[-300:]))
-            self._check_stop()
-        else:
-            raise StartError('no G4 GPU from Colab (none free, or the plan has no compute units for it): ' + out.strip()[-200:])
-        self._stage(s, 'allocated', t0)
+        log('up: %s, balance %.2f CU, hard stop after %.1f h, idle stop after %.1f min' % (
+            describe(*choice()), bal, MAX_HOURS, IDLE_MIN
+        ))
+        self._allocate_g4(bal)
+        self._check_stop()
+        alloc_s = round(time.time() - t0, 1)
+        t_vm = time.time()
+        s['t0'] = t_vm
+        s['started'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+        s['stages']['allocated'] = alloc_s
+        save_session(s)
+        t0 = t_vm
         log('G4 allocated after %.0f s' % s['stages']['allocated'])
         self.steps.append(('allocated', time.time(), 'G4 GPU allocated'))
         bundle = os.path.join(STATE, 'bundle.tgz')
@@ -921,22 +1307,21 @@ class Manager:
                 pass
         if rc != 0 or 'Upload failed' in out:
             raise StartError('bundle upload failed: ' + out.strip()[-200:])
+        self._maybe_upload_build_cache()
         self._check_stop()
         rc, out = vmx(boot_cmd(envs), 60)
         if 'BOOT_STARTED' not in out:
             raise StartError('boot start failed: ' + out.strip()[-300:])
         self._stage(s, 'boot_started', t0)
         self.steps.append(('uploaded', time.time(), None))
-        log('boot started on the GPU VM after %.0f s; ready in about 4 minutes' % s['stages']['boot_started'])
+        log('boot started on the GPU VM after %.0f s' % s['stages']['boot_started'])
         return s
 
     def _await_ready(self, s, adopted):
-        """Ready when /health answers through the tunnel: the VM opens port 18080 only after the warmup, so the tunnel can open at once."""
         t0, seen, fails, spawns, next_tl, box = time.time(), 0, 0, 0, time.time(), None
         base = s.get('t0', t0) + s.get('stages', {}).get('boot_started', 0)
         kill_rec(s.get('tunnel'))
         while time.time() - t0 < BOOT_TIMEOUT:
-            # a timeline read can take a minute while the VM builds, so it runs beside the health check
             if box is None and time.time() >= next_tl:
                 next_tl, box = time.time() + POLL_S, []
                 threading.Thread(target=lambda b=box: b.append(vm_timeline()), daemon=True).start()
@@ -955,7 +1340,6 @@ class Manager:
                 if bad:
                     raise StartError('boot failed on VM: ' + bad[0])
             if self.tunnel is None or self.tunnel.poll() is not None:
-                # never respawn the bridge for a session colab no longer lists: proxy-mode would create a new one
                 if spawns and (spawns >= 5 or not session_alive()):
                     raise StartError('tunnel kept failing or the VM disappeared during boot')
                 self._kill_tunnel()
@@ -966,13 +1350,13 @@ class Manager:
                 self._take([l for l in out.splitlines() if re.match(r'^\d+s ', l)], seen, base)
                 self._stage(s, 'endpoint_ready', s.get('t0', t0))
                 log('READY after %.0f s (stages %s)' % (time.time() - s.get('t0', t0), s['stages']))
+                threading.Thread(target=self._maybe_save_build_cache, daemon=True).start()
                 return
             self._check_stop()
             time.sleep(HEALTH_S)
         raise StartError('boot did not finish in %d min' % (BOOT_TIMEOUT // 60))
 
     def _take(self, lines, seen, base):
-        """Logs the new timeline lines and records the known ones as steps, timed by the VM clock."""
         for l in lines[seen:]:
             log('  vm ' + l)
             m = re.match(r'^(\d+)s \S+ (.*)$', l)
@@ -984,7 +1368,6 @@ class Manager:
     def _spawn_tunnel(self, s):
         port = pick_port()
         with self.tlock:
-            # a ProxyCommand started after colab stop would auto-create a fresh session, so never spawn during a stop
             if self.no_tunnel:
                 raise StartError('stop in progress')
             try:
@@ -1031,7 +1414,7 @@ class Manager:
             reason = 'session gone'
             if session_alive():
                 reason = 'tunnel failed 3 times'
-                for attempt in range(3):
+                for _ in range(3):
                     if self.state != 'ready':
                         return
                     if self._tunnel_up(s):
@@ -1049,7 +1432,6 @@ class Manager:
             self.repairing = False
 
     def tunnel_failed(self):
-        """Called after an upstream connect error; returns True once a dead tunnel has been replaced."""
         p = self.tunnel
         if p is None or p.poll() is None:
             return False
@@ -1073,10 +1455,35 @@ class Manager:
             now = time.time()
             with self.cond:
                 st, s, p = self.state, self.sess, self.tunnel
+                local_last = self.last_activity
+                last_hb = self.last_heartbeat
+                last_vp = self.last_vm_poll
             if st in ('starting', 'ready') and s and now > s.get('t0', now) + MAX_HOURS * 3600:
                 self.request_stop('hard stop after %.2f h' % MAX_HOURS)
             elif st == 'ready':
-                self.request_stop('idle %.1f min' % IDLE_MIN, only_idle=True)
+                idle_s = now - local_last
+                # Fuse VM-direct tunnel activity every 60s when running real Colab CLI
+                if not os.environ.get('LLM_COLAB') and now - last_vp >= 60.0:
+                    self.last_vm_poll = now
+                    try:
+                        rc, out = vmx('cat /content/res/activity.json 2>/dev/null', 20)
+                        if rc == 0:
+                            vm_act = wd_mod.parse_vm_activity(out)
+                            fused_idle = wd_mod.effective_idle_seconds(now, local_last, vm_act)
+                            if fused_idle < idle_s:
+                                with self.cond:
+                                    self.last_activity = now - fused_idle
+                                idle_s = fused_idle
+                    except Exception:
+                        pass
+                # Send compliant activity-coupled kernel heartbeat every 10 min ONLY inside active window
+                if not os.environ.get('LLM_COLAB') and wd_mod.should_send_host_heartbeat(now, last_hb, idle_s, IDLE_MIN + self.extra_idle_s / 60.0):
+                    self.last_heartbeat = now
+                    try:
+                        vmx('date +%s > /content/res/host_heartbeat', 20)
+                    except Exception:
+                        pass
+                self.request_stop('idle %.1f min' % (self._effective_idle_limit_s() / 60.0), only_idle=True)
                 if p is not None and p.poll() is not None:
                     self._start_repair()
             elif st == 'off' and os.path.exists(SESSION) and now - self.last_retry > 60:
@@ -1087,6 +1494,10 @@ class Manager:
         with self.cond:
             self.closing = True
             busy = self.state != 'off' or os.path.exists(SESSION)
+        try:
+            get_tunnel().stop_all(vmx_exec_fn=vmx if self.ready() else None)
+        except Exception:
+            pass
         if busy:
             log('proxy exiting: stopping the VM first (Ctrl+C again leaves it to the watchdog)')
             self.request_stop('proxy exit')
@@ -1097,14 +1508,28 @@ class Manager:
             s = self.sess or {}
             state = 'ready (tunnel reconnecting)' if self.state == 'ready' and not self.tunnel_ok else self.state
             ran = time.time() - s['t0'] if s.get('t0') and self.state != 'off' else None
-            return {'state': state, 'stage': self.activity() if self.state == 'starting' else '', 'session': NAME, 'active': self.active,
-                    'served': self.served, 'ran': ran, 'cu': ran / 3600 * G4_CU_PER_HOUR if ran is not None else None,
-                    'last_stop': self.last_stop, 'idle_s': round(time.time() - self.last_activity), 'idle_stop_min': IDLE_MIN, 'max_hours': MAX_HOURS,
-                    'started': s.get('started'), 'stages': s.get('stages'), 'last_error': self.fail_msg or None, 'pid': os.getpid()}
+            return {
+                'state': state,
+                'stage': self.activity() if self.state == 'starting' else '',
+                'session': NAME,
+                'active': self.active,
+                'served': self.served,
+                'ran': ran,
+                'cu': ran / 3600 * G4_CU_PER_HOUR if ran is not None else None,
+                'last_stop': self.last_stop,
+                'idle_s': round(time.time() - self.last_activity),
+                'idle_stop_min': round(self._effective_idle_limit_s() / 60.0, 1),
+                'max_hours': MAX_HOURS,
+                'started': s.get('started'),
+                'stages': s.get('stages'),
+                'steps': [{'key': k, 'at': at, 'label': lbl} for k, at, lbl in self.steps if lbl],
+                'last_error': self.fail_msg or None,
+                'pid': os.getpid(),
+            }
 
 
 def with_effort(body):
-    """The model name ds41-max means reasoning effort max for clients that do not send reasoning_effort themselves."""
+    """Inject default reasoning_effort per model alias; emit JSON ints for numeric strings (1214 & 1017 safe)."""
     try:
         req = json.loads(body)
     except ValueError:
@@ -1114,7 +1539,7 @@ def with_effort(body):
     effort = dict(model_efforts()).get(req.get('model'))
     if effort is None or effort == '50':
         return body
-    req['reasoning_effort'] = effort
+    req['reasoning_effort'] = int(effort) if str(effort).isdigit() else effort
     return json.dumps(req).encode()
 
 
@@ -1139,10 +1564,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b'%x\r\n%s\r\n' % (len(data), data))
 
     def send_json(self, code, obj):
-        data = json.dumps(obj).encode()
+        data = json.dumps(obj).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
+        for k, v in auth_mod.security_headers(is_html=False).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -1150,7 +1577,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', ctype)
         self.send_header('Cache-Control', 'no-cache')
+        self.send_header('X-Accel-Buffering', 'no')
         self.send_header('Transfer-Encoding', 'chunked')
+        for k, v in auth_mod.security_headers(is_html=False).items():
+            self.send_header(k, v)
         self.end_headers()
 
     def fail(self, code, msg, sse=False, obj=None):
@@ -1164,12 +1594,43 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self.close_connection = True
 
-    def authed(self):
-        got = self.headers.get('Authorization', '').encode()
-        if hmac.compare_digest(got, ('Bearer ' + api_key()).encode()):
-            return True
-        self.send_json(401, error_obj(401, 'Invalid API Key', 'authentication_error'))
-        return False
+    def _peer_ip(self):
+        return self.client_address[0] if self.client_address else 'unknown'
+
+    def _real_ip(self):
+        return get_auth().real_client_ip(self._peer_ip(), self.headers)
+
+    def _extract_bearer(self):
+        got = self.headers.get('Authorization', '')
+        if got.lower().startswith('bearer '):
+            return got[7:].strip()
+        return (self.headers.get('X-API-Key') or '').strip()
+
+    def authed(self, control_route=False):
+        ip = self._real_ip()
+        tok = self._extract_bearer()
+        auth_mgr = get_auth()
+        if control_route:
+            # Allow local CLI legacy api_key strictly from direct loopback without proxy headers
+            is_direct_loopback = self._peer_ip() in ('127.0.0.1', '::1') and not self.headers.get('X-Forwarded-For') and not self.headers.get('CF-Connecting-IP')
+            if auth_mgr.verify_admin_key(tok):
+                return {'id': 'admin', 'allow_cold_start': True, 'rpm_limit': 6000}
+            if is_direct_loopback and os.path.exists(KEY_FILE) and hmac.compare_digest(tok.encode(), api_key().encode()):
+                return {'id': 'local-default', 'allow_cold_start': True, 'rpm_limit': 6000}
+            banned = auth_mgr.record_auth_failure(ip, self.path.split('?')[0], 'invalid_control_key')
+            self.send_json(429 if banned else 401, error_obj(429 if banned else 401, 'Invalid API Key', 'authentication_error'))
+            return None
+        key_rec = auth_mgr.verify_client_key(tok)
+        if not key_rec and os.path.exists(KEY_FILE) and hmac.compare_digest(tok.encode(), api_key().encode()):
+            key_rec = {'id': 'local-default', 'allow_cold_start': True, 'rpm_limit': 6000}
+        if not key_rec:
+            banned = auth_mgr.record_auth_failure(ip, self.path.split('?')[0], 'invalid_api_key')
+            self.send_json(429 if banned else 401, error_obj(429 if banned else 401, 'Invalid API Key', 'authentication_error'))
+            return None
+        if not auth_mgr.check_and_consume_rpm(key_rec):
+            self.send_json(429, error_obj(429, 'Rate limit exceeded for API key', 'rate_limit_error'))
+            return None
+        return key_rec
 
     def read_body(self):
         try:
@@ -1205,35 +1666,125 @@ class Handler(BaseHTTPRequestHandler):
         if body is not None:
             self.route(body)
 
+    def do_DELETE(self):
+        self.route(b'')
+
     def host_ok(self):
-        # on loopback, only local host names: a web page that rebinds its DNS name to 127.0.0.1 cannot reach the endpoint
-        host = (self.headers.get('Host') or '').lower()
-        name = host.split(']')[0] + ']' if host.startswith('[') else host.rsplit(':', 1)[0]
-        return not LOOPBACK or name in ('', '127.0.0.1', 'localhost', '[::1]')
+        return get_auth().host_allowed(self.headers.get('Host') or '', loopback_only=LOOPBACK)
 
     def models(self):
         info = profile()
-        return {'object': 'list', 'data': [{'id': m, 'object': 'model', 'owned_by': 'llm.py', 'created': 0, 'reasoning_effort': e,
-                                            'context_length': int(info['CTX']) // 2, 'image_input': info['MMPROJ'] == '1'} for m, e in model_efforts()]}
+        gen = info.get('MODEL_GEN', '1214')
+        return {
+            'object': 'list',
+            'data': [
+                {
+                    'id': m,
+                    'object': 'model',
+                    'owned_by': 'deepseek-colab',
+                    'created': 0,
+                    'generation': gen,
+                    'engram_mode': info.get('ENGRAM_MODE', 'full'),
+                    'reasoning_effort': e,
+                    'context_length': int(info['CTX']) // 2,
+                    'image_input': info['MMPROJ'] == '1',
+                }
+                for m, e in model_efforts()
+            ],
+        }
+
+    def _admin_ctx(self):
+        mgr = self.server.mgr
+
+        def _get_bal():
+            if mgr.last_balance is not None and time.time() - mgr.last_balance_ts < 120:
+                return mgr.last_balance
+            return mgr.last_balance
+
+        def _read_logs(limit):
+            raw = _read(LOG)
+            if raw is None:
+                return []
+            return [redact(l) for l in raw.decode('utf-8', 'replace').splitlines()[-limit:]]
+
+        return {
+            'mgr': mgr,
+            'auth': get_auth(),
+            'ledger': get_ledger(),
+            'tunnel': get_tunnel(),
+            'host': HOST,
+            'port': getattr(self.server, 'server_port', PORT),
+            'get_settings': lambda: dict(SETTINGS),
+            'save_settings': save_settings_dict,
+            'get_layout_info': layout_info,
+            'get_cached_balance': _get_bal,
+            'get_orphans': lambda: list(mgr.orphans),
+            'clean_orphans': lambda: [colab(['stop', '-s', o['name']], 60)[0] == 0 for o in list(mgr.orphans) if o.get('name') != '?'],
+            'sync_vm_keys': sync_vm_client_keys,
+            'vmx_fn': vmx,
+            'master_key': api_key,
+            'start_async': mgr.start_async,
+            'read_logs': _read_logs,
+            'desktop_mode': bool(getattr(self.server, 'desktop_mode', False)),
+            'on_window_show': getattr(self.server, 'on_window_show', None),
+            'on_close_decision': getattr(self.server, 'on_close_decision', None),
+        }
 
     def route(self, body):
-        mgr, path = self.server.mgr, self.path.split('?')[0]
+        mgr = self.server.mgr
+        parts = self.path.split('?', 1)
+        path = parts[0]
+        qstr = parts[1] if len(parts) > 1 else ''
+        real_ip = self._real_ip()
+
+        if path == '/robots.txt' and body is None:
+            data = b'User-agent: *\nDisallow: /\n'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            for k, v in auth_mod.security_headers(is_html=False).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == '/healthz' and body is None:
+            return self.send_json(200, {'ok': True})
+
+        if get_auth().is_ip_banned(real_ip):
+            return self.fail(429, 'too many failed authentication attempts', obj=error_obj(429, 'temporarily banned', 'rate_limit_error'))
         if not self.host_ok():
             return self.fail(403, 'unexpected Host header', obj=error_obj(403, 'unexpected Host header', 'permission_error'))
+
+        if path.startswith('/api/admin/'):
+            return admin_gw.handle_admin_request(self, path, qstr, body, real_ip, self._admin_ctx())
+
         if path.startswith('/_llm/'):
             return self.control(path, body)
+
         if path == '/v1/models' and body is None:
             if self.authed():
                 self.send_json(200, self.models())
             return
+
         if body and path == '/v1/chat/completions':
             body = with_effort(body)
+
         if body is not None and path.startswith('/v1/'):
-            if self.authed():
+            key_rec = self.authed()
+            if key_rec:
+                if mgr.state == 'off' and not key_rec.get('allow_cold_start', True):
+                    return self.fail(503, 'GPU is offline and this API key is not permitted to trigger cold start',
+                                     obj=error_obj(503, 'cold start disabled for this API key', 'permission_error'))
                 t0 = time.time()
-                self.held(body)
-                log('%s %s done in %.1f s' % (self.command, path, time.time() - t0), echo=False)
+                self.held(body, key_id=key_rec.get('id', 'local'))
+                dur = time.time() - t0
+                log('%s %s done in %.1f s (key=%s)' % (self.command, path, dur, key_rec.get('id', 'local')), echo=False)
+                get_ledger().record_request(key_rec.get('id', 'local'), '', path, dur, 200)
             return
+
+        if body is None and path in ('/', '/index.html', '/styles.css', '/app.js', '/favicon.ico') and os.path.isfile(os.path.join(admin_gw.UI_DIR, 'index.html')):
+            return admin_gw.serve_static_ui(self, path)
+
         if body is None and mgr.ready():
             return self.forward(None)
         if body is not None and mgr.enter():
@@ -1245,7 +1796,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(503, dict(error_obj(503, 'gpu vm %s' % mgr.state), status=mgr.state))
         self.fail(503, 'gpu vm %s; a POST to /v1/... starts it' % mgr.state)
 
-    def held(self, body):
+    def held(self, body, key_id='local'):
         mgr = self.server.mgr
         if mgr.enter():
             try:
@@ -1278,9 +1829,11 @@ class Handler(BaseHTTPRequestHandler):
             mgr.leave()
 
     def forward(self, body, sse=False):
-        """Sends the request through the tunnel and pipes the answer back; sse means 200 and SSE headers were already sent."""
         mgr = self.server.mgr
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        # Rewrite upstream Authorization to VM master key so multi-client sk-* keys work cleanly
+        if os.path.exists(KEY_FILE):
+            headers['Authorization'] = 'Bearer ' + api_key()
         for attempt in range(2):
             try:
                 conn, resp = http_call(mgr.port, self.command, self.path, body, headers, UPSTREAM_TIMEOUT)
@@ -1306,6 +1859,8 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in resp.getheaders():
                 if k.lower() not in HOP:
                     self.send_header(k, v)
+            for k, v in auth_mod.security_headers(is_html=False).items():
+                self.send_header(k, v)
             n = resp.getheader('Content-Length')
             if n is not None and not resp.chunked:
                 self.send_header('Content-Length', n)
@@ -1333,7 +1888,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'0\r\n\r\n')
 
     def control(self, path, body):
-        if not self.authed():
+        if not self.authed(control_route=True):
             return
         mgr = self.server.mgr
         if path == '/_llm/status':
@@ -1344,7 +1899,6 @@ class Handler(BaseHTTPRequestHandler):
         say = lambda text: self.chunk((text + '\n').encode())
         try:
             if path == '/_llm/up':
-                # protocol for cmd_up: "step SECONDS LABEL", "wait SECONDS ACTIVITY", then "READY SECONDS" or "FAILED MESSAGE"
                 with mgr.cond:
                     joined = mgr.state == 'starting'
                     t0, sent = (mgr.begun if joined else time.time()), [0 if joined else len(mgr.steps)]
@@ -1352,7 +1906,7 @@ class Handler(BaseHTTPRequestHandler):
                 def steps():
                     done = mgr.steps
                     sent[0] = 0 if sent[0] > len(done) else sent[0]
-                    for key, at, label in done[sent[0]:]:
+                    for _, at, label in done[sent[0]:]:
                         if label:
                             say('step %d %s' % (max(0, at - t0), label))
                     sent[0] = len(done)
@@ -1408,6 +1962,7 @@ def serve(detached=False):
     ECHO[0] = not detached
     if not os.path.exists(KEY_FILE):
         sys.exit('missing %s; run: python3 llm.py setup' % KEY_FILE)
+    get_auth().ensure_initialized()
     profile()
     held = take_lock({'port': PORT, 'detached': detached, 'choice': list(choice())})
     if held:
@@ -1418,11 +1973,18 @@ def serve(detached=False):
         release_lock()
         sys.exit('cannot serve on %s:%d: %s (another program on this port? set LLM_PORT)' % (BIND, PORT, e))
     srv.mgr = Manager()
+    srv.desktop_mode = False
     for sig in ('SIGTERM', 'SIGBREAK', 'SIGHUP'):
         if hasattr(signal, sig):
             signal.signal(getattr(signal, sig), _interrupt)
     if os.path.exists(SESSION):
         srv.mgr.adopt()
+    pg = power_guard.WindowsPowerGuard(
+        on_event=lambda r: srv.mgr.request_stop(r),
+        enabled=bool(SETTINGS.get('stop_on_sleep', True)),
+        log_fn=lambda m: log(m, echo=False),
+    )
+    pg.start()
     threading.Thread(target=srv.mgr.monitor, daemon=True).start()
     log('serve: http://%s:%d/v1, %s, session %s (idle stop %.1f min, hard stop %.1f h)'
         % (HOST, PORT, describe(*choice()), NAME, IDLE_MIN, MAX_HOURS))
@@ -1431,6 +1993,7 @@ def serve(detached=False):
     except KeyboardInterrupt:
         log('serve: interrupted')
     finally:
+        pg.stop()
         srv.server_close()
         try:
             srv.mgr.shutdown()
@@ -1447,7 +2010,6 @@ def control_call(port, path, body, timeout):
 
 
 def follow(resp, header=None):
-    """Draws a start or stop stream: finished steps as lines, the current one as a live line; returns the final word and its rest."""
     live = Live()
     for raw in resp:
         kind, _, rest = raw.decode('utf-8', 'replace').strip().partition(' ')
@@ -1479,7 +2041,6 @@ def confirm(question):
 
 
 def effort_value(text):
-    """A reasoning effort DeepSeek V4.1 accepts: 1-100, low (50), high (75) or max; None otherwise."""
     t = str(text).strip().lower()
     return t if t in ('low', 'high', 'max') or (t.isdigit() and 1 <= int(t) <= 100) else None
 
@@ -1493,7 +2054,6 @@ def number(text, low, high):
 
 
 def pick(label, hint, default, parse, options=()):
-    """One row of the settings form, with options listed above it; asks again until the answer is valid."""
     for i, (key, text) in enumerate(options):
         print('  %s%s  %s' % (paint('%-12s' % (label if i == 0 else ''), 'bold'), paint(key, 'cyan'), text))
     row = '  %s%s%s %s ' % (paint('%-12s' % ('' if options else label), 'bold'), paint('%-30s' % hint, 'dim'),
@@ -1514,21 +2074,26 @@ def yes_no(text):
 
 
 def speed_note(images, context):
-    """What the chosen pair runs at, and why a smaller context alone is not faster."""
-    note = 'about %s tok/s' % LAYOUTS[layout(images, context)]['SPEED']
+    li = layout_info(active_model_gen(), images, context)
+    note = 'about %s tok/s' % li['SPEED']
     if images:
         return note + ' · smaller contexts work but are not faster'
-    return note + ('' if context <= 131072 else ' · text only up to 131K runs at %s tok/s' % LAYOUTS['fast']['SPEED'])
+    fast_speed = vm_models.get_layout(active_model_gen(), 'fast')['SPEED']
+    return note + ('' if context <= 131072 else ' · text only up to 131K runs at %s tok/s' % fast_speed)
 
 
 def settings_summary():
-    return ' · '.join((describe(*choice()), 'effort %s' % SETTINGS['effort'], 'idle stop %g min' % IDLE_MIN, 'hard stop %g h' % MAX_HOURS,
-                       'uncensored' if SETTINGS['uncensor'] else 'original model'))
+    return ' · '.join((
+        describe(*choice()),
+        'draft %s' % ('on' if active_draft() else 'off'),
+        'effort %s' % SETTINGS['effort'],
+        'idle stop %g min' % IDLE_MIN,
+        'hard stop %g h' % MAX_HOURS,
+        'uncensored' if active_uncensor() else 'standard model',
+    ))
 
 
 def choose_settings(force=False):
-    """On a terminal: the first start asks for each default, later starts show them and Enter keeps them; agents and pipes skip this."""
-    global IDLE_MIN, MAX_HOURS
     if not (sys.stdin and sys.stdin.isatty()) or os.environ.get('LLM_YES') == '1':
         return
     if os.path.exists(SETTINGS_FILE) and not force:
@@ -1542,23 +2107,22 @@ def choose_settings(force=False):
             return
     print('%s  %s\n' % (paint('Settings', 'bold'), paint('Enter keeps the value in brackets', 'dim')))
     old, new = SETTINGS, dict(SETTINGS)
+    new['model_gen'] = pick('Model Gen', '1214 (default) or 1017', old['model_gen'], lambda t: t if t in ('1214', '1017') else None)
+    new['engram_mode'] = pick('Engram', 'full (110G) | compact (84G) | lite', old['engram_mode'],
+                              lambda t: t if t in ('full', 'compact', 'lite') else None)
     new['images'] = pick('Images', 'image input, y or n', 'y' if old['images'] else 'n', yes_no)
+    new['draft'] = pick('DSpark', 'speculative draft, y or n', 'y' if old['draft'] else 'n', yes_no)
     new['context'] = pick('Context', '32K, 64K, 131K or 262K', short_context(context_value(old['context']) or 262144), context_value)
     print('  %s%s' % (' ' * 12, paint(speed_note(new['images'], new['context']), 'dim')))
     new['effort'] = pick('Effort', 'ds41: 1-100, low, high, max', old['effort'], effort_value)
     new['idle_min'] = pick('Idle stop', 'minutes, 1-120', old['idle_min'], lambda t: number(t, 1, 120))
     new['max_hours'] = pick('Hard stop', 'hours, 1-24', old['max_hours'], lambda t: number(t, 1, 24))
-    new['uncensor'] = pick('Model', 'y uncensored, n original', 'y' if old['uncensor'] else 'n', yes_no)
-    with open(SETTINGS_FILE, 'w') as f:
-        json.dump(new, f, indent=2)
-    SETTINGS.update(new)
-    IDLE_MIN = float(os.environ.get('LLM_IDLE_MIN') or new['idle_min'])
-    MAX_HOURS = float(os.environ.get('LLM_MAX_HOURS') or new['max_hours'])
+    new['uncensor'] = pick('Safety', 'y uncensored, n standard', 'y' if old['uncensor'] else 'n', yes_no)
+    save_settings_dict(new)
     print('\n  %s Saved%s\n' % (paint(glyph('✓', '+'), 'green'), paint(' · change them later: %s settings' % cli(), 'dim')))
 
 
 def watch(port):
-    """Live view until Ctrl+C: one status line with the idle countdown, plus a line for each start and stop."""
     if not TTY[0]:
         return
     print(paint('\n  Ctrl+C closes this view; the endpoint keeps running.\n', 'dim'))
@@ -1610,7 +2174,6 @@ def watch_event(prev, state, st):
 
 
 def install_colab():
-    """Installs the pinned Colab CLI with uv (installing uv first if needed) or pipx; returns True when it is installed."""
     home_bin = os.path.join(os.path.expanduser('~'), '.local', 'bin')
     uv = shutil.which('uv') or next((p for p in (os.path.join(home_bin, 'uv.exe' if IS_WIN else 'uv'),) if os.path.exists(p)), None)
     pipx = shutil.which('pipx')
@@ -1636,7 +2199,6 @@ def colab_present():
 
 
 def colab_login():
-    """Runs the CLI's one-time Google login in this terminal and hides the balance lines it prints afterwards."""
     hide = (b'Current balance', b'Usage rate', b'Active assignments')
     p = subprocess.Popen(COLAB + ['usage'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(CHILD_ENV, PYTHONUNBUFFERED='1'))
     buf = b''
@@ -1646,7 +2208,6 @@ def colab_login():
             break
         *lines, buf = (buf + chunk).split(b'\n')
         keep = [l + b'\n' for l in lines if not l.lstrip().startswith(hide)]
-        # a line without newline is the code prompt, unless it may still turn into a hidden line
         if buf and not any(h.startswith(buf.lstrip()) for h in hide):
             keep, buf = keep + [buf], b''
         sys.stdout.flush()
@@ -1656,27 +2217,25 @@ def colab_login():
 
 
 def setup():
-    """First-run setup, idempotent: tools, Colab CLI, Google login, API key and ssh key; returns the Colab balance."""
     global COLAB
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     missing = [t for t in ('ssh', 'ssh-keygen') if not (shutil.which(t) or os.path.exists(find_tool(t)))]
     if missing:
-        sys.exit('Missing %s. Install an OpenSSH client: Ubuntu/Debian "sudo apt install openssh-client", Fedora "sudo dnf install '
-                 'openssh-clients", Windows "Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0"' % ' and '.join(missing))
+        sys.exit('Missing %s. Install an OpenSSH client.' % ' and '.join(missing))
     if not colab_present():
         if not install_colab():
-            sys.exit('The Colab CLI is needed. Install it with "uv tool install %s" (or pipx), then run this again.' % COLAB_CLI)
+            sys.exit('The Colab CLI is needed. Install it with "uv tool install %s", then run again.' % COLAB_CLI)
         COLAB = colab_cmd()
         if not colab_present():
-            sys.exit('Installed, but "colab" is not on PATH yet. Open a new terminal and run this again.')
-    bal, rate = usage()
+            sys.exit('Installed, but "colab" is not on PATH yet.')
+    bal, _ = usage()
     if bal is None:
         if not (sys.stdin and sys.stdin.isatty()):
-            sys.exit('The Colab CLI is installed but not logged in yet. Run this in a terminal: %s setup' % cli())
+            sys.exit('The Colab CLI is installed but not logged in yet. Run: %s setup' % cli())
         print('\n%s: open the link below, sign in with the Google account of your Colab plan and paste the code here.'
               % paint('Google login (only once)', 'bold'), flush=True)
         colab_login()
-        bal, rate = usage()
+        bal, _ = usage()
         if bal is None:
             sys.exit('The login did not work. Try again: %s setup' % cli())
         print('%s Colab balance: %.1f compute units.\n' % (paint('Logged in.', 'bold', 'green'), bal), flush=True)
@@ -1684,6 +2243,7 @@ def setup():
         fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o600)
         with os.fdopen(fd, 'wb') as f:
             f.write(('sk-ds41-' + secrets.token_hex(24) + '\n').encode())
+    get_auth().ensure_initialized()
     if not os.path.exists(SSH_KEY):
         rc, out = run([find_tool('ssh-keygen'), '-q', '-t', 'ed25519', '-N', '', '-C', 'llm-ds41', '-f', SSH_KEY], 30)
         if rc:
@@ -1694,31 +2254,66 @@ def setup():
 
 def write_opencode(port=PORT):
     info = profile()
+    gen = info.get('MODEL_GEN', '1214')
     image = {'attachment': True, 'modalities': {'input': ['text', 'image'], 'output': ['text']}} if info['MMPROJ'] == '1' else {}
-    models = {m: dict({'name': 'DeepSeek-V4.1-Flash uncensored, reasoning effort %s' % e, 'tool_call': True, 'reasoning': True,
-                       'interleaved': {'field': 'reasoning_content'}, 'options': {'reasoningEffort': e},
-                       'limit': {'context': int(info['CTX']) // 2, 'output': 32768}}, **image) for m, e in model_efforts()}
-    cfg = {'$schema': 'https://opencode.ai/config.json',
-           'provider': {'ds41': {'npm': '@ai-sdk/openai-compatible', 'name': 'DeepSeek-V4.1-Flash on Colab',
-                                 'options': {'baseURL': 'http://%s:%d/v1' % (HOST, port), 'apiKey': '{file:%s}' % KEY_FILE.replace('\\', '/'),
-                                             'headerTimeout': 1800000, 'chunkTimeout': 900000},
-                                 'models': models}},
-           'model': 'ds41/ds41', 'small_model': 'ds41/ds41'}
-    with open(os.path.join(STATE, 'opencode.json'), 'w') as f:
+    models = {
+        m: dict({
+            'name': 'DeepSeek-V4.1-Flash-%s, reasoning effort %s' % (gen, e),
+            'tool_call': True,
+            'reasoning': True,
+            'interleaved': {'field': 'reasoning_content'},
+            'options': {'reasoningEffort': int(e) if str(e).isdigit() else e},
+            'limit': {'context': int(info['CTX']) // 2, 'output': 32768},
+        }, **image)
+        for m, e in model_efforts()
+    }
+    cfg = {
+        '$schema': 'https://opencode.ai/config.json',
+        'provider': {
+            'ds41': {
+                'npm': '@ai-sdk/openai-compatible',
+                'name': 'DeepSeek-V4.1-Flash-%s on Colab' % gen,
+                'options': {
+                    'baseURL': 'http://%s:%d/v1' % (HOST, port),
+                    'apiKey': '{file:%s}' % KEY_FILE.replace('\\', '/'),
+                    'headerTimeout': 1800000,
+                    'chunkTimeout': 900000,
+                },
+                'models': models,
+            }
+        },
+        'model': 'ds41/ds41',
+        'small_model': 'ds41/ds41',
+    }
+    with open(os.path.join(STATE, 'opencode.json'), 'w', encoding='utf-8') as f:
         json.dump(cfg, f, indent=2)
 
 
 def endpoint_info(port, bal=None):
     info, me_cmd = profile(), cli()
-    rows = (('Base URL', 'http://%s:%d/v1' % (HOST, port)), ('API key', api_key()),
-            ('Models', 'ds41 (effort %s) · ds41-max (effort max)' % SETTINGS['effort']),
-            ('Context', '%s tokens per request · image input %s · about %s tok/s' % (
-                '{:,}'.format(int(info['CTX']) // 2), 'on' if info['MMPROJ'] == '1' else 'off', LAYOUTS[layout(*choice())]['SPEED'])))
+    li = layout_info(info.get('MODEL_GEN', '1214'), *choice())
+    rows = (
+        ('Base URL', 'http://%s:%d/v1' % (HOST, port)),
+        ('Console', 'http://%s:%d/' % (HOST, port)),
+        ('API key', api_key()),
+        ('Admin key', get_auth().get_admin_key_value()),
+        ('Models', 'ds41 (effort %s) · ds41-max · deepseek-v4.1-flash-%s' % (SETTINGS['effort'], info['MODEL_GEN'])),
+        ('Context', '%s tokens · vision %s · engram %s · about %s tok/s' % (
+            '{:,}'.format(int(info['CTX']) // 2),
+            'on' if info['MMPROJ'] == '1' else 'off',
+            info['ENGRAM_MODE'],
+            li['SPEED'],
+        )),
+    )
     print()
     for name, value in rows:
         print('  %-10s %s' % (name, paint(value, 'bold')))
     print()
-    for name, value in (('Try it', me_cmd + ' ask "Hello!"'), ('opencode', me_cmd + ' opencode [project folder]'), ('Stop', me_cmd + ' down')):
+    for name, value in (
+        ('Try it', me_cmd + ' ask "Hello!"'),
+        ('Desktop', me_cmd + ' desktop'),
+        ('Stop', me_cmd + ' down'),
+    ):
         print('  %-10s %s' % (name, paint(value, 'cyan')))
     print('\n' + paint('  About %.0f compute units per hour%s · stops after %s without requests'
                        % (G4_CU_PER_HOUR, ' · balance %.1f' % bal if bal is not None else '', minutes(IDLE_MIN)), 'dim'))
@@ -1736,11 +2331,12 @@ def stopped_note(kind, rest):
 def cmd_setup():
     bal = setup()
     print('Setup done. Colab balance: %.1f compute units, about %.0f GPU hours.' % (bal, bal / G4_CU_PER_HOUR))
-    print('Next: %s up' % cli())
+    print('Admin key saved at: %s' % get_auth().admin_key_file)
+    print('Next: %s up   (or: %s desktop)' % (cli(), cli()))
 
 
 def cmd_up():
-    print(paint('DeepSeek V4.1 Flash on Colab', 'bold') + '\n')
+    print(paint('DeepSeek V4.1 Flash (%s) on Colab' % active_model_gen(), 'bold') + '\n')
     bal = setup()
     held = serve_running()
     if held and held.get('choice') != list(choice()):
@@ -1820,9 +2416,12 @@ def cmd_status():
             rows.append(('Endpoint', 'pid %s not answering (%s)' % (held['pid'], e.__class__.__name__)))
     else:
         rows.append(('Endpoint', 'not running (start it: %s up)' % cli()))
-    bal, rate = usage()
-    rows.append(('Colab', 'session %s %s, balance %s compute units' % (NAME, 'running' if session_alive() else 'not running',
-                                                                        '%.1f' % bal if bal is not None else 'unknown')))
+    bal, _ = usage()
+    orphans = list_orphans()
+    rows.append(('Colab', 'session %s %s, balance %s compute units' % (
+        NAME, 'running' if session_alive() else 'not running', '%.1f' % bal if bal is not None else 'unknown')))
+    if orphans:
+        rows.append(('Orphans', ', '.join(o['name'] for o in orphans) + ' (check colab sessions!)'))
     if held and os.path.exists(KEY_FILE):
         rows.append(('API key', api_key()))
     for name, value in rows:
@@ -1854,6 +2453,81 @@ def cmd_watch():
     watch(held['port'])
 
 
+def cmd_key(args):
+    auth_mgr = get_auth()
+    sub = args[0] if args else 'list'
+    if sub == 'list':
+        for k in auth_mgr.list_client_keys():
+            print('%s  %-22s  %s  cold_start=%s  rpm=%d  enabled=%s  reqs=%d' % (
+                k['id'], k['label'], k['masked'], k['allow_cold_start'], k['rpm_limit'], k['enabled'], k.get('total_requests', 0)))
+    elif sub == 'add':
+        label = args[1] if len(args) > 1 and not args[1].startswith('--') else 'Client Key'
+        allow_cs = '--no-cold-start' not in args
+        rpm = 60
+        if '--rpm' in args:
+            i = args.index('--rpm')
+            rpm = int(args[i + 1])
+        rec = auth_mgr.add_client_key(label, allow_cold_start=allow_cs, rpm_limit=rpm)
+        print('Created key %s (%s): %s' % (rec['id'], rec['label'], rec['raw_key']))
+        print('Store this key securely; only its SHA-256 hash is kept.')
+    elif sub == 'revoke' and len(args) > 1:
+        ok = auth_mgr.update_client_key(args[1], enabled=False)
+        print('Revoked.' if ok else 'Key not found.')
+    elif sub == 'admin-rotate':
+        val = auth_mgr.rotate_admin_key()
+        print('New Admin key: ' + val)
+    else:
+        sys.exit('usage: llm.py key list | add LABEL [--no-cold-start] [--rpm N] | revoke ID | admin-rotate')
+
+
+def cmd_tunnel(args):
+    tm = get_tunnel()
+    sub = args[0] if args else 'status'
+    if sub == 'status':
+        print(json.dumps(tm.status(), indent=2))
+    elif sub == 'config':
+        mode = domain = token = None
+        if '--mode' in args:
+            mode = args[args.index('--mode') + 1]
+        if '--domain' in args:
+            domain = args[args.index('--domain') + 1]
+        if '--token-stdin' in args:
+            token = sys.stdin.read().strip()
+        print(json.dumps(tm.save_config(mode=mode, domain=domain, token=token), indent=2))
+    elif sub == 'on':
+        mode = args[args.index('--mode') + 1] if '--mode' in args else tm.load_config()['mode']
+        if mode == 'vm':
+            if not session_alive():
+                sys.exit('Start the G4 VM first before enabling VM-direct tunnel.')
+            print(json.dumps(tm.start_vm(vmx), indent=2))
+        else:
+            print(json.dumps(tm.start_gateway(local_port=PORT), indent=2))
+    elif sub == 'off':
+        print(json.dumps(tm.stop_all(vmx_exec_fn=vmx if session_alive() else None), indent=2))
+    else:
+        sys.exit('usage: llm.py tunnel on [--mode gateway|vm] | off | status | config --domain D [--mode M] [--token-stdin]')
+
+
+def cmd_auth(args):
+    if len(args) >= 2 and args[0] == 'export':
+        n = headless_keyring.export_colab_auth(args[1], passphrase=os.environ.get('LLM_KEYRING_PASSPHRASE') or None)
+        print('Exported %d OAuth2 entries to %s' % (n, args[1]))
+    elif len(args) >= 2 and args[0] == 'import':
+        n = headless_keyring.import_colab_auth(args[1], passphrase=os.environ.get('LLM_KEYRING_PASSPHRASE') or None)
+        print('Imported %d OAuth2 entries from %s' % (n, args[1]))
+    else:
+        sys.exit('usage: llm.py auth export FILE | import FILE  (optional LLM_KEYRING_PASSPHRASE)')
+
+
+def cmd_desktop():
+    desktop_venv_py = os.path.join(ROOT, 'desktop', '.venv', 'Scripts', 'python.exe')
+    win_app = os.path.join(ROOT, 'desktop', 'win_app.py')
+    if not os.path.exists(win_app):
+        sys.exit('desktop/win_app.py not found')
+    py = desktop_venv_py if os.path.exists(desktop_venv_py) else sys.executable
+    sys.exit(subprocess.call([py, win_app]))
+
+
 def cmd_ask(words):
     held = serve_running()
     if not held:
@@ -1877,9 +2551,8 @@ def cmd_ask(words):
             live.clear()
             sys.exit('\nerror: %s' % event['error'].get('message', event['error']))
         timings = event.get('timings') or timings
-        for choice in event.get('choices', []):
-            delta = choice.get('delta') or {}
-            # the reasoning is shown dimmed on a terminal and left out on a pipe
+        for ch in event.get('choices', []):
+            delta = ch.get('delta') or {}
             for kind, text in (('think', delta.get('reasoning_content')), ('say', delta.get('content'))):
                 if not text or (kind == 'think' and not TTY[0]):
                     continue
@@ -1916,18 +2589,53 @@ def cmd_opencode(args):
     sys.exit(subprocess.call([exe] + args, env=dict(os.environ, OPENCODE_CONFIG=os.path.join(STATE, 'opencode.json'))))
 
 
+def _apply_cli_overrides(cmd, args):
+    if cmd in ('ask', 'opencode'):
+        return
+    if '--fast' in args:
+        os.environ['LLM_PROFILE'] = CHILD_ENV['LLM_PROFILE'] = 'fast'
+    if '--no-vision' in args:
+        os.environ['LLM_IMAGES'] = CHILD_ENV['LLM_IMAGES'] = '0'
+    if '--no-draft' in args:
+        os.environ['DRAFT'] = CHILD_ENV['DRAFT'] = '0'
+        os.environ['LLM_DRAFT'] = CHILD_ENV['LLM_DRAFT'] = '0'
+    if '--censored' in args:
+        os.environ['UNCENSOR'] = CHILD_ENV['UNCENSOR'] = '0'
+    if '--no-wait' in args:
+        os.environ['LLM_NO_WAIT'] = CHILD_ENV['LLM_NO_WAIT'] = '1'
+    if '--model' in args:
+        i = args.index('--model')
+        if i + 1 < len(args) and args[i + 1] in vm_models.VALID_GENS:
+            os.environ['LLM_MODEL_GEN'] = CHILD_ENV['LLM_MODEL_GEN'] = args[i + 1]
+    if '--engram' in args:
+        i = args.index('--engram')
+        if i + 1 < len(args) and args[i + 1] in vm_models.VALID_ENGRAM_MODES:
+            os.environ['LLM_ENGRAM_MODE'] = CHILD_ENV['LLM_ENGRAM_MODE'] = args[i + 1]
+
+
 def main():
     args = sys.argv[1:]
     cmd = args[0] if args else 'help'
     if sys.stdout is not None and hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(errors='replace')
-    if '--fast' in args and cmd not in ('ask', 'opencode'):
-        os.environ['LLM_PROFILE'] = CHILD_ENV['LLM_PROFILE'] = 'fast'
+    _apply_cli_overrides(cmd, args)
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     init_console()
-    commands = {'up': cmd_up, 'down': lambda: cmd_down('--all' in args), 'status': cmd_status, 'logs': cmd_logs, 'setup': cmd_setup,
-                'settings': cmd_settings, 'watch': cmd_watch,
-                'ask': lambda: cmd_ask(args[1:]), 'opencode': lambda: cmd_opencode(args[1:])}
+    commands = {
+        'up': cmd_up,
+        'down': lambda: cmd_down('--all' in args),
+        'status': cmd_status,
+        'logs': cmd_logs,
+        'setup': cmd_setup,
+        'settings': cmd_settings,
+        'watch': cmd_watch,
+        'desktop': cmd_desktop,
+        'key': lambda: cmd_key(args[1:]),
+        'tunnel': lambda: cmd_tunnel(args[1:]),
+        'auth': lambda: cmd_auth(args[1:]),
+        'ask': lambda: cmd_ask(args[1:]),
+        'opencode': lambda: cmd_opencode(args[1:]),
+    }
     try:
         if cmd == 'serve':
             serve('--detached' in args)

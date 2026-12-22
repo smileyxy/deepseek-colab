@@ -1,0 +1,107 @@
+## LinuxServer SWAG Subdomain Reverse Proxy for deepseek-colab
+## Copy to: /config/nginx/proxy-confs/deepseek-colab.subdomain.conf
+##
+## Features:
+## - Split auth: /v1/* passes Bearer sk-* directly (no SSO redirect breaking Cursor/SDK),
+##   while / and /api/admin/* support Authelia or Basic Auth on top of the app's Admin Key.
+## - Anti-scraping: /robots.txt disallow all, X-Robots-Tag, scraper UA block, rate limits.
+## - Streaming safe: proxy_buffering off + 3600s timeouts for 4-min SSE cold-start & long <think>.
+
+# Define in /config/nginx/nginx.conf http {} block if not already present:
+#   limit_req_zone $binary_remote_addr zone=ds_api_limit:10m rate=10r/s;
+#   limit_req_zone $binary_remote_addr zone=ds_admin_limit:10m rate=2r/s;
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+
+    server_name ds.*;
+
+    include /config/nginx/ssl.conf;
+
+    # Optional: enable Authelia SSO for the web control plane (pair with location / below)
+    # include /config/nginx/authelia-server.conf;
+
+    client_max_body_size 64M;
+
+    # Anti-indexing & browser hardening headers
+    add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    # Block common crawler/scanner user agents
+    if ($http_user_agent ~* (curl/7\.|python-urllib|MJ12bot|AhrefsBot|SemrushBot|DotBot|Bytespider|GPTBot|ClaudeBot|CCBot|Baiduspider|YandexBot|masscan|zgrab|nikto|sqlmap)) {
+        return 403;
+    }
+
+    location = /robots.txt {
+        default_type text/plain;
+        return 200 "User-agent: *\nDisallow: /\n";
+    }
+
+    location = /healthz {
+        include /config/nginx/proxy.conf;
+        include /config/nginx/resolver.conf;
+        set $upstream_app deepseek-colab;
+        set $upstream_port 18080;
+        set $upstream_proto http;
+        proxy_pass $upstream_proto://$upstream_app:$upstream_port;
+    }
+
+    # OpenAI-compatible inference API (/v1/*): NO browser SSO redirect so IDE/SDK Bearer keys work
+    location ^~ /v1/ {
+        # Uncomment after defining ds_api_limit in nginx.conf:
+        # limit_req zone=ds_api_limit burst=20 nodelay;
+
+        include /config/nginx/proxy.conf;
+        include /config/nginx/resolver.conf;
+        set $upstream_app deepseek-colab;
+        set $upstream_port 18080;
+        set $upstream_proto http;
+        proxy_pass $upstream_proto://$upstream_app:$upstream_port;
+
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        chunked_transfer_encoding on;
+        proxy_set_header Connection "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Web control console & Admin API: enable Authelia OR Basic Auth + app Admin Key
+    location / {
+        # Option A: Authelia SSO (recommended if deployed in SWAG)
+        # include /config/nginx/authelia-location.conf;
+
+        # Option B: Lightweight Nginx Basic Auth (.htpasswd created via `htpasswd -bc /config/nginx/.htpasswd admin PASS`)
+        # auth_basic "Restricted DeepSeek Control Plane";
+        # auth_basic_user_file /config/nginx/.htpasswd;
+
+        # Uncomment after defining ds_admin_limit in nginx.conf:
+        # limit_req zone=ds_admin_limit burst=10 nodelay;
+
+        include /config/nginx/proxy.conf;
+        include /config/nginx/resolver.conf;
+        set $upstream_app deepseek-colab;
+        set $upstream_port 18080;
+        set $upstream_proto http;
+        proxy_pass $upstream_proto://$upstream_app:$upstream_port;
+
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_set_header Connection "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

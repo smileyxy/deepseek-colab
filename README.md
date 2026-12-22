@@ -1,10 +1,10 @@
 <div align="center">
 
-<h1>DeepSeek V4.1 Flash on one Colab GPU</h1>
+<h1>DeepSeek V4.1 Flash (1214 &amp; 1017) on one Colab GPU</h1>
 
-<p><b>The uncensored 249 GB model as your own OpenAI-compatible endpoint, at over 100 tokens a second.</b><br>
-One command, one Google Colab G4, no server of your own.<br>
-Runs on a Google AI Pro subscription: 200 compute units every month, about 9 per hour of use.</p>
+<p><b>Uncensored or Standard 748B model as your own authenticated OpenAI-compatible endpoint, at over 100 tok/s.</b><br>
+Forked and enhanced with <b>DeepSeek-V4.1-Flash-1214</b> (default, preserving <b>1017</b>), zero-typo 110.6 GB Engram, BF16 Vision, DSpark, zero-risk G4 auto-queueing, 3-layer watchdog, Windows Tray Desktop, dual-mode Cloudflare Tunnel, dual-privilege auth, and Docker + SWAG + Fail2ban.<br>
+<b>中文完整使用与部署文档：<a href="docs/README_CN.md">docs/README_CN.md</a></b> · Docker/SWAG: <a href="deploy/README.md">deploy/README.md</a></p>
 
 https://github.com/user-attachments/assets/6ab03b08-6992-4fc6-8d6a-9c809c8c6336
 

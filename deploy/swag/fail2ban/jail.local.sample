@@ -1,0 +1,12 @@
+# Append to SWAG /config/fail2ban/jail.local
+# Mount deepseek-colab's ./state/security.log read-only into SWAG at /logs/deepseek-colab/security.log
+
+[deepseek-colab]
+enabled  = true
+port     = http,https
+filter   = deepseek-colab
+logpath  = /logs/deepseek-colab/security.log
+maxretry = 5
+findtime = 60
+bantime  = 3600
+action   = iptables-multiport[name=deepseek-colab, port="http,https"]

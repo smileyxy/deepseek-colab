@@ -1,40 +1,45 @@
 # AGENT_START_HERE
 
-You are an AI agent helping someone use this repo. Read this file fully; it is enough to set the project up, run it, connect apps to it and fix the usual problems. Deeper references: `SETUP.md` (user guide), `docs/how-it-works.md` (internals).
+You are an AI agent helping someone use this repo. Read this file fully; it is enough to set the project up, run it, connect apps to it and fix the usual problems. Deeper references: `SETUP.md` (English user guide), `docs/README_CN.md` (complete Chinese guide), `deploy/README.md` (Docker + SWAG + Fail2ban + Cloudflare Tunnel), `docs/how-it-works.md` (internals).
 
 ## What this is
 
-`llm.py` turns a Google Colab G4 GPU into a private OpenAI-compatible endpoint on the user's computer, serving uncensored DeepSeek V4.1 Flash (2-bit GGUF, about 249 GB including its Engram table). The user needs Google AI Pro (200 Colab compute units a month) or Colab Pro (100 a month), Python 3.9+ and an OpenSSH client. The GPU costs about 9 compute units per hour. Nothing heavy runs locally.
+`llm.py` turns a Google Colab G4 GPU into a private OpenAI-compatible endpoint and Web Control Plane, defaulting to **`DeepSeek-V4.1-Flash-1214`** (7-shard AtomicChat pre-merged Uncensored or GSQ-RCO Standard, with `full`/`compact`/`lite` Engram modes and `-192 MiB` F32 router cache calibration) while **100% preserving `DeepSeek-V4.1-Flash-1017`** (`--model 1017`). It costs about 8.9 compute units per hour on Google AI Pro / Colab Pro.
 
 ```text
-app --HTTP--> llm.py on 127.0.0.1:18080 --SSH tunnel (colab ssh --proxy-mode)--> G4 VM: gate.py :18080 --> llama-server :18081
+client/browser --HTTP(S)/Tunnel/SWAG--> llm.py (:18080, dual-privilege auth + UI) --SSH tunnel--> G4 VM: gate.py (:18080, SHA256 keys) --> llama-server (:18081)
 ```
 
-- `llm.py` (stdlib only) is the whole client. It installs Google's Colab CLI if asked, logs in, creates keys, allocates the VM with `colab new --gpu G4`, uploads `vm/`, runs `vm/boot.sh`, holds the tunnel, proxies requests, and stops the VM when idle.
-- `vm/boot.sh` downloads the weights from Hugging Face into a RAM disk, splices in the uncensored tensors (`vm/mkpatch.py`, `vm/applypatch.py`), builds llama.cpp b11963 with `vm/patches/series` (`vm/build.sh`), starts the server (`vm/serve.sh`), frees RAM that the GPU already holds (`vm/punch.py`), pins the cold experts (`vm/pin.c`), fills the Engram table, and finally opens port 18080 (`vm/gate.py`).
-- Image input and context per request are separate settings, mapped to two measured GPU memory layouts in `LAYOUTS` in `llm.py`: text only up to 131,072 tokens runs at 118.7 tok/s; image input on, or more context, runs at 105.6 tok/s (up to 262,144 tokens per request). `--fast` is the text-only 131K preset.
+- `core/allocator.py` allocates G4 via the official `google-colab-cli` OAuth2 client protocol (balance gate, live G4 adopt, `412` own-GPU fast-fail vs stockout jitter queue, idempotent `notebook_hash`, immediate `unassign` on T4 downgrade), with CLI fallback.
+- `vm/models.py` holds exact SHA-256 specs for both `1214` (default `105.4 tok/s` / `--fast` `118.4 tok/s`, Minja-safe `vm/chat_template_1214.jinja`) and `1017` (`105.6 tok/s` / `--fast` `118.7 tok/s`), plus the build-cache fingerprint. All 22 patches in `vm/patches/` remain untouched.
+- Dual-privilege auth (`core/auth.py`): `state/admin_key` (`adm-ds41-*` + `HttpOnly; SameSite=Strict` cookie + CSRF) governs the console and `/api/admin/*`; `state/api_key` and additional `sk-ds41-*` keys have per-key `allow_cold_start` and RPM limits. Only SHA-256 hashes (`secrets/client_keys.json`) are sent to the VM.
+- 3-layer watchdog: gateway/local `core/watchdog.py` + Windows sleep/shutdown auto-release `core/power_guard.py` + autonomous in-VM dead-man's switch `vm/vm_watchdog.py` (wipes `/content/secrets` and terminates the runtime on `hard_cap`, `vm_idle_timeout`, `host_orphaned`, or `server_crashed`).
 
 ## Commands
 
 | Command | Effect | Costs money? |
 | --- | --- | --- |
-| `python3 llm.py setup` | installs the CLI (asks), Google login, keys, `state/opencode.json` | no |
-| `python3 llm.py up [--fast]` | setup if needed, starts the GPU, prints base URL, API key, models; in a human terminal it then stays in a live view until Ctrl+C | **yes, about 9 compute units per hour until stopped** |
+| `python3 llm.py setup` | installs the CLI (asks), Google login, `state/api_key`, `state/admin_key`, `state/opencode.json` | no |
+| `python3 llm.py up [--model 1214\|1017] [--engram full\|compact\|lite] [--no-vision] [--no-draft] [--censored] [--no-wait] [--fast]` | setup if needed, starts G4 VM, prints base URL, keys and models | **yes, ~8.9 CU/h until stopped** |
+| `python3 llm.py desktop` | launches native Windows Tray Desktop Console (WebView2 + `pystray` + close/sleep protection) | no (until GPU started) |
+| `python3 llm.py key list\|add\|revoke\|admin-rotate` | manages multi-client `sk-ds41-*` keys (`--no-cold-start`, `--rpm N`) and rotates `state/admin_key` | no |
+| `python3 llm.py tunnel on\|off\|status\|config` | manages dual-mode Cloudflare Tunnel (`--mode gateway\|vm`, `--domain D`, `--token-stdin`) | no |
+| `python3 llm.py auth export\|import` | exports/imports encrypted Colab OAuth2 bundle for headless Docker | no |
 | `python3 llm.py status` | endpoint state, Colab balance, session, base URL and key | no |
-| `python3 llm.py watch` | live view for a human terminal (countdown to the auto-stop, cost so far) | no |
-| `python3 llm.py settings` | asks for the saved defaults (image input, context, effort, idle stop, hard stop, uncensored) | no |
+| `python3 llm.py watch` | live view for a human terminal (countdown to auto-stop, cost so far) | no |
+| `python3 llm.py settings` | edits saved defaults (`model_gen`, `engram_mode`, `draft`, `images`, `context`, `effort`, `idle_min`, `max_hours`, `uncensor`) | no |
 | `python3 llm.py ask "question"` | one streamed answer from the running endpoint (`--max` for effort max) | only while the GPU runs |
 | `python3 llm.py opencode [folder]` | starts opencode with the endpoint configured, any shell | only while the GPU runs |
-| `python3 llm.py logs` | local log plus the VM boot timeline and server log tail | no |
-| `python3 llm.py down` | stops GPU, tunnel, watchdog and background endpoint | no, it saves |
-| `python3 llm.py serve` | foreground endpoint; the GPU starts on the first request | when a request arrives |
+| `python3 llm.py logs` | local redacted log plus VM boot timeline and server log tail | no |
+| `python3 llm.py down` | stops GPU, tunnels, watchdog and background endpoint; writes dual-track CCU ledger | no, it saves |
+| `python3 llm.py serve` | foreground endpoint + Web Console (`http://127.0.0.1:18080/`); starts GPU on first wake-authorized request | when a wake request arrives |
 
 ## Rules for agents
 
 1. **Ask before `up` or `serve`.** A running G4 spends the user's compute units, about 9 per hour. Say so in one line and wait for a yes.
 2. **Leave nothing running by accident.** When the user is done, or before they shut down or sleep the computer, run `python3 llm.py down` and confirm with `status` that the session shows "not running".
 3. **The Google login is interactive.** `setup` prints a URL and waits for a pasted code. Ask the user to run it in their own terminal; you cannot complete it for them.
-4. **Treat `state/api_key` as a password.** Show it to the user when they need it for an app; never paste it into public places, issues or commits. `state/` is git-ignored.
+4. **Treat `state/api_key`, `state/admin_key`, and `state/auth.json` as passwords.** Never paste them into public places, issues or commits. `state/` is git-ignored. Use `state/admin_key` only for console/admin actions and issue scoped `sk-ds41-*` keys (with `allow_cold_start=False` when sharing publicly) for inference clients.
 5. **Never start `colab ssh --proxy-mode` yourself for a session that `colab sessions` does not list.** It silently creates a new paid VM. `llm.py` guards against this; don't bypass it.
 6. **Don't reorder or edit `vm/patches/`.** Later patches anchor on code that earlier ones insert, so `series` order matters, and the build commit is pinned.
 7. **Windows works natively** in PowerShell or cmd (`python llm.py up`); setup, login and start were tested there, although Google's CLI officially supports only Linux and macOS. WSL2 is the fallback.
@@ -84,13 +89,10 @@ These were measured on the G4 at reasoning effort max, one answer stream at a ti
 
 | File | Role |
 | --- | --- |
-| `llm.py` | `setup()` first run; `Manager` VM lifecycle (start, tunnel, idle stop, repair); `Handler` HTTP proxy (`/v1/*`, local `/v1/models`, `/_llm/*` control); `watchdog()` detached guard; `LAYOUTS`, `BOOT_KEYS` |
-| `vm/boot.sh` | the boot sequence and its timeline (`/content/res/timeline.txt`) |
-| `vm/serve.sh` | llama-server flags and the runtime switches of the patches |
-| `vm/build.sh`, `vm/patches/` | llama.cpp b11963 at a pinned commit, with the patch series |
-| `vm/jobs.py`, `vm/pfetch.py` | download jobs at pinned Hugging Face revisions, parallel range fetcher |
-| `vm/mkpatch.py`, `vm/applypatch.py` | builds and applies the uncensor splice (sha256 checked) |
-| `vm/punch.py`, `vm/pin.c` | frees RAM the GPU already holds; pins cold experts for DMA |
-| `vm/gate.py` | opens the public port only when everything is loaded |
-| `vm/profile-IQ2_XXS.txt` | expert hotness order used to fill the GPU cache |
-| `tests/` | offline tests: `python3 -B -m unittest -v tests/test_llm.py` (Linux) |
+| `llm.py` | CLI entrypoint, `Manager`, `Handler`, dual-gen `boot_vars()`, `build_bundle()` |
+| `core/` | `allocator.py`, `auth.py`, `gateway.py`, `headless_keyring.py`, `ledger.py`, `power_guard.py`, `tunnel.py`, `watchdog.py` |
+| `vm/models.py`, `vm/chat_template_1214.jinja` | `1214`/`1017` SHA-256 specs, `-192 MiB` cache calibration, build fingerprint, Minja-safe template |
+| `vm/boot.sh`, `vm/serve.sh`, `vm/build.sh`, `vm/patches/` | VM cold start, optional build cache, untouched 22-patch `llama.cpp b11963` series |
+| `vm/jobs.py`, `vm/pfetch.py`, `vm/mkpatch.py`, `vm/applypatch.py`, `vm/punch.py`, `vm/pin.c`, `vm/gate.py`, `vm/vm_watchdog.py` | downloads, `1017` splice, RAM punching, DMA pinning, multi-key port gate, autonomous in-VM dead-man's switch |
+| `ui/`, `desktop/`, `docker/`, `deploy/` | Precision Optical Instrument Deck UI, Windows tray shell, Docker Compose, SWAG & Fail2ban configs |
+| `tests/` | offline suite (`0.00 CCU`): `python -B -W default -m unittest discover -s tests -p "test_*.py" -v` (`ProxyTests` run on Linux) |

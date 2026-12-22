@@ -1,0 +1,461 @@
+"""Admin REST/SSE API router and static UI server mounted on llm.py's unified gateway."""
+import http.client
+import json
+import mimetypes
+import os
+import time
+from http.cookies import SimpleCookie
+from urllib.parse import parse_qs, urlparse
+
+from . import auth as auth_mod
+from . import watchdog as wd_mod
+
+UI_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ui')
+COOKIE_NAME = 'ds_admin_sess'
+
+
+def parse_cookie(cookie_header, name):
+    if not cookie_header:
+        return None
+    c = SimpleCookie()
+    try:
+        c.load(cookie_header)
+        morsel = c.get(name)
+        return morsel.value if morsel else None
+    except Exception:
+        return None
+
+
+def _send_bytes(handler, code, ctype, data, extra_headers=None, is_html=False):
+    handler.send_response(code)
+    handler.send_header('Content-Type', ctype)
+    handler.send_header('Content-Length', str(len(data)))
+    for k, v in auth_mod.security_headers(is_html=is_html).items():
+        handler.send_header(k, v)
+    if extra_headers:
+        for k, v in extra_headers.items():
+            handler.send_header(k, v)
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def _send_json(handler, code, obj, extra_headers=None):
+    data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+    _send_bytes(handler, code, 'application/json; charset=utf-8', data, extra_headers=extra_headers)
+
+
+def _read_json(body):
+    if not body:
+        return {}
+    try:
+        obj = json.loads(body.decode('utf-8', 'replace'))
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
+
+
+def check_admin_auth(handler, auth_mgr, real_ip, is_mutating=False):
+    """Accept either Bearer <admin_key> OR valid HttpOnly session cookie (+ CSRF on mutating calls)."""
+    hdr_auth = handler.headers.get('Authorization', '')
+    if hdr_auth.lower().startswith('bearer '):
+        tok = hdr_auth[7:].strip()
+        if auth_mgr.verify_admin_key(tok):
+            return {'mode': 'bearer', 'csrf': ''}
+        # Reject invalid bearer explicitly
+        return None
+    sid = parse_cookie(handler.headers.get('Cookie', ''), COOKIE_NAME)
+    if sid:
+        csrf = handler.headers.get('X-CSRF-Token', '')
+        sess = auth_mgr.check_session(sid, csrf_token=csrf, require_csrf=is_mutating)
+        if sess:
+            return {'mode': 'cookie', 'sid': sid, 'csrf': sess['csrf']}
+    return None
+
+
+def serve_static_ui(handler, path, ui_root=None):
+    root = ui_root or UI_DIR
+    rel = 'index.html' if path in ('/', '/index.html') else path.lstrip('/')
+    if '..' in rel or rel.startswith('/'):
+        return _send_json(handler, 403, {'error': {'code': 403, 'message': 'forbidden'}})
+    full = os.path.normpath(os.path.join(root, rel))
+    if not full.startswith(os.path.normpath(root)):
+        return _send_json(handler, 403, {'error': {'code': 403, 'message': 'forbidden'}})
+    if not os.path.isfile(full):
+        if '.' not in os.path.basename(rel):
+            full = os.path.join(root, 'index.html')
+        if not os.path.isfile(full):
+            return _send_json(handler, 404, {'error': {'code': 404, 'message': 'UI not found'}})
+    ctype, _ = mimetypes.guess_type(full)
+    ctype = ctype or 'application/octet-stream'
+    is_html = ctype.startswith('text/html')
+    if ctype.startswith('text/') or ctype in ('application/javascript', 'application/json'):
+        ctype += '; charset=utf-8'
+    with open(full, 'rb') as f:
+        data = f.read()
+    _send_bytes(handler, 200, ctype, data, is_html=is_html)
+
+
+def _memory_breakdown(mgr_state, model_gen, images, context, engram_mode, draft):
+    """Return measured/estimated G4 VRAM (96 GiB) and DDR5 RAM (188 GiB) allocation."""
+    vram_total_mib = 97887
+    ram_total_gib = 188.0
+    if mgr_state != 'ready':
+        return {
+            'vram_total_mib': vram_total_mib,
+            'vram_used_mib': 0,
+            'vram_segments': [],
+            'ram_total_gib': ram_total_gib,
+            'ram_used_gib': 0.0,
+            'ram_segments': [],
+        }
+    dense_mib = 14800 if model_gen == '1017' else 14960
+    cache_mib = 70238 if (model_gen == '1214' and (images or context > 131072)) else (
+        74039 if model_gen == '1214' else (70430 if (images or context > 131072) else 74231)
+    )
+    draft_mib = 7800 if draft else 0
+    mmproj_mib = 960 if images else 0
+    kv_mib = 1800 if context > 131072 else 1100
+    vram_used = min(vram_total_mib, dense_mib + cache_mib + draft_mib + mmproj_mib + kv_mib)
+
+    engram_gib = 110.6 if engram_mode == 'full' else (84.5 if engram_mode == 'compact' else 0.1)
+    cold_experts_gib = 65.2
+    sys_gib = 8.5
+    ram_used = min(ram_total_gib, engram_gib + cold_experts_gib + sys_gib)
+    return {
+        'vram_total_mib': vram_total_mib,
+        'vram_used_mib': vram_used,
+        'vram_segments': [
+            {'label': '热门专家缓存', 'mib': cache_mib, 'kind': 'cache'},
+            {'label': '注意力/稠密层', 'mib': dense_mib, 'kind': 'dense'},
+            {'label': 'DSpark草稿器', 'mib': draft_mib, 'kind': 'draft'},
+            {'label': 'KV与计算缓冲', 'mib': kv_mib, 'kind': 'kv'},
+            {'label': '视觉编码器', 'mib': mmproj_mib, 'kind': 'vision'},
+        ],
+        'ram_total_gib': ram_total_gib,
+        'ram_used_gib': round(ram_used, 1),
+        'ram_segments': [
+            {'label': 'Engram拼写词典', 'gib': engram_gib, 'kind': 'engram'},
+            {'label': '冷专家锁页池', 'gib': cold_experts_gib, 'kind': 'cold'},
+            {'label': '系统与缓存余量', 'gib': sys_gib, 'kind': 'sys'},
+        ],
+    }
+
+
+def build_admin_state(ctx):
+    """Assemble full control-plane state dict from gateway context hooks."""
+    mgr = ctx['mgr']
+    st = mgr.status()
+    settings = ctx['get_settings']()
+    model_gen = settings.get('model_gen', '1214')
+    engram_mode = settings.get('engram_mode', 'full')
+    images = bool(settings.get('images', True))
+    draft = bool(settings.get('draft', True))
+    context = int(settings.get('context', 262144))
+    uncensor = bool(settings.get('uncensor', True))
+    layout_info = ctx['get_layout_info'](model_gen, images, context)
+    bal = ctx['get_cached_balance']()
+    ledger_sum = ctx['ledger'].summary(current_balance=bal)
+    tunnel_st = ctx['tunnel'].status()
+    sec_sum = ctx['auth'].security_summary()
+
+    return {
+        'gpu': st,
+        'settings': settings,
+        'runtime': {
+            'model_gen': model_gen,
+            'engram_mode': engram_mode,
+            'images': images,
+            'draft': draft,
+            'context': context,
+            'uncensor': uncensor,
+            'layout': layout_info['name'],
+            'expected_tok_s': float(layout_info['SPEED']),
+        },
+        'memory': _memory_breakdown(st['state'], model_gen, images, context, engram_mode, draft),
+        'endpoint': {
+            'local_url': 'http://%s:%d/v1' % (ctx['host'], ctx['port']),
+            'public_url': (tunnel_st['url'].rstrip('/') + '/v1') if tunnel_st.get('url') else '',
+            'tunnel': tunnel_st,
+        },
+        'balance': bal,
+        'ledger_summary': ledger_sum,
+        'recent_requests': ctx['ledger'].recent_requests(limit=20),
+        'orphans': ctx['get_orphans'](),
+        'security': {
+            'active_bans_count': len(sec_sum['active_bans']),
+            'allowed_hosts': sec_sum['allowed_hosts'],
+        },
+        'desktop_embedded': bool(ctx.get('desktop_mode')),
+        'server_time': time.strftime('%Y-%m-%dT%H:%M:%S'),
+    }
+
+
+def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
+    """Dispatch /api/admin/* requests. Returns True when handled."""
+    auth_mgr = ctx['auth']
+    mgr = ctx['mgr']
+    is_post_or_del = handler.command in ('POST', 'PUT', 'PATCH', 'DELETE')
+    qs = parse_qs(query_str or '')
+
+    # Login endpoint (public, brute-force protected)
+    if path == '/api/admin/login' and handler.command == 'POST':
+        payload = _read_json(body)
+        supplied = str(payload.get('admin_key') or payload.get('key') or '').strip()
+        if not auth_mgr.verify_admin_key(supplied):
+            banned = auth_mgr.record_auth_failure(real_ip, path, 'invalid_admin_key')
+            return _send_json(
+                handler,
+                429 if banned else 401,
+                {'error': {'code': 429 if banned else 401, 'message': 'Invalid admin key' + (' (IP temporarily banned)' if banned else '')}},
+            )
+        sid, csrf = auth_mgr.create_session(real_ip)
+        is_https = (handler.headers.get('X-Forwarded-Proto', '').lower() == 'https')
+        cookie = '%s=%s; HttpOnly; SameSite=Strict; Path=/%s; Max-Age=%d' % (
+            COOKIE_NAME, sid, '; Secure' if is_https else '', int(auth_mgr.session_ttl_s)
+        )
+        return _send_json(handler, 200, {'ok': True, 'csrf_token': csrf}, extra_headers={'Set-Cookie': cookie})
+
+    if path == '/api/admin/session' and handler.command == 'GET':
+        info = check_admin_auth(handler, auth_mgr, real_ip, is_mutating=False)
+        if not info:
+            return _send_json(handler, 200, {'authenticated': False, 'csrf_token': ''})
+        return _send_json(handler, 200, {'authenticated': True, 'csrf_token': info.get('csrf', ''), 'mode': info['mode']})
+
+    # Everything else requires valid Admin authentication
+    admin_ctx = check_admin_auth(handler, auth_mgr, real_ip, is_mutating=is_post_or_del)
+    if not admin_ctx:
+        auth_mgr.record_auth_failure(real_ip, path, 'admin_auth_required')
+        return _send_json(handler, 401, {'error': {'code': 401, 'message': 'Admin authentication required'}})
+
+    if path == '/api/admin/logout' and handler.command == 'POST':
+        if admin_ctx.get('sid'):
+            auth_mgr.delete_session(admin_ctx['sid'])
+        cookie = '%s=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' % COOKIE_NAME
+        return _send_json(handler, 200, {'ok': True}, extra_headers={'Set-Cookie': cookie})
+
+    if path == '/api/admin/state' and handler.command == 'GET':
+        return _send_json(handler, 200, build_admin_state(ctx))
+
+    if path == '/api/admin/events' and handler.command == 'GET':
+        handler.send_response(200)
+        handler.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        handler.send_header('Cache-Control', 'no-cache')
+        handler.send_header('X-Accel-Buffering', 'no')
+        handler.send_header('Transfer-Encoding', 'chunked')
+        for k, v in auth_mod.security_headers(is_html=False).items():
+            handler.send_header(k, v)
+        handler.end_headers()
+        try:
+            for _ in range(180):
+                payload = json.dumps(build_admin_state(ctx), ensure_ascii=False).encode('utf-8')
+                handler.chunk(b'data: ' + payload + b'\n\n')
+                handler.wfile.flush()
+                time.sleep(2.0)
+            handler.wfile.write(b'0\r\n\r\n')
+        except OSError:
+            pass
+        handler.close_connection = True
+        return
+
+    if path == '/api/admin/up' and handler.command == 'POST':
+        payload = _read_json(body)
+        if payload:
+            ctx['save_settings'](payload)
+        ctx['start_async']()
+        return _send_json(handler, 202, {'ok': True, 'state': mgr.status()})
+
+    if path == '/api/admin/down' and handler.command == 'POST':
+        payload = _read_json(body)
+        reason = str(payload.get('reason') or 'admin console stop')
+        mgr.request_stop(reason)
+        return _send_json(handler, 202, {'ok': True, 'state': mgr.status()})
+
+    if path == '/api/admin/extend' and handler.command == 'POST':
+        payload = _read_json(body)
+        mins = max(1, min(240, int(payload.get('minutes') or 30)))
+        mgr.extend_idle(mins)
+        return _send_json(handler, 200, {'ok': True, 'extended_minutes': mins, 'state': mgr.status()})
+
+    if path == '/api/admin/settings' and handler.command == 'POST':
+        payload = _read_json(body)
+        try:
+            saved = ctx['save_settings'](payload)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'settings': saved})
+
+    if path == '/api/admin/orphans/clean' and handler.command == 'POST':
+        cleaned = ctx['clean_orphans']()
+        return _send_json(handler, 200, {'ok': True, 'cleaned': cleaned})
+
+    if path == '/api/admin/keys' and handler.command == 'GET':
+        return _send_json(handler, 200, {'keys': auth_mgr.list_client_keys()})
+
+    if path == '/api/admin/keys' and handler.command == 'POST':
+        payload = _read_json(body)
+        label = str(payload.get('label') or 'Client Key')
+        allow_cs = bool(payload.get('allow_cold_start', False))
+        rpm = int(payload.get('rpm_limit') or 60)
+        created = auth_mgr.add_client_key(label=label, allow_cold_start=allow_cs, rpm_limit=rpm)
+        ctx['sync_vm_keys']()
+        return _send_json(handler, 201, {'ok': True, 'key': created})
+
+    if path == '/api/admin/keys/toggle' and handler.command == 'POST':
+        payload = _read_json(body)
+        kid = str(payload.get('id') or '')
+        updated = auth_mgr.update_client_key(
+            kid,
+            enabled=payload.get('enabled'),
+            allow_cold_start=payload.get('allow_cold_start'),
+            rpm_limit=payload.get('rpm_limit'),
+            label=payload.get('label'),
+        )
+        if not updated:
+            return _send_json(handler, 404, {'error': {'code': 404, 'message': 'key not found'}})
+        ctx['sync_vm_keys']()
+        return _send_json(handler, 200, {'ok': True, 'key': updated})
+
+    if path.startswith('/api/admin/keys/') and handler.command == 'DELETE':
+        kid = path.rsplit('/', 1)[-1]
+        try:
+            ok = auth_mgr.delete_client_key(kid)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        if not ok:
+            return _send_json(handler, 404, {'error': {'code': 404, 'message': 'key not found'}})
+        ctx['sync_vm_keys']()
+        return _send_json(handler, 200, {'ok': True})
+
+    if path == '/api/admin/tunnel/config' and handler.command == 'POST':
+        payload = _read_json(body)
+        try:
+            pub = ctx['tunnel'].save_config(
+                mode=payload.get('mode'),
+                domain=payload.get('domain'),
+                token=payload.get('token'),
+                access_client_id=payload.get('access_client_id'),
+            )
+            if payload.get('mode') in ('gateway', 'vm'):
+                ctx['save_settings']({'tunnel_mode': payload['mode']})
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'config': pub})
+
+    if path == '/api/admin/tunnel/toggle' and handler.command == 'POST':
+        payload = _read_json(body)
+        enable = bool(payload.get('enable'))
+        mode = str(payload.get('mode') or ctx['tunnel'].load_config()['mode'])
+        try:
+            if not enable:
+                st = ctx['tunnel'].stop_all(vmx_exec_fn=ctx['vmx_fn'] if mgr.ready() else None)
+            elif mode == 'vm':
+                if not mgr.ready():
+                    return _send_json(handler, 409, {'error': {'code': 409, 'message': 'G4 GPU must be running before starting VM-direct tunnel'}})
+                ctx['sync_vm_keys']()
+                ctx['tunnel'].stop_gateway()
+                st = ctx['tunnel'].start_vm(ctx['vmx_fn'])
+            else:
+                ctx['tunnel'].stop_vm(ctx['vmx_fn']) if mgr.ready() else None
+                st = ctx['tunnel'].start_gateway(local_port=ctx['port'])
+        except RuntimeError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'tunnel': st})
+
+    if path == '/api/admin/ledger' and handler.command == 'GET':
+        limit = min(500, max(1, int((qs.get('limit') or ['100'])[0])))
+        bal = ctx['get_cached_balance']()
+        return _send_json(handler, 200, {
+            'summary': ctx['ledger'].summary(current_balance=bal),
+            'sessions': ctx['ledger'].list_sessions(limit=limit),
+            'requests': ctx['ledger'].recent_requests(limit=50),
+        })
+
+    if path == '/api/admin/logs' and handler.command == 'GET':
+        limit = min(500, max(10, int((qs.get('limit') or ['160'])[0])))
+        local_lines = ctx['read_logs'](limit)
+        vm_lines = []
+        if qs.get('vm', ['0'])[0] == '1' and mgr.ready():
+            rc, out = ctx['vmx_fn']('tail -n 60 /content/res/timeline.txt /content/res/server.log 2>/dev/null', 25)
+            if rc == 0:
+                vm_lines = [auth_mod.redact_secrets(l) for l in (out or '').splitlines()[-80:]]
+        return _send_json(handler, 200, {'local': local_lines, 'vm': vm_lines})
+
+    if path == '/api/admin/security' and handler.command == 'GET':
+        return _send_json(handler, 200, auth_mgr.security_summary())
+
+    if path == '/api/admin/window/show' and handler.command == 'POST':
+        cb = ctx.get('on_window_show')
+        if cb:
+            cb()
+        return _send_json(handler, 200, {'ok': True})
+
+    if path == '/api/admin/app/close-decision' and handler.command == 'POST':
+        payload = _read_json(body)
+        action = str(payload.get('action') or '')
+        if action not in ('tray', 'stop_exit', 'exit'):
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': 'invalid close action'}})
+        if payload.get('remember') and action in ('tray', 'stop_exit'):
+            ctx['save_settings']({'close_action': action})
+        cb = ctx.get('on_close_decision')
+        if cb:
+            cb(action)
+        return _send_json(handler, 200, {'ok': True, 'action': action})
+
+    if path == '/api/admin/sandbox/chat' and handler.command == 'POST':
+        payload = _read_json(body)
+        prompt = str(payload.get('prompt') or '').strip()
+        if not prompt:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': 'prompt required'}})
+        if not mgr.enter():
+            return _send_json(handler, 503, {'error': {'code': 503, 'message': 'GPU is not ready (current state: %s)' % mgr.state}})
+        content = prompt
+        img_url = payload.get('image_data_url')
+        if img_url:
+            content = [
+                {'type': 'text', 'text': prompt},
+                {'type': 'image_url', 'image_url': {'url': str(img_url)}},
+            ]
+        req_obj = {
+            'model': str(payload.get('model') or 'ds41'),
+            'stream': True,
+            'max_tokens': max(16, min(16384, int(payload.get('max_tokens') or 1024))),
+            'messages': [{'role': 'user', 'content': content}],
+        }
+        if payload.get('reasoning_effort') is not None:
+            req_obj['reasoning_effort'] = payload['reasoning_effort']
+        req_bytes = json.dumps(req_obj).encode('utf-8')
+        t0 = time.time()
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', mgr.port, timeout=600)
+            conn.request(
+                'POST',
+                '/v1/chat/completions',
+                body=req_bytes,
+                headers={'Authorization': 'Bearer ' + ctx['master_key'](), 'Content-Type': 'application/json'},
+            )
+            resp = conn.getresponse()
+            handler.send_response(200 if resp.status == 200 else resp.status)
+            handler.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            handler.send_header('Cache-Control', 'no-cache')
+            handler.send_header('X-Accel-Buffering', 'no')
+            handler.send_header('Transfer-Encoding', 'chunked')
+            for k, v in auth_mod.security_headers(is_html=False).items():
+                handler.send_header(k, v)
+            handler.end_headers()
+            try:
+                while True:
+                    chunk = resp.read1(65536) if hasattr(resp, 'read1') else resp.read(65536)
+                    if not chunk:
+                        break
+                    handler.chunk(chunk)
+                handler.wfile.write(b'0\r\n\r\n')
+            finally:
+                conn.close()
+            ctx['ledger'].record_request('admin-sandbox', req_obj['model'], '/api/admin/sandbox/chat', time.time() - t0, resp.status)
+        except OSError:
+            handler.close_connection = True
+        finally:
+            mgr.leave()
+        return
+
+    return _send_json(handler, 404, {'error': {'code': 404, 'message': 'unknown admin endpoint'}})

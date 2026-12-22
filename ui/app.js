@@ -1,0 +1,575 @@
+(function () {
+  'use strict';
+
+  var BOOT_LABELS = [
+    ['allocated', 'G4 显卡分配 (96 GB 验真)'],
+    ['encoder', '视觉编码器下载 (1 GB)'],
+    ['draft', 'DSpark 草稿器校验 (8 GB)'],
+    ['patch', '无监管权重就绪'],
+    ['model', '骨干分片并发拉取 (138 GB)'],
+    ['build', 'llama.cpp b11963 就绪'],
+    ['loaded', '权重驻留显存校验'],
+    ['pinned', 'RAM 打洞与冷专家锁页'],
+    ['engram', 'Engram 拼写词典回填'],
+    ['watchdog', '云端死人开关武装']
+  ];
+
+  var csrfToken = window.__DS_CSRF__ || '';
+  var appState = null;
+  var draftCfg = {
+    model_gen: '1214', engram_mode: 'full', context: 262144,
+    images: true, draft: true, uncensor: true, build_cache: true, tunnel_mode: 'gateway'
+  };
+  var evtSource = null;
+  var pendingImageUrl = null;
+  var toastTimer = null;
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function showToast(msg) {
+    var el = $('toast');
+    el.textContent = msg;
+    el.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.hidden = true; }, 2600);
+  }
+
+  function mmss(sec) {
+    var s = Math.max(0, Math.floor(Number(sec || 0)));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    var headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+    if (csrfToken && opts.method && opts.method !== 'GET') {
+      headers['X-CSRF-Token'] = csrfToken;
+    }
+    var resp = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers }));
+    var data = {};
+    try { data = await resp.json(); } catch (_) { data = {}; }
+    if (!resp.ok) {
+      var msg = (data.error && data.error.message) || ('HTTP ' + resp.status);
+      var err = new Error(msg);
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function setActiveSeg(attr, val) {
+    document.querySelectorAll('[' + attr + ']').forEach(function (btn) {
+      btn.classList.toggle('selected', btn.getAttribute(attr) === String(val));
+    });
+  }
+
+  function updateDraftPreview() {
+    var fast = !draftCfg.images && draftCfg.context <= 131072;
+    var speed = draftCfg.model_gen === '1214' ? (fast ? 118.4 : 105.4) : (fast ? 118.7 : 105.6);
+    if (!draftCfg.draft) speed = Math.round(speed * 6.2) / 10;
+    var cacheMib = draftCfg.model_gen === '1214' ? (fast ? 74039 : 70238) : (fast ? 74231 : 70430);
+    var cacheGib = cacheMib / 1024;
+    var draftGib = draftCfg.draft ? 7.6 : 0;
+    var visGib = draftCfg.images ? 0.9 : 0;
+    var denseGib = 14.6;
+    var kvGib = draftCfg.context >= 262144 ? 1.8 : (draftCfg.context >= 131072 ? 1.2 : 0.8);
+    var engGb = draftCfg.engram_mode === 'full' ? 110.6 : (draftCfg.engram_mode === 'compact' ? 84.5 : 0.1);
+    var coldGb = 65.2;
+    var sysGb = 8.5;
+
+    $('rack-gen-badge').textContent = draftCfg.model_gen;
+    $('shard-label').textContent = draftCfg.model_gen === '1214' ? '7 分片' : '6 分片';
+    $('eng-size-label').textContent = engGb + ' GB';
+    $('ctx-label').textContent = (draftCfg.context === 262144 ? '262K' : draftCfg.context === 131072 ? '131K' : Math.round(draftCfg.context / 1024) + 'K') + ' / 槽位';
+    $('kpi-speed').innerHTML = speed.toFixed(1) + ' <span class="kpi-unit">tok/s</span>';
+    $('kpi-mode').textContent = (draftCfg.context === 262144 ? '262K' : draftCfg.context === 131072 ? '131K' : Math.round(draftCfg.context / 1024) + 'K') + ' · ' + (draftCfg.images ? '看图模式' : '纯文本极速');
+    $('layout-meta').textContent = 'MoE 缓存 ' + cacheGib.toFixed(1) + ' GiB · DMA ' + (fast ? '开' : '关');
+    $('leg-cache').textContent = '热门专家 ' + cacheGib.toFixed(1) + ' GiB';
+    $('leg-draft').textContent = draftCfg.draft ? 'DSpark 7.6 GiB' : 'DSpark 关';
+    $('leg-vis').textContent = draftCfg.images ? '视觉 0.9 GiB' : '视觉 关';
+    var engName = draftCfg.engram_mode === 'full' ? '满血' : (draftCfg.engram_mode === 'compact' ? '紧凑' : '稀疏');
+    $('leg-eng').textContent = 'Engram ' + engGb + ' GB (' + engName + ')';
+
+    // Update idle preview bars when GPU is not running live telemetry
+    var mem = (appState && appState.memory) || {};
+    var vLive = (mem.vram_segments || []).length > 0;
+    var rLive = (mem.ram_segments || []).length > 0;
+    var vTotGib = (mem.vram_total_mib || 97887) / 1024;
+    var rTotGb = mem.ram_total_gib || 188.0;
+    if (!vLive) {
+      var vSum = cacheGib + denseGib + draftGib + kvGib + visGib;
+      $('vram-bar').classList.add('bar-preview');
+      $('vram-total-txt').textContent = '预估 ' + vSum.toFixed(1) + ' / ' + vTotGib.toFixed(1) + ' GiB · 实占 0.0';
+      var vb = $('vram-bar').children;
+      [cacheGib, denseGib, draftGib, kvGib, visGib].forEach(function (val, idx) {
+        if (vb[idx]) vb[idx].style.width = Math.min(100, (val / vTotGib * 100)).toFixed(1) + '%';
+      });
+    }
+    if (!rLive) {
+      var rSum = engGb + coldGb + sysGb;
+      $('ram-bar').classList.add('bar-preview');
+      $('ram-total-txt').textContent = '预估 ' + rSum.toFixed(1) + ' / ' + rTotGb.toFixed(1) + ' GB · 实占 0.0';
+      var rb = $('ram-bar').children;
+      [engGb, coldGb, sysGb].forEach(function (val, idx) {
+        if (rb[idx]) rb[idx].style.width = Math.min(100, (val / rTotGb * 100)).toFixed(1) + '%';
+      });
+    }
+
+    setActiveSeg('data-gen', draftCfg.model_gen);
+    setActiveSeg('data-engram', draftCfg.engram_mode);
+    setActiveSeg('data-ctx', draftCfg.context);
+    setActiveSeg('data-tunmode', draftCfg.tunnel_mode);
+    [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache']].forEach(function (p) {
+      $(p[0]).setAttribute('aria-checked', String(!!draftCfg[p[1]]));
+    });
+  }
+
+  function renderState(st) {
+    appState = st;
+    var gpu = st.gpu || {};
+    var gState = String(gpu.state || 'off');
+    var ready = gState.indexOf('ready') === 0;
+    var dot = $('status-dot');
+    dot.className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : (gState === 'stopping' ? ' stopping' : '')));
+    $('status-text').textContent = ready ? 'G4 运行中' : (gState === 'starting' ? '启动/排队中' : (gState === 'stopping' ? '正在释放' : '已释放'));
+    var pBtn = $('btn-power');
+    var extBtn = $('btn-extend');
+    if (gState === 'off') {
+      pBtn.textContent = '申请 G4'; pBtn.className = 'btn btn-primary'; pBtn.disabled = false;
+      extBtn.disabled = true;
+    } else if (gState === 'stopping') {
+      pBtn.textContent = '释放中…'; pBtn.className = 'btn btn-danger'; pBtn.disabled = true;
+      extBtn.disabled = true;
+    } else {
+      pBtn.textContent = '立即退租'; pBtn.className = 'btn btn-danger'; pBtn.disabled = false;
+      extBtn.disabled = false;
+    }
+
+    $('wd-gw-dot').className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : ''));
+    $('wd-gw-txt').textContent = ready ? '运行中' : (gState === 'starting' ? '守护启动' : '待命');
+    $('wd-pwr-dot').className = 'dot ready';
+    $('wd-pwr-txt').textContent = '就绪';
+    $('wd-vm-dot').className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : ''));
+    $('wd-vm-txt').textContent = ready ? '已武装' : (gState === 'starting' ? '待武装' : '待武装');
+
+    var bal = st.balance;
+    $('kpi-bal').innerHTML = (bal != null ? Number(bal).toFixed(1) : '--') + ' <span class="kpi-unit">CU</span>';
+    $('kpi-bal-sub').textContent = bal != null ? ('约剩余 ' + (bal / 8.9).toFixed(1) + ' 小时 G4') : '开机时自动读取余额';
+    $('kpi-cu').innerHTML = (gpu.cu != null ? Number(gpu.cu).toFixed(2) : '0.00') + ' <span class="kpi-unit">CU</span>';
+    $('kpi-ran').textContent = gpu.ran != null ? ('已运行 ' + mmss(gpu.ran) + ' · 8.9 CU/h') : '未运行 · 8.9 CU/h';
+    $('kpi-reqs').innerHTML = String(gpu.served || 0) + ' <span class="kpi-unit">请求</span>';
+    $('kpi-bans').textContent = '活跃封禁 ' + ((st.security && st.security.active_bans_count) || 0) + ' IP';
+
+    if (ready) {
+      var left = Math.max(0, (gpu.idle_stop_min || 10) * 60 - (gpu.idle_s || 0));
+      $('idle-timer').textContent = mmss(left) + ' / ' + mmss((gpu.idle_stop_min || 10) * 60);
+    } else {
+      $('idle-timer').textContent = '--:-- / ' + mmss(((st.settings && st.settings.idle_min) || 10) * 60);
+    }
+
+    // Memory bars (show live telemetry when active, estimated config preview when idle)
+    var mem = st.memory || {};
+    var vTot = mem.vram_total_mib || 97887;
+    var vSegs = mem.vram_segments || [];
+    if (vSegs.length > 0) {
+      $('vram-bar').classList.remove('bar-preview');
+      $('vram-total-txt').textContent = ((mem.vram_used_mib || 0) / 1024).toFixed(1) + ' / ' + (vTot / 1024).toFixed(1) + ' GiB (实时)';
+      var vb = $('vram-bar').children;
+      for (var i = 0; i < vb.length; i++) {
+        vb[i].style.width = vSegs[i] ? (vSegs[i].mib / vTot * 100).toFixed(1) + '%' : '0%';
+      }
+    }
+    var rTot = mem.ram_total_gib || 188.0;
+    var rSegs = mem.ram_segments || [];
+    if (rSegs.length > 0) {
+      $('ram-bar').classList.remove('bar-preview');
+      $('ram-total-txt').textContent = Number(mem.ram_used_gib || 0).toFixed(1) + ' / ' + rTot.toFixed(1) + ' GB (实时)';
+      var rb = $('ram-bar').children;
+      for (var j = 0; j < rb.length; j++) {
+        rb[j].style.width = rSegs[j] ? (rSegs[j].gib / rTot * 100).toFixed(1) + '%' : '0%';
+      }
+    }
+    if (!vSegs.length || !rSegs.length) {
+      updateDraftPreview();
+    }
+
+    // Boot steps
+    var doneKeys = {};
+    (gpu.steps || []).forEach(function (it) { doneKeys[it.key] = true; });
+    $('boot-summary').textContent = gpu.stage || (ready ? '全部就绪，死人开关已武装' : '等待启动');
+    var errEl = $('boot-error');
+    if (gpu.last_error && gState === 'off') {
+      errEl.textContent = '上次启动失败：' + gpu.last_error; errEl.hidden = false;
+    } else {
+      errEl.hidden = true;
+    }
+    $('boot-steps').innerHTML = BOOT_LABELS.map(function (pair, idx) {
+      var done = !!doneKeys[pair[0]] || ready;
+      return '<div class="step-item ' + (done ? 'done' : '') + '"><div class="step-left"><span class="step-badge">' + (done ? '✓' : String(idx + 1)) + '</span><span>' + esc(pair[1]) + '</span></div><span class="muted mono">' + (done ? '完成' : '待机') + '</span></div>';
+    }).join('');
+
+    // Endpoint & Tunnel
+    var ep = st.endpoint || {};
+    var tun = ep.tunnel || {};
+    $('local-url').textContent = ep.local_url || 'http://127.0.0.1:18080/v1';
+    $('pub-url').textContent = ep.public_url || '未启用';
+    $('tun-badge').textContent = tun.running ? (tun.mode === 'vm' ? 'VM 直连运行中' : '网关常驻运行中') : '已关闭';
+    $('tun-badge').className = 'chip ' + (tun.running ? 'ok' : '');
+    $('btn-tun-toggle').textContent = tun.running ? '关闭隧道' : '开启隧道';
+    if (tun.config && !$('cf-domain').matches(':focus')) {
+      $('cf-domain').value = tun.config.domain || '';
+    }
+
+    // Orphans warning
+    var orphans = st.orphans || [];
+    $('orphan-banner').hidden = orphans.length === 0;
+    if (orphans.length) {
+      $('orphan-list').textContent = orphans.map(function (o) { return o.name; }).join(', ');
+    }
+  }
+
+  async function loadInitialData() {
+    var st = await api('/api/admin/state');
+    if (st.settings) {
+      draftCfg = Object.assign(draftCfg, {
+        model_gen: st.settings.model_gen || '1214',
+        engram_mode: st.settings.engram_mode || 'full',
+        context: Number(st.settings.context || 262144),
+        images: st.settings.images !== false,
+        draft: st.settings.draft !== false,
+        uncensor: st.settings.uncensor !== false,
+        build_cache: st.settings.build_cache !== false,
+        tunnel_mode: st.settings.tunnel_mode || 'gateway'
+      });
+    }
+    updateDraftPreview();
+    renderState(st);
+    startEvents();
+    loadKeys();
+    loadLedger();
+    loadLogs();
+  }
+
+  function startEvents() {
+    if (evtSource) { evtSource.close(); evtSource = null; }
+    try {
+      evtSource = new EventSource('/api/admin/events');
+      evtSource.onmessage = function (ev) {
+        try { renderState(JSON.parse(ev.data)); } catch (_) {}
+      };
+      evtSource.onerror = function () {
+        if (evtSource) { evtSource.close(); evtSource = null; }
+      };
+    } catch (_) {}
+  }
+
+  async function loadKeys() {
+    try {
+      var data = await api('/api/admin/keys');
+      var list = data.keys || [];
+      if (!list.length) {
+        $('keys-tbody').innerHTML = '<tr><td colspan="7" class="muted">暂无密钥</td></tr>';
+        return;
+      }
+      $('keys-tbody').innerHTML = list.map(function (k) {
+        var delBtn = k.id === 'local-default' ? '<span class="muted">内置</span>' : '<button type="button" class="btn btn-xs btn-danger" data-del="' + esc(k.id) + '">删除</button>';
+        return '<tr><td><strong>' + esc(k.label) + '</strong></td><td class="mono">' + esc(k.masked) + '</td>' +
+          '<td><button type="button" class="chip ' + (k.allow_cold_start ? 'ok' : 'warn') + '" style="border:0;cursor:pointer" data-wake="' + esc(k.id) + '" data-cur="' + (k.allow_cold_start ? '1' : '0') + '">' + (k.allow_cold_start ? '允许唤醒' : '禁止唤醒') + '</button></td>' +
+          '<td class="mono">' + esc(k.rpm_limit) + '</td><td class="mono">' + esc(k.total_requests || 0) + '</td>' +
+          '<td><button type="button" class="chip ' + (k.enabled ? 'ok' : 'danger') + '" style="border:0;cursor:pointer" data-en="' + esc(k.id) + '" data-cur="' + (k.enabled ? '1' : '0') + '">' + (k.enabled ? '生效' : '已冻结') + '</button></td>' +
+          '<td>' + delBtn + '</td></tr>';
+      }).join('');
+      document.querySelectorAll('[data-wake]').forEach(function (el) {
+        el.addEventListener('click', async function () {
+          await api('/api/admin/keys/toggle', { method: 'POST', body: JSON.stringify({ id: el.getAttribute('data-wake'), allow_cold_start: el.getAttribute('data-cur') !== '1' }) });
+          loadKeys(); showToast('已更新唤醒权限');
+        });
+      });
+      document.querySelectorAll('[data-en]').forEach(function (el) {
+        el.addEventListener('click', async function () {
+          await api('/api/admin/keys/toggle', { method: 'POST', body: JSON.stringify({ id: el.getAttribute('data-en'), enabled: el.getAttribute('data-cur') !== '1' }) });
+          loadKeys(); showToast('已更新密钥状态');
+        });
+      });
+      document.querySelectorAll('[data-del]').forEach(function (el) {
+        el.addEventListener('click', async function () {
+          await api('/api/admin/keys/' + encodeURIComponent(el.getAttribute('data-del')), { method: 'DELETE' });
+          loadKeys(); showToast('已删除密钥');
+        });
+      });
+    } catch (_) {}
+  }
+
+  async function loadLedger() {
+    try {
+      var data = await api('/api/admin/ledger');
+      var sum = data.summary || {};
+      $('ledger-totals').textContent = '累计 ' + (sum.sessions_count || 0) + ' 次 · 估算 ' + Number(sum.total_estimated_cu || 0).toFixed(2) + ' CU · 实扣 ' + Number(sum.total_balance_delta_cu || 0).toFixed(2) + ' CU';
+      var rows = data.sessions || [];
+      if (!rows.length) {
+        $('ledger-tbody').innerHTML = '<tr><td colspan="7" class="muted">暂无结算记录</td></tr>';
+        return;
+      }
+      $('ledger-tbody').innerHTML = rows.map(function (r) {
+        return '<tr><td class="mono">' + esc(r.stopped_at) + '</td><td>' + esc(r.model_gen + ' · ' + r.engram_mode + (r.images ? ' · 看图' : '')) + '</td>' +
+          '<td class="mono">' + mmss(r.ran_s) + '</td><td class="mono">' + Number(r.estimated_cu || 0).toFixed(2) + '</td>' +
+          '<td class="mono">' + (r.balance_delta_cu != null ? Number(r.balance_delta_cu).toFixed(2) : '--') + '</td>' +
+          '<td class="mono">' + esc(r.requests_served || 0) + '</td><td><span class="chip">' + esc(r.reason || '--') + '</span></td></tr>';
+      }).join('');
+    } catch (_) {}
+  }
+
+  async function loadLogs() {
+    try {
+      var lg = await api('/api/admin/logs?limit=120');
+      $('log-local').textContent = (lg.local || []).length ? lg.local.join('\n') : '(暂无本地日志)';
+      var sec = await api('/api/admin/security');
+      $('sec-bans').textContent = '活跃封禁：' + (sec.active_bans || []).length + ' IP · 允许 Host：' + ((sec.allowed_hosts || []).join(', ') || '仅本机');
+      $('log-sec').textContent = (sec.recent_events || []).length
+        ? sec.recent_events.map(function (e) { return e.at + ' [' + e.kind + '] ip=' + e.ip + ' ' + e.path + ' ' + e.reason; }).join('\n')
+        : '暂无异常鉴权事件';
+    } catch (_) {}
+  }
+
+  function unlockUI(token) {
+    if (token) csrfToken = token;
+    $('login-screen').hidden = true;
+    $('app-root').hidden = false;
+    loadInitialData();
+  }
+
+  window.__DS_AUTO_UNLOCK__ = function (token) { unlockUI(token); };
+  window.__DS_SHOW_CLOSE_DIALOG__ = function () { $('close-modal').hidden = false; };
+
+  // Bind UI events
+  $('login-form').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    $('login-error').hidden = true;
+    try {
+      var res = await api('/api/admin/login', { method: 'POST', body: JSON.stringify({ admin_key: $('login-key').value.trim() }) });
+      $('login-key').value = '';
+      unlockUI(res.csrf_token || '');
+    } catch (err) {
+      $('login-error').textContent = '登录失败：' + err.message;
+      $('login-error').hidden = false;
+    }
+  });
+
+  $('btn-logout').addEventListener('click', async function () {
+    try { await api('/api/admin/logout', { method: 'POST', body: '{}' }); } catch (_) {}
+    if (evtSource) { evtSource.close(); evtSource = null; }
+    $('app-root').hidden = true;
+    $('login-screen').hidden = false;
+  });
+
+  document.querySelectorAll('.nav-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var tab = btn.getAttribute('data-tab');
+      document.querySelectorAll('.nav-btn').forEach(function (b) { b.classList.remove('active'); });
+      document.querySelectorAll('.tab-panel').forEach(function (p) { p.classList.remove('active'); });
+      btn.classList.add('active');
+      $('tab-' + tab).classList.add('active');
+      if (tab === 'keys') loadKeys();
+      if (tab === 'ledger') loadLedger();
+      if (tab === 'logs') loadLogs();
+    });
+  });
+
+  document.querySelectorAll('[data-gen]').forEach(function (el) {
+    el.addEventListener('click', function () { draftCfg.model_gen = el.getAttribute('data-gen'); updateDraftPreview(); });
+  });
+  document.querySelectorAll('[data-engram]').forEach(function (el) {
+    el.addEventListener('click', function () { draftCfg.engram_mode = el.getAttribute('data-engram'); updateDraftPreview(); });
+  });
+  document.querySelectorAll('[data-ctx]').forEach(function (el) {
+    el.addEventListener('click', function () { draftCfg.context = Number(el.getAttribute('data-ctx')); updateDraftPreview(); });
+  });
+  document.querySelectorAll('[data-tunmode]').forEach(function (el) {
+    el.addEventListener('click', function () { draftCfg.tunnel_mode = el.getAttribute('data-tunmode'); updateDraftPreview(); });
+  });
+  [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache']].forEach(function (pair) {
+    $(pair[0]).addEventListener('click', function () { draftCfg[pair[1]] = !draftCfg[pair[1]]; updateDraftPreview(); });
+  });
+
+  $('btn-save-cfg').addEventListener('click', async function () {
+    try {
+      await api('/api/admin/settings', { method: 'POST', body: JSON.stringify(draftCfg) });
+      showToast('配置已保存（下次开卡生效）');
+    } catch (err) { showToast('保存失败：' + err.message); }
+  });
+
+  $('btn-power').addEventListener('click', async function () {
+    var gState = (appState && appState.gpu && appState.gpu.state) || 'off';
+    try {
+      if (gState === 'off') {
+        await api('/api/admin/up', { method: 'POST', body: JSON.stringify(draftCfg) });
+        showToast('已开始排队申请 G4 GPU');
+      } else {
+        await api('/api/admin/down', { method: 'POST', body: JSON.stringify({ reason: 'console manual stop' }) });
+        showToast('正在释放 G4 实例');
+      }
+      renderState(await api('/api/admin/state'));
+    } catch (err) { showToast('操作失败：' + err.message); }
+  });
+
+  $('btn-extend').addEventListener('click', async function () {
+    try {
+      await api('/api/admin/extend', { method: 'POST', body: JSON.stringify({ minutes: 30 }) });
+      showToast('空闲退租已续期 +30 分钟');
+      renderState(await api('/api/admin/state'));
+    } catch (err) { showToast('续期失败：' + err.message); }
+  });
+
+  $('btn-clean-orphans').addEventListener('click', async function () {
+    try {
+      await api('/api/admin/orphans/clean', { method: 'POST', body: '{}' });
+      showToast('已发出孤儿实例清理指令');
+    } catch (err) { showToast('清理失败：' + err.message); }
+  });
+
+  $('btn-tun-save').addEventListener('click', async function () {
+    var payload = { mode: draftCfg.tunnel_mode, domain: $('cf-domain').value.trim() };
+    var tok = $('cf-tok').value.trim();
+    if (tok) payload.token = tok;
+    try {
+      await api('/api/admin/tunnel/config', { method: 'POST', body: JSON.stringify(payload) });
+      $('cf-tok').value = '';
+      showToast('隧道配置已保存');
+      renderState(await api('/api/admin/state'));
+    } catch (err) { showToast('保存失败：' + err.message); }
+  });
+
+  $('btn-tun-toggle').addEventListener('click', async function () {
+    var running = appState && appState.endpoint && appState.endpoint.tunnel && appState.endpoint.tunnel.running;
+    try {
+      await api('/api/admin/tunnel/toggle', { method: 'POST', body: JSON.stringify({ enable: !running, mode: draftCfg.tunnel_mode }) });
+      showToast(!running ? '隧道已开启' : '隧道已关闭');
+      renderState(await api('/api/admin/state'));
+    } catch (err) { showToast('隧道操作失败：' + err.message); }
+  });
+
+  $('btn-copy-local').addEventListener('click', function () {
+    navigator.clipboard && navigator.clipboard.writeText($('local-url').textContent);
+    showToast('已复制本地端点');
+  });
+  $('btn-copy-pub').addEventListener('click', function () {
+    navigator.clipboard && navigator.clipboard.writeText($('pub-url').textContent);
+    showToast('已复制公网端点');
+  });
+
+  $('btn-add-key').addEventListener('click', async function () {
+    try {
+      var res = await api('/api/admin/keys', {
+        method: 'POST',
+        body: JSON.stringify({ label: $('new-key-label').value.trim() || '新调用端', allow_cold_start: $('new-key-wake').checked, rpm_limit: 60 })
+      });
+      $('new-key-raw').textContent = res.key.raw_key;
+      $('new-key-banner').hidden = false;
+      $('new-key-label').value = '';
+      loadKeys();
+    } catch (err) { showToast('签发失败：' + err.message); }
+  });
+  $('btn-copy-newkey').addEventListener('click', function () {
+    navigator.clipboard && navigator.clipboard.writeText($('new-key-raw').textContent);
+    showToast('已复制新密钥');
+  });
+
+  // Sandbox chat + image upload/paste
+  $('chat-img').addEventListener('change', function () {
+    var file = this.files && this.files[0];
+    if (!file) return;
+    var rd = new FileReader();
+    rd.onload = function () { pendingImageUrl = rd.result; $('chat-img-name').textContent = file.name; };
+    rd.readAsDataURL(file);
+  });
+  $('chat-input').addEventListener('paste', function (ev) {
+    var items = (ev.clipboardData && ev.clipboardData.items) || [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].type.indexOf('image/') === 0) {
+        var f = items[i].getAsFile();
+        var rd = new FileReader();
+        rd.onload = function () { pendingImageUrl = rd.result; $('chat-img-name').textContent = '已粘贴截图'; };
+        rd.readAsDataURL(f);
+      }
+    }
+  });
+  $('btn-send-chat').addEventListener('click', async function () {
+    var prompt = $('chat-input').value.trim();
+    if (!prompt) return;
+    var logEl = $('chat-log');
+    var empty = logEl.querySelector('.empty-state');
+    if (empty) empty.remove();
+    var uDiv = document.createElement('div'); uDiv.className = 'msg user'; uDiv.textContent = prompt; logEl.appendChild(uDiv);
+    var bDiv = document.createElement('div'); bDiv.className = 'msg bot'; bDiv.textContent = '生成中…'; logEl.appendChild(bDiv);
+    logEl.scrollTop = logEl.scrollHeight;
+    $('chat-input').value = '';
+    var img = pendingImageUrl; pendingImageUrl = null; $('chat-img-name').textContent = '无图片';
+    try {
+      var resp = await fetch('/api/admin/sandbox/chat', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+        body: JSON.stringify({ prompt: prompt, image_data_url: img })
+      });
+      if (!resp.ok) {
+        var eObj = await resp.json().catch(function () { return {}; });
+        bDiv.textContent = '错误：' + ((eObj.error && eObj.error.message) || ('HTTP ' + resp.status));
+        return;
+      }
+      var reader = resp.body.getReader();
+      var dec = new TextDecoder();
+      var buf = '', thinkTxt = '', sayTxt = '';
+      while (true) {
+        var step = await reader.read();
+        if (step.done) break;
+        buf += dec.decode(step.value, { stream: true });
+        var lines = buf.split('\n'); buf = lines.pop();
+        for (var k = 0; k < lines.length; k++) {
+          var ln = lines[k].trim();
+          if (ln.indexOf('data: {') !== 0) continue;
+          try {
+            var ev = JSON.parse(ln.slice(6));
+            var d = ev.choices && ev.choices[0] && ev.choices[0].delta;
+            if (d && d.reasoning_content) thinkTxt += d.reasoning_content;
+            if (d && d.content) sayTxt += d.content;
+            bDiv.innerHTML = (thinkTxt ? '<div class="think-box">' + esc(thinkTxt) + '</div>' : '') + esc(sayTxt || '…');
+            logEl.scrollTop = logEl.scrollHeight;
+          } catch (_) {}
+        }
+      }
+    } catch (err) {
+      bDiv.textContent = '请求失败：' + err.message;
+    }
+  });
+
+  $('btn-refresh-logs').addEventListener('click', loadLogs);
+
+  // Desktop close dialog
+  $('btn-close-cancel').addEventListener('click', function () { $('close-modal').hidden = true; });
+  $('btn-close-tray').addEventListener('click', async function () {
+    $('close-modal').hidden = true;
+    await api('/api/admin/app/close-decision', { method: 'POST', body: JSON.stringify({ action: 'tray', remember: $('close-remember').checked }) });
+  });
+  $('btn-close-stop').addEventListener('click', async function () {
+    $('close-modal').hidden = true;
+    await api('/api/admin/app/close-decision', { method: 'POST', body: JSON.stringify({ action: 'stop_exit', remember: $('close-remember').checked }) });
+  });
+
+  // Check initial session
+  (async function init() {
+    try {
+      var s = await api('/api/admin/session');
+      if (s.authenticated) {
+        unlockUI(s.csrf_token || '');
+      } else {
+        $('login-screen').hidden = false;
+      }
+    } catch (_) {
+      $('login-screen').hidden = false;
+    }
+  })();
+})();

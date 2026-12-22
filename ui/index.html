@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="robots" content="noindex, nofollow, noarchive" />
+<title>DeepSeek-Colab 控制台</title>
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+
+<!-- Auth Login Gate (shown until Admin session is verified) -->
+<section id="login-screen" class="login-wrap" aria-label="管理员登录">
+  <div class="login-card">
+    <div class="login-brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5"/><circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/></svg>
+      </span>
+      <h1>DeepSeek-Colab 控制台</h1>
+    </div>
+    <p class="muted" style="margin:0 0 14px;">请输入管理员密钥（<code>state/admin_key</code>）以管理 G4 实例、隧道与推理密钥。</p>
+    <form id="login-form">
+      <label class="field-label" for="login-key">管理员密钥</label>
+      <input id="login-key" type="password" class="input mono" placeholder="adm-ds41-..." autocomplete="off" required />
+      <div id="login-error" class="form-error" role="alert" hidden></div>
+      <button type="submit" class="btn btn-primary" style="width:100%;margin-top:12px;">验证并进入</button>
+    </form>
+  </div>
+</section>
+
+<!-- Main Authenticated Console -->
+<div id="app-root" hidden>
+  <header class="topbar">
+    <div class="topbar-inner">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5"/><circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/></svg>
+      </span>
+      <span class="brand-text">DeepSeek-Colab 控制台</span>
+    </div>
+    <nav class="top-nav" aria-label="主导航">
+      <button type="button" class="nav-btn active" data-tab="overview">总览</button>
+      <button type="button" class="nav-btn" data-tab="tunnel">隧道</button>
+      <button type="button" class="nav-btn" data-tab="keys">密钥</button>
+      <button type="button" class="nav-btn" data-tab="sandbox">沙盒</button>
+      <button type="button" class="nav-btn" data-tab="ledger">账本</button>
+      <button type="button" class="nav-btn" data-tab="logs">日志</button>
+    </nav>
+    <div class="top-right">
+      <span class="status-pill" id="top-status">
+        <span class="dot" id="status-dot"></span>
+        <span id="status-text" class="tabnum">已释放</span>
+      </span>
+      <button type="button" class="btn btn-primary" id="btn-power">申请 G4</button>
+    </div>
+    </div>
+  </header>
+
+  <div id="orphan-banner" class="banner banner-warn" hidden>
+    <span>检测到账号下存在未托管的活跃 Colab 实例：<strong id="orphan-list" class="mono"></strong></span>
+    <button type="button" class="btn btn-danger" id="btn-clean-orphans">清理孤儿实例</button>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <main class="shell">
+    <!-- Left Control Rack -->
+    <aside class="tray" aria-label="运行时配置架">
+      <div class="tray-head">
+        <h2 class="tray-title">运行时配置架</h2>
+        <span class="chip mono" id="rack-gen-badge">1214</span>
+      </div>
+
+      <div class="field">
+        <div class="field-label"><span>模型代际</span><span class="muted mono" id="shard-label">7 分片</span></div>
+        <div class="seg-group" role="group" aria-label="模型代际">
+          <button type="button" class="seg-opt selected" data-gen="1214">1214 默认</button>
+          <button type="button" class="seg-opt" data-gen="1017">1017 保留</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="field-label"><span>Engram 拼写词典</span><span class="muted mono" id="eng-size-label">110.6 GB</span></div>
+        <div class="seg-group cols-3" role="group" aria-label="Engram 词典档位">
+          <button type="button" class="seg-opt selected" data-engram="full">满血</button>
+          <button type="button" class="seg-opt" data-engram="compact">紧凑</button>
+          <button type="button" class="seg-opt" data-engram="lite">稀疏</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="field-label"><span>上下文长度</span><span class="muted mono" id="ctx-label">262K / 槽位</span></div>
+        <div class="seg-group cols-3" role="group" aria-label="上下文长度">
+          <button type="button" class="seg-opt" data-ctx="65536">64K</button>
+          <button type="button" class="seg-opt" data-ctx="131072">131K</button>
+          <button type="button" class="seg-opt selected" data-ctx="262144">262K</button>
+        </div>
+      </div>
+
+      <div class="toggle-row">
+        <div><div class="row-title">看图写代码 (Vision)</div><div class="muted">BF16 视觉头 · 关闭可切 DMA</div></div>
+        <button type="button" class="switch" id="sw-vision" role="switch" aria-checked="true" aria-label="看图写代码开关"></button>
+      </div>
+      <div class="toggle-row">
+        <div><div class="row-title">DSpark 投机加速</div><div class="muted">同代草稿器 · 约 2.25 tok/步</div></div>
+        <button type="button" class="switch" id="sw-draft" role="switch" aria-checked="true" aria-label="DSpark 投机加速开关"></button>
+      </div>
+      <div class="toggle-row">
+        <div><div class="row-title">无监管自由版</div><div class="muted">AtomicChat 预合并 · 免说教</div></div>
+        <button type="button" class="switch" id="sw-uncensor" role="switch" aria-checked="true" aria-label="无监管自由版开关"></button>
+      </div>
+      <div class="toggle-row">
+        <div><div class="row-title">编译缓存秒传</div><div class="muted">命中跳过约 100 秒源码编译</div></div>
+        <button type="button" class="switch" id="sw-cache" role="switch" aria-checked="true" aria-label="编译缓存秒传开关"></button>
+      </div>
+
+      <div class="rack-actions">
+        <button type="button" class="btn" style="flex:1" id="btn-save-cfg">保存默认配置</button>
+        <button type="button" class="btn" id="btn-extend" disabled>续期 +30m</button>
+      </div>
+      <div class="rack-hint muted" id="cfg-hint">申请 G4 时直接应用当前配置</div>
+      <div class="rack-foot mono">
+        <span>空闲退租倒计时</span>
+        <strong id="idle-timer">--:-- / 10:00</strong>
+      </div>
+      <div class="rack-foot" style="margin-top:6px;">
+        <span class="muted">管理员会话</span>
+        <button type="button" class="link-btn" id="btn-logout">退出登录</button>
+      </div>
+    </aside>
+
+    <!-- Right Main Telemetry Deck -->
+    <section class="stack">
+      <div class="kpi-row">
+        <div class="kpi">
+          <div class="kpi-label">预期解码吞吐</div>
+          <div class="kpi-val mono" id="kpi-speed">105.4 <span class="kpi-unit">tok/s</span></div>
+          <div class="kpi-sub" id="kpi-mode">262K · 看图模式</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Colab CCU 余额</div>
+          <div class="kpi-val mono" id="kpi-bal">-- <span class="kpi-unit">CU</span></div>
+          <div class="kpi-sub tabnum" id="kpi-bal-sub">待拉取账面余额</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">当前会话开销</div>
+          <div class="kpi-val mono" id="kpi-cu">0.00 <span class="kpi-unit">CU</span></div>
+          <div class="kpi-sub tabnum" id="kpi-ran">未运行 · 8.9 CU/h</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">安全与活跃调用</div>
+          <div class="kpi-val mono" id="kpi-reqs">0 <span class="kpi-unit">请求</span></div>
+          <div class="kpi-sub tabnum" id="kpi-bans">活跃封禁 0 IP</div>
+        </div>
+      </div>
+
+      <!-- Tab: Overview -->
+      <div class="tab-panel active" id="tab-overview">
+        <div class="stack">
+          <div class="tray">
+            <div class="tray-head">
+              <h2 class="tray-title">95.6 GiB GDDR7 显存与 188.0 GB DDR5 内存分布</h2>
+              <span class="muted mono" id="layout-meta">MoE 缓存 68.6 GiB · DMA 关</span>
+            </div>
+            <div style="margin-bottom:14px;">
+              <div class="bar-head">
+                <strong>显存 (RTX PRO 6000 Blackwell)</strong>
+                <span class="mono" id="vram-total-txt">预估 93.5 / 95.6 GiB · 实占 0.0</span>
+              </div>
+              <div class="bar-track bar-preview" id="vram-bar">
+                <div class="bar-seg" style="width:71.8%;background:var(--seg-cache)"></div>
+                <div class="bar-seg" style="width:15.3%;background:var(--seg-dense)"></div>
+                <div class="bar-seg" style="width:7.9%;background:var(--seg-draft)"></div>
+                <div class="bar-seg" style="width:1.9%;background:var(--seg-kv)"></div>
+                <div class="bar-seg" style="width:0.9%;background:var(--seg-vis)"></div>
+              </div>
+              <div class="legend" id="vram-legend">
+                <span class="leg-item"><span class="swatch" style="background:var(--seg-cache)"></span><span id="leg-cache">热门专家 68.6 GiB</span></span>
+                <span class="leg-item"><span class="swatch" style="background:var(--seg-dense)"></span>稠密层 14.6 GiB</span>
+                <span class="leg-item"><span class="swatch" style="background:var(--seg-draft)"></span><span id="leg-draft">DSpark 7.6 GiB</span></span>
+                <span class="leg-item"><span class="swatch" style="background:var(--seg-kv)"></span>KV 缓冲 1.8 GiB</span>
+                <span class="leg-item"><span class="swatch" style="background:var(--seg-vis)"></span><span id="leg-vis">视觉 0.9 GiB</span></span>
+              </div>
+            </div>
+            <div>
+              <div class="bar-head">
+                <strong>主机内存 (tmpfs + 锁页冷专家)</strong>
+                <span class="mono" id="ram-total-txt">预估 184.3 / 188.0 GB · 实占 0.0</span>
+              </div>
+              <div class="bar-track bar-preview" id="ram-bar">
+                <div class="bar-seg" style="width:58.8%;background:var(--seg-eng)"></div>
+                <div class="bar-seg" style="width:34.7%;background:var(--seg-cold)"></div>
+                <div class="bar-seg" style="width:4.5%;background:#94A3B8"></div>
+              </div>
+              <div class="legend">
+                <span class="leg-item"><span class="swatch" style="background:var(--seg-eng)"></span><span id="leg-eng">Engram 110.6 GB (满血)</span></span>
+                <span class="leg-item"><span class="swatch" style="background:var(--seg-cold)"></span>冷专家锁页 65.2 GB</span>
+                <span class="leg-item"><span class="swatch" style="background:#94A3B8"></span>系统余量 8.5 GB</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="tray">
+            <div class="tray-head">
+              <h2 class="tray-title">10 步冷启动与三级看门狗状态</h2>
+              <span class="muted mono" id="boot-summary">等待启动</span>
+            </div>
+            <div class="wd-strip" id="wd-strip">
+              <span class="wd-item"><span class="dot" id="wd-gw-dot"></span>网关空闲监控 <strong id="wd-gw-txt" class="mono">待命</strong></span>
+              <span class="wd-item"><span class="dot" id="wd-pwr-dot"></span>电源休眠退租钩子 <strong id="wd-pwr-txt" class="mono">就绪</strong></span>
+              <span class="wd-item"><span class="dot" id="wd-vm-dot"></span>VM 死人开关 <strong id="wd-vm-txt" class="mono">待武装</strong></span>
+            </div>
+            <div id="boot-error" class="form-error" hidden></div>
+            <div class="boot-grid" id="boot-steps"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Tunnel -->
+      <div class="tab-panel" id="tab-tunnel">
+        <div class="two-col">
+          <div class="tray">
+            <div class="tray-head">
+              <h2 class="tray-title">Cloudflare Tunnel 双模控制</h2>
+              <span class="chip" id="tun-badge">已关闭</span>
+            </div>
+            <div class="field">
+              <div class="field-label"><span>隧道拓扑模式</span></div>
+              <div class="seg-group" role="group" aria-label="隧道模式">
+                <button type="button" class="seg-opt selected" data-tunmode="gateway">网关侧常驻唤醒</button>
+                <button type="button" class="seg-opt" data-tunmode="vm">Colab VM 直连</button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="field-label" for="cf-domain">固定域名（留空使用临时域名）</label>
+              <input id="cf-domain" class="input mono" placeholder="ds.example.com" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="cf-tok">Tunnel Token（环境变量注入，不入参数）</label>
+              <input id="cf-tok" type="password" class="input mono" placeholder="留空保持现有 Token" />
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn" id="btn-tun-save">保存隧道配置</button>
+              <button type="button" class="btn btn-primary" id="btn-tun-toggle">开启隧道</button>
+            </div>
+          </div>
+          <div class="tray">
+            <div class="tray-head"><h2 class="tray-title">端点与 SWAG 反代摘要</h2></div>
+            <div class="toggle-row"><span class="muted">本地端点</span><div class="copy-cell"><code class="mono" id="local-url">http://127.0.0.1:18080/v1</code><button type="button" class="btn btn-xs" id="btn-copy-local">复制</button></div></div>
+            <div class="toggle-row"><span class="muted">公网隧道</span><div class="copy-cell"><code class="mono" id="pub-url">未启用</code><button type="button" class="btn btn-xs" id="btn-copy-pub">复制</button></div></div>
+            <div class="toggle-row"><span class="muted">/v1/* 策略</span><span class="chip ok">免网页 SSO · Bearer 直连</span></div>
+            <div class="toggle-row"><span class="muted">管理台策略</span><span class="chip">Authelia / BasicAuth + Admin Key</span></div>
+            <div class="toggle-row"><span class="muted">流式防断连</span><span class="chip mono">proxy_buffering off · 3600s</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Keys -->
+      <div class="tab-panel" id="tab-keys">
+        <div class="tray">
+          <div class="tray-head">
+            <h2 class="tray-title">双权分离密钥管理（按 Key 控制冷启动唤醒）</h2>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <input id="new-key-label" class="input" style="width:150px;" placeholder="用途备注（如 Cursor）" />
+              <label class="inline-check"><input type="checkbox" id="new-key-wake" />允许唤醒开卡</label>
+              <button type="button" class="btn btn-primary" id="btn-add-key">签发 Key</button>
+            </div>
+          </div>
+          <div id="new-key-banner" class="banner banner-ok" hidden>
+            <span>请立即保存新密钥（仅显示一次）：<code id="new-key-raw" class="mono"></code></span>
+            <button type="button" class="btn btn-xs" id="btn-copy-newkey">复制密钥</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>名称</th><th>掩码</th><th>唤醒开卡权限</th><th>RPM</th><th>调用量</th><th>状态</th><th>操作</th></tr></thead>
+              <tbody id="keys-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Sandbox -->
+      <div class="tab-panel" id="tab-sandbox">
+        <div class="tray">
+          <div class="tray-head">
+            <h2 class="tray-title">流式对话与看图写代码测速沙盒</h2>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <label class="btn btn-xs" style="cursor:pointer;">上传截图<input type="file" id="chat-img" accept="image/*" hidden /></label>
+              <span class="muted mono" id="chat-img-name">无图片</span>
+            </div>
+          </div>
+          <div class="chat-log" id="chat-log">
+            <div class="empty-state">发送消息测试实时流式解码、`&lt;think&gt;` 思考过程与多模态看图写代码（需 G4 处于运行中）。</div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            <input id="chat-input" class="input" placeholder="输入提示词（支持直接 Ctrl+V 粘贴截图）..." />
+            <button type="button" class="btn btn-primary" id="btn-send-chat">发送</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Ledger -->
+      <div class="tab-panel" id="tab-ledger">
+        <div class="tray">
+          <div class="tray-head">
+            <h2 class="tray-title">双轨 CCU 结算账本</h2>
+            <span class="muted mono" id="ledger-totals">累计 0 次 · 0.00 CU</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>停止时间</th><th>模型配置</th><th>时长</th><th>估算 CU</th><th>实扣 CU</th><th>请求数</th><th>退租原因</th></tr></thead>
+              <tbody id="ledger-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Logs & Security -->
+      <div class="tab-panel" id="tab-logs">
+        <div class="two-col">
+          <div class="tray">
+            <div class="tray-head">
+              <h2 class="tray-title">脱敏运行日志</h2>
+              <button type="button" class="btn btn-xs" id="btn-refresh-logs">刷新</button>
+            </div>
+            <pre class="log-pre mono" id="log-local">加载中...</pre>
+          </div>
+          <div class="tray">
+            <div class="tray-head"><h2 class="tray-title">安全审计与 IP 封禁</h2></div>
+            <div id="sec-bans" class="muted" style="margin-bottom:8px;">活跃封禁：0 IP</div>
+            <pre class="log-pre mono" id="log-sec">暂无异常鉴权事件</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Desktop Close Protection Modal -->
+<div id="close-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="close-title" hidden>
+  <div class="modal-card">
+    <h2 id="close-title" style="margin:0 0 8px;font-size:15px;">G4 GPU 正在运行或启动中</h2>
+    <p class="muted" style="margin:0 0 12px;">直接关闭窗口可能忘记释放算力（约 8.9 CU/h）。请选择操作：</p>
+    <label class="inline-check" style="margin-bottom:14px;"><input type="checkbox" id="close-remember" />记住我的选择</label>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+      <button type="button" class="btn" id="btn-close-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="btn-close-tray">收起到托盘</button>
+      <button type="button" class="btn btn-danger" id="btn-close-stop">立即退租并退出</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

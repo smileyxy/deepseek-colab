@@ -22,6 +22,8 @@ def clean_env():
 
 def kill_matching(token):
     """Kills every process of this user whose environment mentions token (the per-run temp dir)."""
+    if not os.path.isdir('/proc'):
+        return
     for d in os.listdir('/proc'):
         if not d.isdigit() or int(d) == os.getpid():
             continue
@@ -34,6 +36,8 @@ def kill_matching(token):
 
 
 def procs_with(token, word):
+    if not os.path.isdir('/proc'):
+        return []
     out = []
     for d in os.listdir('/proc'):
         if not d.isdigit():
@@ -225,6 +229,7 @@ class Case:
         test.assertEqual(self.lines('violations.log'), [])
 
 
+@unittest.skipIf(os.name == 'nt', 'POSIX fake_ssh/setsid/procfs harness; run on Linux')
 class ProxyTests(unittest.TestCase):
     def test_01_stream_first_request(self):
         c = Case(self, FAKE_BOOT_S='6')
@@ -250,7 +255,7 @@ class ProxyTests(unittest.TestCase):
         check = json.loads(read(c.res('boot_check.json')))
         self.assertEqual(check['missing'], [])
         self.assertEqual(check['crlf'], [])
-        self.assertEqual((check['secrets'], check['secret_modes']), (['key'], ['0o600']))
+        self.assertEqual((check['secrets'], check['secret_modes']), (['client_keys.json', 'key'], ['0o600']))
         self.assertEqual((check['env']['CTX'], check['env']['MMPROJ']), ('524288', '1'))
         r2 = c.req()
         self.assertEqual((r2.status, r2.content()), (200, 'ok'))
@@ -272,7 +277,7 @@ class ProxyTests(unittest.TestCase):
         r = c.req(method='GET', path='/v1/models')
         self.assertEqual(r.status, 200)
         data = json.loads(r.raw)['data']
-        self.assertEqual([m['id'] for m in data], ['ds41', 'ds41-max'])
+        self.assertEqual([m['id'] for m in data], ['ds41', 'ds41-max', 'deepseek-v4.1-flash-1214'])
         self.assertEqual((data[0]['context_length'], data[0]['image_input']), (262144, True))
         self.assertEqual(c.req(method='GET', path='/v1/models', auth=False).status, 401)
         self.assertEqual(c.req(host='evil.example:%d' % c.port).status, 403)
@@ -365,7 +370,7 @@ class ProxyTests(unittest.TestCase):
         c = Case(self)
         r = c.llm('up', '--fast')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('131,072 tokens per request · image input off · about 118.7 tok/s', r.stdout)
+        self.assertIn('131,072 tokens · vision off · engram full · about 118.4 tok/s', r.stdout)
         lock = json.loads(read(os.path.join(c.state, 'serve.lock')))
         self.assertEqual((lock['detached'], lock['choice']), (True, [False, 131072]))
         self.assertEqual(json.loads(read(c.res('boot_check.json')))['env']['CTX'], '262144')
@@ -498,7 +503,7 @@ class ProxyTests(unittest.TestCase):
         c.serve()
         self.assertEqual(c.req().status, 200)
         check = json.loads(read(c.res('boot_check.json')))
-        self.assertEqual((check['secrets'], check['secret_modes']), (['hf_hdr', 'key'], ['0o600']))
+        self.assertEqual((check['secrets'], check['secret_modes']), (['client_keys.json', 'hf_hdr', 'key'], ['0o600']))
         self.assertNotIn(HF_SECRET, c.log())
 
     def test_13_sigterm_stops_vm(self):
@@ -532,7 +537,9 @@ class UnitTests(unittest.TestCase):
     def test_setup_outputs(self):
         L = self.llm
         self.assertRegex(read(L.KEY_FILE), r'^sk-ds41-[0-9a-f]{48}\n$')
-        self.assertEqual(os.stat(L.KEY_FILE).st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(os.stat(L.KEY_FILE).st_mode & 0o777, 0o600)
+        self.assertTrue(os.path.exists(L.get_auth().admin_key_file))
         self.assertTrue(os.path.exists(L.SSH_KEY))
         cfg = json.loads(read(os.path.join(L.STATE, 'opencode.json')))['provider']['ds41']
         self.assertEqual(cfg['options']['baseURL'], 'http://127.0.0.1:18080/v1')
@@ -550,7 +557,7 @@ class UnitTests(unittest.TestCase):
         for f in files:
             os.makedirs(os.path.dirname(os.path.join(vm, f)), exist_ok=True)
             with open(os.path.join(VM_DIR, f), 'rb') as a, open(os.path.join(vm, f), 'wb') as b:
-                b.write(a.read().replace(b'\n', b'\r\n'))
+                b.write(a.read().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
         old, L.VM_DIR = L.VM_DIR, vm
         try:
             path = os.path.join(self.dir, 'b.tgz')
@@ -560,27 +567,45 @@ class UnitTests(unittest.TestCase):
                 body = {m.name: t.extractfile(m).read() for m in t.getmembers()}
         finally:
             L.VM_DIR = old
-        self.assertEqual(sorted(names), sorted(['vm/' + f for f in files] + ['secrets/key']))
+        self.assertEqual(sorted(names), sorted(['vm/' + f for f in files] + ['secrets/key', 'secrets/client_keys.json']))
         self.assertIn('vm/patches/series', names)
         self.assertFalse([n for n, b in body.items() if b'\r' in b])
         self.assertEqual({names[n] for n in names if not n.startswith('vm/')}, {0o600})
-        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.assertEqual(body['vm/boot.sh'], read(os.path.join(VM_DIR, 'boot.sh')).encode())
 
     def test_images_and_context_pick_a_measured_layout(self):
         L = self.llm
-        cases = {('0', '262144'): ("CTX='524288'", "MMPROJ='0'", "MOE_CACHE_MIB='70430'", "DMA='0'"),
-                 ('1', '64K'): ("CTX='131072'", "MMPROJ='1'", "MOE_CACHE_MIB='70430'", "DMA='0'"),
-                 ('0', '32k'): ("CTX='65536'", "MMPROJ='0'", "MOE_CACHE_MIB='74231'", "DMA='1'"),
-                 ('0', '131072'): ("CTX='262144'", "UBATCH='3072'", "MMPROJ='0'", "DMA='1'")}
+        cases_1214 = {
+            ('0', '262144'): ("CTX='524288'", "MMPROJ='0'", "MOE_CACHE_MIB='70238'", "DMA='0'"),
+            ('1', '64K'): ("CTX='131072'", "MMPROJ='1'", "MOE_CACHE_MIB='70238'", "DMA='0'"),
+            ('0', '32k'): ("CTX='65536'", "MMPROJ='0'", "MOE_CACHE_MIB='74039'", "DMA='1'"),
+            ('0', '131072'): ("CTX='262144'", "UBATCH='3072'", "MMPROJ='0'", "MOE_CACHE_MIB='74039'", "DMA='1'"),
+        }
+        cases_1017 = {
+            ('0', '262144'): ("CTX='524288'", "MMPROJ='0'", "MOE_CACHE_MIB='70430'", "DMA='0'"),
+            ('1', '64K'): ("CTX='131072'", "MMPROJ='1'", "MOE_CACHE_MIB='70430'", "DMA='0'"),
+            ('0', '32k'): ("CTX='65536'", "MMPROJ='0'", "MOE_CACHE_MIB='74231'", "DMA='1'"),
+            ('0', '131072'): ("CTX='262144'", "UBATCH='3072'", "MMPROJ='0'", "MOE_CACHE_MIB='74231'", "DMA='1'"),
+        }
         try:
-            for (images, context), want in cases.items():
+            os.environ.pop('LLM_MODEL_GEN', None)
+            for (images, context), want in cases_1214.items():
                 os.environ['LLM_IMAGES'], os.environ['LLM_CONTEXT'] = images, context
                 envs = L.boot_env()
                 for w in want:
-                    self.assertIn(w, envs, (images, context))
+                    self.assertIn(w, envs, ('1214', images, context))
+            os.environ['LLM_MODEL_GEN'] = '1017'
+            for (images, context), want in cases_1017.items():
+                os.environ['LLM_IMAGES'], os.environ['LLM_CONTEXT'] = images, context
+                envs = L.boot_env()
+                for w in want:
+                    self.assertIn(w, envs, ('1017', images, context))
         finally:
-            del os.environ['LLM_IMAGES'], os.environ['LLM_CONTEXT']
+            os.environ.pop('LLM_IMAGES', None)
+            os.environ.pop('LLM_CONTEXT', None)
+            os.environ.pop('LLM_MODEL_GEN', None)
         self.assertEqual([L.context_value(v) for v in ('300000', '5000', '262K', 'abc', '4095')], [None, 5120, 262144, None, None])
 
     def test_boot_env(self):
@@ -590,9 +615,13 @@ class UnitTests(unittest.TestCase):
             envs = L.boot_env()
             self.assertIn("CTX='524288'", envs)
             self.assertIn("MMPROJ='1'", envs)
-            self.assertIn("DRAFT='0' X_A='1'", envs)
+            self.assertIn("DRAFT='0'", envs)
+            self.assertIn("X_A='1'", envs)
             os.environ['LLM_PROFILE'] = 'fast'
-            self.assertIn("CTX='262144' UBATCH='3072' MMPROJ='0'", L.boot_env())
+            fast_envs = L.boot_env()
+            self.assertIn("CTX='262144'", fast_envs)
+            self.assertIn("UBATCH='3072'", fast_envs)
+            self.assertIn("MMPROJ='0'", fast_envs)
             del os.environ['LLM_PROFILE']
             self.assertIn("(%s setsid nohup bash vm/boot.sh" % envs, L.boot_cmd(envs))
             os.environ['LLM_BOOT_ENV'] = "A=it's"
@@ -600,7 +629,8 @@ class UnitTests(unittest.TestCase):
             os.environ['LLM_BOOT_ENV'] = 'NOEQUALS'
             self.assertRaises(L.StartError, L.boot_env)
         finally:
-            del os.environ['LLM_BOOT_ENV']
+            os.environ.pop('LLM_BOOT_ENV', None)
+            os.environ.pop('LLM_PROFILE', None)
 
     def test_ssh_cmd_windows_quoting(self):
         L = self.llm
@@ -629,7 +659,7 @@ class UnitTests(unittest.TestCase):
         L = self.llm
         self.assertTrue(L.alive(L.me()))
         self.assertFalse(L.alive({'pid': os.getpid(), 'start': 'other'}))
-        p = subprocess.Popen(['true'])
+        p = subprocess.Popen([PY, '-c', 'pass'])
         p.wait()
         self.assertIsNone(L.proc_start(p.pid))
         self.assertFalse(L.alive({'pid': p.pid, 'start': None}))
@@ -640,7 +670,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(L.take_lock({'port': 2})['pid'], os.getpid())
         L.release_lock()
         self.assertFalse(os.path.exists(L.LOCK))
-        p = subprocess.Popen(['true'])
+        p = subprocess.Popen([PY, '-c', 'pass'])
         p.wait()
         with open(L.LOCK, 'w') as f:
             json.dump({'pid': p.pid, 'start': '1', 'port': 9}, f)

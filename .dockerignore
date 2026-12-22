@@ -1,0 +1,14 @@
+.git
+.github
+state
+desktop/.venv
+desktop/assets
+__pycache__
+*.pyc
+*.pyo
+.env
+tests
+docs
+DESIGN.md
+AGENTS.md
+*.log
