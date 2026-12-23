@@ -5,8 +5,10 @@ Design invariants:
   wake the existing window via loopback `/api/admin/window/show` and exit cleanly.
 - Hosts llm.py's unified gateway on loopback in a background thread so UI, OpenAI `/v1/*`,
   and local/remote Cloudflare Tunnel share one state machine.
-- Close protection: IDLE -> exits immediately with zero lingering background process;
-  RUNNING / STARTING -> asks user (Hide to Tray vs Stop & Release G4 and Exit).
+- Launches centered on the primary monitor's work area (DPI-aware, taskbar-excluded).
+- Close-to-tray: closing the main window hides it to the system tray across all states
+  while the tray icon is active; explicit tray menu "彻底退出" exits cleanly when idle
+  or opens the close-protection modal when G4 is running/starting or schedules are armed.
 """
 import json
 import os
@@ -49,6 +51,153 @@ def _ensure_icon_file(path=ICON_PATH):
         return None
 
 
+def _resolve_window_hwnd(win, title=APP_TITLE):
+    """Resolve the native Win32 HWND for a pywebview Window safely on 64-bit Windows."""
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        hwnd = None
+        try:
+            native = getattr(win, 'native', None)
+            if native is not None and getattr(native, 'Handle', None) is not None:
+                hwnd = int(native.Handle.ToInt64())
+        except Exception:
+            hwnd = None
+        if not hwnd:
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.FindWindowW.restype = wintypes.HWND
+            found = user32.FindWindowW(None, title)
+            hwnd = int(found) if found else None
+        return hwnd or None
+    except Exception:
+        return None
+
+
+def compute_centered_rect(work_left, work_top, work_width, work_height, win_width, win_height):
+    """Compute (x, y) centered inside a monitor work area, clamped so titlebar never clips off-screen."""
+    x = int(work_left) + max(0, (int(work_width) - int(win_width)) // 2)
+    y = int(work_top) + max(0, (int(work_height) - int(win_height)) // 2)
+    return x, y
+
+
+def _get_primary_centered_pos(win_width, win_height):
+    """Compute initial centered (x, y) in logical pixels on the primary monitor's work area."""
+    if os.name != 'nt':
+        return None, None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
+        wa = wintypes.RECT()
+        user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+        user32.SystemParametersInfoW.restype = wintypes.BOOL
+        if not user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0):  # SPI_GETWORKAREA
+            return None, None
+        scale = 1.0
+        try:
+            user32.GetDpiForSystem.argtypes = []
+            user32.GetDpiForSystem.restype = wintypes.UINT
+            dpi = int(user32.GetDpiForSystem() or 96)
+            if dpi > 0:
+                scale = dpi / 96.0
+        except Exception:
+            scale = 1.0
+        wl = int(wa.left / scale)
+        wt = int(wa.top / scale)
+        ww = int((wa.right - wa.left) / scale)
+        wh = int((wa.bottom - wa.top) / scale)
+        return compute_centered_rect(wl, wt, ww, wh, win_width, win_height)
+    except Exception:
+        return None, None
+
+
+def _center_win32_window(win, title=APP_TITLE):
+    """Center an existing Win32 window strictly inside its monitor's physical rcWork rect."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ('cbSize', wintypes.DWORD),
+                ('rcMonitor', wintypes.RECT),
+                ('rcWork', wintypes.RECT),
+                ('dwFlags', wintypes.DWORD),
+            ]
+
+        hwnd = _resolve_window_hwnd(win, title)
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HANDLE
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MONITORINFO)]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+
+        wr = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(wr)):
+            return False
+        win_w = wr.right - wr.left
+        win_h = wr.bottom - wr.top
+        if win_w <= 0 or win_h <= 0:
+            return False
+        hmon = user32.MonitorFromWindow(hwnd, 1)  # MONITOR_DEFAULTTOPRIMARY
+        if not hmon:
+            return False
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return False
+        work = mi.rcWork
+        cx, cy = compute_centered_rect(
+            work.left, work.top, work.right - work.left, work.bottom - work.top, win_w, win_h
+        )
+        return bool(user32.SetWindowPos(hwnd, 0, cx, cy, 0, 0, 0x0015))  # SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE
+    except Exception:
+        return False
+
+
+def _bring_window_to_front(win, title=APP_TITLE):
+    """Restore and bring the Win32 window to the foreground when reopened from tray."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        hwnd = _resolve_window_hwnd(win, title)
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
 def _apply_win32_window_icon(win, icon_path, title=APP_TITLE, hold_list=None):
     """Load native-DPI small/big HICON handles and bind them via WM_SETICON on 64-bit Windows."""
     if os.name != 'nt' or not icon_path or not os.path.isfile(icon_path):
@@ -60,22 +209,12 @@ def _apply_win32_window_icon(win, icon_path, title=APP_TITLE, hold_list=None):
         user32 = ctypes.windll.user32
         user32.GetSystemMetrics.argtypes = [ctypes.c_int]
         user32.GetSystemMetrics.restype = ctypes.c_int
-        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-        user32.FindWindowW.restype = wintypes.HWND
         user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
         user32.LoadImageW.restype = wintypes.HANDLE
         user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         user32.SendMessageW.restype = ctypes.c_ssize_t
 
-        hwnd = None
-        try:
-            native = getattr(win, 'native', None)
-            if native is not None and getattr(native, 'Handle', None) is not None:
-                hwnd = int(native.Handle.ToInt64())
-        except Exception:
-            hwnd = None
-        if not hwnd:
-            hwnd = user32.FindWindowW(None, title)
+        hwnd = _resolve_window_hwnd(win, title)
         if not hwnd:
             return False
 
@@ -98,17 +237,22 @@ def _apply_win32_window_icon(win, icon_path, title=APP_TITLE, hold_list=None):
         return False
 
 
-def decide_close_action(gpu_state, saved_pref='ask', has_armed_schedule=False):
+def decide_close_action(gpu_state, saved_pref='tray', has_armed_schedule=False, trigger='window', has_tray=True):
     """Pure close-protection state machine (unit tested across platforms).
 
+    trigger:
+      - 'window': window Close (X) button. Always hides to tray when tray is active.
+      - 'tray_exit': explicit '彻底退出' from system tray menu.
     Returns: 'exit' | 'tray' | 'stop_exit' | 'ask' | 'ask_schedule'
     """
+    if trigger == 'window' and has_tray:
+        return 'tray'
     st = str(gpu_state or 'off')
     if st in ('off',):
         if has_armed_schedule:
-            return 'tray' if saved_pref == 'tray' else 'ask_schedule'
+            return 'ask_schedule'
         return 'exit'
-    if saved_pref in ('tray', 'stop_exit', 'exit'):
+    if saved_pref in ('stop_exit', 'exit'):
         return saved_pref
     return 'ask'
 
@@ -200,7 +344,10 @@ def main():
     srv.mgr = llm.Manager()
     llm.ACTIVE_MGR[0] = srv.mgr
     srv.desktop_mode = True
-    window_holder = {'win': None, 'allow_close': False, 'exiting': False, 'tray': None, 'icons': []}
+    window_holder = {
+        'win': None, 'allow_close': False, 'exiting': False,
+        'tray': None, 'icons': [], 'centered_once': False, 'tray_hint_shown': False,
+    }
 
     def show_window():
         w = window_holder['win']
@@ -210,6 +357,7 @@ def main():
                 w.restore()
             except Exception:
                 pass
+            _bring_window_to_front(w, APP_TITLE)
 
     def hide_window():
         w = window_holder['win']
@@ -292,15 +440,36 @@ def main():
             pass
 
     def _on_tray_exit():
-        if srv.mgr.state != 'off':
+        has_sch = getattr(srv, 'scheduler', None) is not None and srv.scheduler.has_armed_schedules()
+        action = decide_close_action(
+            srv.mgr.state,
+            llm.SETTINGS.get('close_action', 'tray'),
+            has_armed_schedule=has_sch,
+            trigger='tray_exit',
+            has_tray=tray_ctl.is_active,
+        )
+        if action == 'exit':
+            threading.Thread(target=exit_cleanly, kwargs={'stop_vm': False}, daemon=True).start()
+            return
+        if action == 'stop_exit':
             show_window()
             w = window_holder['win']
             if w is not None:
                 try:
-                    w.evaluate_js('if (window.__DS_SHOW_CLOSE_DIALOG__) window.__DS_SHOW_CLOSE_DIALOG__();')
-                    return
+                    w.evaluate_js('if (window.__DS_SHOW_CLOSE_BUSY__) window.__DS_SHOW_CLOSE_BUSY__("stop_exit");')
                 except Exception:
                     pass
+            threading.Thread(target=exit_cleanly, kwargs={'stop_vm': True}, daemon=True).start()
+            return
+        show_window()
+        mode_js = '"schedule"' if action == 'ask_schedule' else '"gpu"'
+        w = window_holder['win']
+        if w is not None:
+            try:
+                w.evaluate_js('if (window.__DS_SHOW_CLOSE_DIALOG__) window.__DS_SHOW_CLOSE_DIALOG__(%s);' % mode_js)
+                return
+            except Exception:
+                pass
         threading.Thread(target=exit_cleanly, kwargs={'stop_vm': False}, daemon=True).start()
 
     tray_ctl = tray.TrayController(
@@ -331,17 +500,26 @@ def main():
     srv.scheduler.start()
 
     url = 'http://127.0.0.1:%d/' % port
+    init_x, init_y = _get_primary_centered_pos(1360, 860)
     win = webview.create_window(
         APP_TITLE,
         url=url,
         width=1360,
         height=860,
+        x=init_x,
+        y=init_y,
         min_size=(960, 620),
     )
     window_holder['win'] = win
 
+    def on_before_show():
+        _center_win32_window(win, APP_TITLE)
+
     def on_shown():
         _apply_win32_window_icon(win, icon_file, APP_TITLE, window_holder['icons'])
+        if not window_holder['centered_once']:
+            if _center_win32_window(win, APP_TITLE):
+                window_holder['centered_once'] = True
 
     def on_loaded():
         _apply_win32_window_icon(win, icon_file, APP_TITLE, window_holder['icons'])
@@ -359,12 +537,21 @@ def main():
         if window_holder['allow_close']:
             return True
         has_sch = getattr(srv, 'scheduler', None) is not None and srv.scheduler.has_armed_schedules()
-        action = decide_close_action(srv.mgr.state, llm.SETTINGS.get('close_action', 'ask'), has_armed_schedule=has_sch)
-        if action == 'exit':
-            threading.Thread(target=exit_cleanly, kwargs={'stop_vm': False}, daemon=True).start()
-            return False
+        action = decide_close_action(
+            srv.mgr.state,
+            llm.SETTINGS.get('close_action', 'tray'),
+            has_armed_schedule=has_sch,
+            trigger='window',
+            has_tray=tray_ctl.is_active,
+        )
         if action == 'tray':
             hide_window()
+            if not window_holder['tray_hint_shown'] and tray_ctl.is_active and llm.SETTINGS.get('notify_enabled', True):
+                window_holder['tray_hint_shown'] = True
+                tray_ctl.notify('DeepSeek-Colab 已最小化到托盘', '程序仍在后台运行；右键托盘图标选择「彻底退出」可结束程序。')
+            return False
+        if action == 'exit':
+            threading.Thread(target=exit_cleanly, kwargs={'stop_vm': False}, daemon=True).start()
             return False
         if action == 'stop_exit':
             try:
@@ -381,6 +568,8 @@ def main():
             hide_window()
         return False
 
+    if hasattr(win.events, 'before_show'):
+        win.events.before_show += on_before_show
     win.events.shown += on_shown
     win.events.loaded += on_loaded
     win.events.closing += on_closing

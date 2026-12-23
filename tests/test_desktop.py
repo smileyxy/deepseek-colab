@@ -38,12 +38,33 @@ class _BufWriter:
 
 class TestDesktopAndPowerGuard(unittest.TestCase):
     def test_close_protection_state_machine(self):
-        self.assertEqual(win_app.decide_close_action('off', 'ask'), 'exit')
-        self.assertEqual(win_app.decide_close_action('off', 'tray'), 'exit')
-        self.assertEqual(win_app.decide_close_action('ready', 'ask'), 'ask')
-        self.assertEqual(win_app.decide_close_action('starting', 'ask'), 'ask')
-        self.assertEqual(win_app.decide_close_action('ready', 'tray'), 'tray')
-        self.assertEqual(win_app.decide_close_action('ready', 'stop_exit'), 'stop_exit')
+        # Closing the main window always hides to tray when tray is active
+        self.assertEqual(win_app.decide_close_action('off', 'ask', trigger='window', has_tray=True), 'tray')
+        self.assertEqual(win_app.decide_close_action('off', 'tray', trigger='window', has_tray=True), 'tray')
+        self.assertEqual(win_app.decide_close_action('ready', 'ask', trigger='window', has_tray=True), 'tray')
+        self.assertEqual(win_app.decide_close_action('starting', 'stop_exit', trigger='window', has_tray=True), 'tray')
+        self.assertEqual(win_app.decide_close_action('off', 'ask', has_armed_schedule=True, trigger='window', has_tray=True), 'tray')
+        # Fallback when tray is unavailable
+        self.assertEqual(win_app.decide_close_action('off', 'ask', trigger='window', has_tray=False), 'exit')
+        self.assertEqual(win_app.decide_close_action('ready', 'ask', trigger='window', has_tray=False), 'ask')
+        self.assertEqual(win_app.decide_close_action('off', 'ask', has_armed_schedule=True, trigger='window', has_tray=False), 'ask_schedule')
+        # Explicit tray exit
+        self.assertEqual(win_app.decide_close_action('off', 'tray', trigger='tray_exit', has_tray=True), 'exit')
+        self.assertEqual(win_app.decide_close_action('off', 'ask', trigger='tray_exit', has_tray=True), 'exit')
+        self.assertEqual(win_app.decide_close_action('off', 'tray', has_armed_schedule=True, trigger='tray_exit', has_tray=True), 'ask_schedule')
+        self.assertEqual(win_app.decide_close_action('ready', 'ask', trigger='tray_exit', has_tray=True), 'ask')
+        self.assertEqual(win_app.decide_close_action('ready', 'tray', trigger='tray_exit', has_tray=True), 'ask')
+        self.assertEqual(win_app.decide_close_action('starting', 'ask', trigger='tray_exit', has_tray=True), 'ask')
+        self.assertEqual(win_app.decide_close_action('ready', 'stop_exit', trigger='tray_exit', has_tray=True), 'stop_exit')
+        self.assertEqual(win_app.decide_close_action('ready', 'exit', trigger='tray_exit', has_tray=True), 'exit')
+
+    def test_compute_centered_rect(self):
+        # 1920x1080 monitor with 40px taskbar -> work area 1920x1040
+        self.assertEqual(win_app.compute_centered_rect(0, 0, 1920, 1040, 1360, 860), (280, 90))
+        # Multi-monitor negative origin offset
+        self.assertEqual(win_app.compute_centered_rect(-1920, 40, 1920, 1040, 1360, 860), (-1640, 130))
+        # Smaller work area clamps to top-left without negative overflow
+        self.assertEqual(win_app.compute_centered_rect(0, 24, 1200, 720, 1360, 860), (0, 24))
 
     def test_tray_tooltip_and_icon_render(self):
         tip_off = tray.format_tooltip({'state': 'off'}, 182.4, '1214')

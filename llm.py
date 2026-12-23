@@ -75,7 +75,7 @@ DEFAULTS = {
     'stop_on_sleep': True,
     'notify_enabled': True,
     'notify_sound': True,
-    'close_action': 'ask',
+    'close_action': 'tray',
 }
 
 

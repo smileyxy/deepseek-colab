@@ -58,6 +58,10 @@ class TrayController:
         self._stop_evt = threading.Event()
         self._last_visual = None
 
+    @property
+    def is_active(self):
+        return self._icon is not None
+
     def start(self):
         if not HAS_TRAY:
             return False

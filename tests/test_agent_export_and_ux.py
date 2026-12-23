@@ -286,7 +286,8 @@ class TestKeysAndAgentExport(unittest.TestCase):
                 )
 
     def test_close_action_exit_and_tray_idle_off_tooltip(self):
-        self.assertEqual(win_app.decide_close_action('ready', 'exit'), 'exit')
+        self.assertEqual(win_app.decide_close_action('ready', 'exit', trigger='window', has_tray=True), 'tray')
+        self.assertEqual(win_app.decide_close_action('ready', 'exit', trigger='tray_exit', has_tray=True), 'exit')
         tip = tray.format_tooltip({'state': 'ready', 'idle_enabled': False, 'idle_stop_min': 0}, 199.9, '1214')
         self.assertIn('空闲退租已关', tip)
         self.assertIn('199.90 CU', tip)

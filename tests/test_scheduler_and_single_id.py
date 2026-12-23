@@ -287,9 +287,11 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
             llm.SETTINGS['idle_enabled'] = old_en
 
     def test_schedule_close_action_and_2_decimal_balance_tooltip(self):
-        self.assertEqual(win_app.decide_close_action('off', 'ask', has_armed_schedule=False), 'exit')
-        self.assertEqual(win_app.decide_close_action('off', 'ask', has_armed_schedule=True), 'ask_schedule')
-        self.assertEqual(win_app.decide_close_action('off', 'tray', has_armed_schedule=True), 'tray')
+        self.assertEqual(win_app.decide_close_action('off', 'ask', has_armed_schedule=False, trigger='window', has_tray=True), 'tray')
+        self.assertEqual(win_app.decide_close_action('off', 'ask', has_armed_schedule=True, trigger='window', has_tray=True), 'tray')
+        self.assertEqual(win_app.decide_close_action('off', 'ask', has_armed_schedule=False, trigger='tray_exit', has_tray=True), 'exit')
+        self.assertEqual(win_app.decide_close_action('off', 'ask', has_armed_schedule=True, trigger='tray_exit', has_tray=True), 'ask_schedule')
+        self.assertEqual(win_app.decide_close_action('off', 'tray', has_armed_schedule=True, trigger='tray_exit', has_tray=True), 'ask_schedule')
         tip = tray.format_tooltip({'state': 'off'}, 1999.99, '1214')
         self.assertIn('1999.99 CU', tip)
 
