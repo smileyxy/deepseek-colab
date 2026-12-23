@@ -327,10 +327,18 @@ th { font-weight: 600; color: var(--ink-muted); background: var(--bg); }
   border: 1px solid var(--border); border-radius: var(--r); padding: 10px 12px;
   display: flex; flex-direction: column; gap: 6px; background: var(--surface); min-width: 0;
 }
-.agent-card.featured { border-color: var(--accent); background: #F8FAFF; grid-column: 1 / -1; }
+.agent-card.featured { border-color: var(--accent); background: #F8FAFF; }
 .agent-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .agent-card-path { font-size: 12px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .snippet-pre { max-height: 170px; }
+.inline-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.accel-feedback {
+  margin-top: 8px; padding: 6px 9px; border-radius: var(--r); font-size: 12px; line-height: 1.45;
+  border: 1px solid var(--border); background: var(--surface-subtle); color: var(--ink-muted);
+  word-break: break-word;
+}
+.accel-feedback.ok { background: var(--ok-soft); border-color: #A7F3D0; color: var(--ok); }
+.accel-feedback.err { background: var(--danger-soft); border-color: #FECACA; color: var(--danger); }
 
 @media (max-width: 960px) {
   .shell { grid-template-columns: 1fr; }

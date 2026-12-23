@@ -296,6 +296,11 @@
       renderScheduleState(st.schedule);
     }
 
+    // Cold-start acceleration status (HF token + llama.cpp build cache)
+    if (st.accel) {
+      renderAccelState(st.accel);
+    }
+
     // Mirror new desktop notifications into an in-app toast
     var ln = st.last_notification;
     if (ln && ln.id) {
@@ -753,7 +758,7 @@
           '<div class="agent-card-head"><strong>' + esc(t.name) + '</strong>' + chip + '</div>' +
           '<div class="muted">' + esc(t.desc) + '</div>' +
           '<div class="agent-card-path mono" title="' + esc(t.path) + '">' + esc(t.path) + '</div>' +
-          '<div style="display:flex;justify-content:flex-end;margin-top:2px;">' +
+          '<div style="display:flex;justify-content:flex-end;margin-top:auto;padding-top:4px;">' +
             '<button type="button" class="btn btn-xs ' + (t.featured ? 'btn-primary' : '') + '" data-agent-write="' + esc(t.id) + '">' +
               (t.featured ? '一键写入并热生效' : '一键写入配置') +
             '</button>' +
@@ -1247,6 +1252,205 @@
       }
     } catch (err) {
       bDiv.textContent = '请求失败：' + err.message;
+    }
+  });
+
+  var lastCacheLocalPath = '';
+
+  function setAccelFeedback(elId, ok, text) {
+    var el = $(elId);
+    if (!el) return;
+    if (!text) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'accel-feedback';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = text;
+    el.className = 'accel-feedback ' + (ok ? 'ok' : 'err');
+  }
+
+  function renderAccelState(accel) {
+    if (!accel) return;
+    if (appState) {
+      appState.accel = appState.accel || {};
+      if (accel.hf) appState.accel.hf = accel.hf;
+      if (accel.build_cache) appState.accel.build_cache = accel.build_cache;
+    }
+    if (accel.hf) {
+      var hf = accel.hf;
+      var hfChip = $('hf-status-chip');
+      var hfTxt = $('hf-masked-txt');
+      var hfClearBtn = $('btn-hf-clear');
+      if (hfChip && hfTxt) {
+        if (hf.configured) {
+          hfChip.textContent = hf.source === 'env' ? '环境变量生效' : '已配置（本机）';
+          hfChip.className = 'chip ok';
+          hfTxt.textContent = (hf.masked || 'hf_***') + (hf.source === 'env' ? '（来自系统 HF_TOKEN）' : '（0600 私有存储）');
+        } else {
+          hfChip.textContent = '未配置';
+          hfChip.className = 'chip';
+          hfTxt.textContent = '未配置（匿名下载）';
+        }
+      }
+      if (hfClearBtn) hfClearBtn.disabled = !hf.file_configured;
+    }
+
+    if (accel.build_cache) {
+      var bc = accel.build_cache;
+      lastCacheLocalPath = bc.local_path || '';
+      var cChip = $('cache-mode-chip');
+      var cLocal = $('cache-local-meta');
+      var cFp = $('cache-fp-meta');
+      var cInp = $('inp-cache-url');
+      var cClr = $('btn-cache-url-clear');
+      if (cChip) {
+        if (bc.effective_mode === 'disabled') {
+          cChip.textContent = '已在左侧关闭'; cChip.className = 'chip';
+        } else if (bc.effective_mode === 'remote') {
+          cChip.textContent = bc.remote_kind === 'gdrive' ? 'Google 云盘直拉' : '云端直链加速';
+          cChip.className = 'chip ok';
+        } else if (bc.effective_mode === 'local') {
+          cChip.textContent = '本机瘦身缓存'; cChip.className = 'chip ok';
+        } else {
+          cChip.textContent = '待首次编译'; cChip.className = 'chip';
+        }
+      }
+      if (cLocal) {
+        var mb = bc.local_size_bytes ? (bc.local_size_bytes / (1024 * 1024)).toFixed(1) + ' MB' : '';
+        if (bc.local_valid) {
+          cLocal.textContent = '已就绪 · ' + mb + ' · 指纹匹配';
+        } else if (bc.local_stale) {
+          cLocal.textContent = '旧版待更新 · ' + mb + '（下次开机自动重建）';
+        } else {
+          cLocal.textContent = '未生成（首启自动存 ~30MB）';
+        }
+        cLocal.title = lastCacheLocalPath;
+      }
+      if (cFp) {
+        cFp.textContent = '期望 ' + (bc.expected_fp || '--') + ' · 自动校验 CUDA ABI';
+      }
+      if (cInp && document.activeElement !== cInp) {
+        cInp.value = bc.remote_url || '';
+      }
+      if (cClr) cClr.disabled = !bc.remote_url;
+    }
+  }
+
+  $('btn-hf-save').addEventListener('click', async function () {
+    var inp = $('inp-hf-token');
+    var tok = (inp.value || '').trim();
+    if (!tok) {
+      setAccelFeedback('hf-feedback', false, '请先粘贴 Hugging Face 只读 Token（如 hf_...）');
+      return;
+    }
+    var btn = this;
+    btn.disabled = true; btn.textContent = '保存中…';
+    try {
+      var res = await api('/api/admin/accel/hf-token', { method: 'POST', body: JSON.stringify({ token: tok }) });
+      inp.value = '';
+      if (res.hf) renderAccelState({ hf: res.hf });
+      setAccelFeedback('hf-feedback', true, '已保存至本机 0600 私有文件，下次开机将自动携带防限流');
+      showToast('已保存只读 HF_TOKEN');
+      syncStateNow(false);
+    } catch (err) {
+      setAccelFeedback('hf-feedback', false, '保存失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = '保存 Token';
+    }
+  });
+
+  $('btn-hf-test').addEventListener('click', async function () {
+    var btn = this;
+    var cand = ($('inp-hf-token').value || '').trim();
+    btn.disabled = true; btn.textContent = '检测中…';
+    try {
+      var res = await api('/api/admin/accel/hf-token/test', { method: 'POST', body: JSON.stringify({ token: cand }) });
+      setAccelFeedback('hf-feedback', !!res.ok, res.message || (res.ok ? '连通成功' : '检测失败'));
+    } catch (err) {
+      setAccelFeedback('hf-feedback', false, '检测失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = '测试连通';
+    }
+  });
+
+  $('btn-hf-clear').addEventListener('click', function () {
+    openConfirmDialog(
+      '清除本机 HF_TOKEN',
+      '确定删除本机保存的只读 HF_TOKEN 吗？删除后将回退为匿名下载（若系统环境变量设置了 HF_TOKEN 仍会生效）。',
+      '确认清除',
+      async function (okBtn) {
+        okBtn.disabled = true; okBtn.textContent = '清除中…';
+        try {
+          var res = await api('/api/admin/accel/hf-token', { method: 'POST', body: JSON.stringify({ clear: true }) });
+          $('confirm-modal').hidden = true;
+          $('inp-hf-token').value = '';
+          if (res.hf) renderAccelState({ hf: res.hf });
+          setAccelFeedback('hf-feedback', true, '已清除本机 HF_TOKEN');
+          showToast('已清除本机 HF_TOKEN');
+          syncStateNow(false);
+        } catch (err) {
+          okBtn.disabled = false; okBtn.textContent = '确认清除';
+          showToast('清除失败：' + err.message);
+        }
+      }
+    );
+  });
+
+  $('btn-copy-cache-path').addEventListener('click', function () {
+    if (!lastCacheLocalPath) {
+      showToast('尚未获取到本机缓存路径');
+      return;
+    }
+    copyText(lastCacheLocalPath, '已复制本机缓存文件路径，首次开机生成后可直接拖进 Google 云盘');
+  });
+
+  $('btn-cache-url-save').addEventListener('click', async function () {
+    var btn = this;
+    var url = ($('inp-cache-url').value || '').trim();
+    btn.disabled = true; btn.textContent = '保存中…';
+    try {
+      var res = await api('/api/admin/accel/cache-url', { method: 'POST', body: JSON.stringify({ url: url }) });
+      if (res.build_cache) renderAccelState({ build_cache: res.build_cache });
+      setAccelFeedback('cache-url-feedback', true, url ? '已保存云端直链，下次开机将跳过本机上传并由 Colab 机房直拉（失败自动回退编译）' : '已清空云端直链，将使用本机瘦身缓存');
+      showToast(url ? '已保存云端缓存直链' : '已清空云端缓存直链');
+      syncStateNow(false);
+    } catch (err) {
+      setAccelFeedback('cache-url-feedback', false, '保存失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = '保存直链';
+    }
+  });
+
+  $('btn-cache-url-test').addEventListener('click', async function () {
+    var btn = this;
+    var url = ($('inp-cache-url').value || '').trim();
+    btn.disabled = true; btn.textContent = '检测中…';
+    try {
+      var res = await api('/api/admin/accel/cache-url/test', { method: 'POST', body: JSON.stringify({ url: url }) });
+      setAccelFeedback('cache-url-feedback', !!res.ok, res.message || (res.ok ? '校验通过' : '检测失败'));
+    } catch (err) {
+      setAccelFeedback('cache-url-feedback', false, '检测失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = '测试链接';
+    }
+  });
+
+  $('btn-cache-url-clear').addEventListener('click', async function () {
+    var btn = this;
+    btn.disabled = true;
+    try {
+      var res = await api('/api/admin/accel/cache-url', { method: 'POST', body: JSON.stringify({ clear: true }) });
+      $('inp-cache-url').value = '';
+      if (res.build_cache) renderAccelState({ build_cache: res.build_cache });
+      setAccelFeedback('cache-url-feedback', true, '已清空云端直链，将使用本机瘦身缓存');
+      showToast('已清空云端缓存直链');
+      syncStateNow(false);
+    } catch (err) {
+      setAccelFeedback('cache-url-feedback', false, '清空失败：' + err.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 

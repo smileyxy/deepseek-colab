@@ -15,6 +15,7 @@ if os.path.join(ROOT, 'vm') not in sys.path:
     sys.path.insert(0, os.path.join(ROOT, 'vm'))
 
 import models as vm_models
+from core import accel as accel_mod
 from core import allocator as g4_allocator
 from core import auth as auth_mod
 from core import gateway as admin_gw
@@ -71,6 +72,7 @@ DEFAULTS = {
     'uncensor': True,
     'queue_timeout_min': 30,
     'build_cache': True,
+    'build_cache_url': '',
     'tunnel_mode': 'gateway',
     'stop_on_sleep': True,
     'notify_enabled': True,
@@ -161,6 +163,10 @@ def save_settings_dict(updates):
             if days != int(cur.get('log_retention_days') or 7):
                 log_ret_changed = True
             cur[k] = days
+        elif k == 'build_cache_url':
+            raw_u = str(v or '').strip()
+            accel_mod.normalize_cache_url(raw_u)
+            cur[k] = raw_u
         elif k in ('images', 'draft', 'uncensor', 'build_cache', 'stop_on_sleep', 'notify_enabled', 'notify_sound'):
             cur[k] = bool(v)
     os.makedirs(STATE, mode=0o700, exist_ok=True)
@@ -537,6 +543,23 @@ def api_key():
     return _cache['key']
 
 
+def active_hf_token():
+    return accel_mod.get_hf_token(STATE)[0]
+
+
+def get_accel_status():
+    return {
+        'hf': accel_mod.hf_token_status(STATE),
+        'build_cache': accel_mod.local_cache_status(
+            BUILD_CACHE_TGZ,
+            BUILD_CACHE_SHA,
+            VM_DIR,
+            build_cache_enabled=bool(SETTINGS.get('build_cache', True)),
+            remote_url=str(SETTINGS.get('build_cache_url') or ''),
+        ),
+    }
+
+
 def redact(text):
     extras = []
     try:
@@ -549,8 +572,9 @@ def redact(text):
             extras.append(ak)
     except Exception:
         pass
-    if os.environ.get('HF_TOKEN'):
-        extras.append(os.environ['HF_TOKEN'].strip())
+    hf_tok = active_hf_token()
+    if hf_tok:
+        extras.append(hf_tok)
     if os.environ.get('CF_TUNNEL_TOKEN'):
         extras.append(os.environ['CF_TUNNEL_TOKEN'].strip())
     return auth_mod.redact_secrets(text, extra_secrets=extras)
@@ -991,8 +1015,17 @@ def build_bundle(path):
         items.append((None, 'secrets/client_keys.json', 0o600, ck_bytes))
     except Exception:
         pass
-    if os.environ.get('HF_TOKEN'):
-        items.append((None, 'secrets/hf_hdr', 0o600, ('Authorization: Bearer %s\n' % os.environ['HF_TOKEN'].strip()).encode()))
+    hf_tok = active_hf_token()
+    if hf_tok:
+        items.append((None, 'secrets/hf_hdr', 0o600, ('Authorization: Bearer %s\n' % hf_tok).encode()))
+    cache_url = str(SETTINGS.get('build_cache_url') or '').strip()
+    if SETTINGS.get('build_cache', True) and cache_url:
+        try:
+            direct_url, _ = accel_mod.normalize_cache_url(cache_url)
+            if direct_url:
+                items.append((None, 'secrets/build_cache_url', 0o600, (direct_url + '\n').encode('utf-8')))
+        except ValueError:
+            pass
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o600)
     with os.fdopen(fd, 'wb') as f, tarfile.open(fileobj=f, mode='w:gz') as tar:
         for src, arc, mode, data in items:
@@ -1536,11 +1569,15 @@ class Manager:
     def _maybe_upload_build_cache(self):
         if not SETTINGS.get('build_cache', True):
             return
+        if str(SETTINGS.get('build_cache_url') or '').strip():
+            log('remote build cache URL configured; skipping local upload', echo=False)
+            return
         if not (os.path.exists(BUILD_CACHE_TGZ) and os.path.exists(BUILD_CACHE_SHA)):
             return
         try:
             want_fp = vm_models.compute_build_fingerprint(VM_DIR)
-            have_fp = open(BUILD_CACHE_SHA, 'r', encoding='utf-8').read().strip()
+            with open(BUILD_CACHE_SHA, 'r', encoding='utf-8') as f:
+                have_fp = f.read().strip()
             if want_fp != have_fp:
                 return
             rc1, _ = colab(['upload', '-s', NAME, BUILD_CACHE_TGZ, '/content/llama_cache.tgz'], 180)
@@ -1555,8 +1592,9 @@ class Manager:
             return
         if os.path.exists(BUILD_CACHE_TGZ) and os.path.exists(BUILD_CACHE_SHA):
             try:
-                if open(BUILD_CACHE_SHA, 'r', encoding='utf-8').read().strip() == vm_models.compute_build_fingerprint(VM_DIR):
-                    return
+                with open(BUILD_CACHE_SHA, 'r', encoding='utf-8') as f:
+                    if f.read().strip() == vm_models.compute_build_fingerprint(VM_DIR):
+                        return
             except OSError:
                 pass
         try:
@@ -2091,6 +2129,10 @@ class Handler(BaseHTTPRequestHandler):
             'start_async': mgr.start_async,
             'read_logs': _read_logs,
             'clear_logs': clear_logs,
+            'get_accel_status': get_accel_status,
+            'save_hf_token': lambda tok: accel_mod.save_hf_token(STATE, tok),
+            'test_hf_token': lambda tok='': accel_mod.test_hf_token(tok, state_dir=STATE),
+            'test_cache_url': lambda url='': accel_mod.test_cache_url(url or str(SETTINGS.get('build_cache_url') or '')),
             'desktop_mode': bool(getattr(self.server, 'desktop_mode', False)),
             'on_window_show': getattr(self.server, 'on_window_show', None),
             'on_close_decision': getattr(self.server, 'on_close_decision', None),

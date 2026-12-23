@@ -7,6 +7,7 @@ import time
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlparse
 
+from . import accel as accel_mod
 from . import agent_export
 from . import auth as auth_mod
 from . import time_utils
@@ -193,6 +194,7 @@ def build_admin_state(ctx):
             'allowed_hosts': sec_sum['allowed_hosts'],
         },
         'schedule': ctx['scheduler'].get_public_state(mgr_state=st['state']) if ctx.get('scheduler') else None,
+        'accel': ctx['get_accel_status']() if ctx.get('get_accel_status') else None,
         'desktop_mode': bool(ctx.get('desktop_mode', False)),
         'last_notification': ctx['notifier'].last_notification() if ctx.get('notifier') else None,
         'desktop_embedded': bool(ctx.get('desktop_mode')),
@@ -542,6 +544,40 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         if target not in ('local', 'security', 'all'):
             return _send_json(handler, 400, {'error': {'code': 400, 'message': 'target must be local, security, or all'}})
         res = ctx['clear_logs'](target)
+        return _send_json(handler, 200, res)
+
+    if path == '/api/admin/accel/hf-token' and handler.command == 'POST':
+        payload = _read_json(body)
+        raw_tok = '' if payload.get('clear') else str(payload.get('token') or '')
+        save_fn = ctx.get('save_hf_token') or (lambda tok: accel_mod.save_hf_token(ctx.get('state_dir') or auth_mgr.state_dir, tok))
+        try:
+            hf_st = save_fn(raw_tok)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'hf': hf_st})
+
+    if path == '/api/admin/accel/hf-token/test' and handler.command == 'POST':
+        payload = _read_json(body)
+        cand = str(payload.get('token') or '')
+        test_fn = ctx.get('test_hf_token') or (lambda tok='': accel_mod.test_hf_token(tok, state_dir=ctx.get('state_dir') or auth_mgr.state_dir))
+        res = test_fn(cand)
+        return _send_json(handler, 200, res)
+
+    if path == '/api/admin/accel/cache-url' and handler.command == 'POST':
+        payload = _read_json(body)
+        raw_url = '' if payload.get('clear') else str(payload.get('url') or '').strip()
+        try:
+            ctx['save_settings']({'build_cache_url': raw_url})
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        accel_st = ctx['get_accel_status']() if ctx.get('get_accel_status') else None
+        return _send_json(handler, 200, {'ok': True, 'build_cache': (accel_st or {}).get('build_cache'), 'url': raw_url})
+
+    if path == '/api/admin/accel/cache-url/test' and handler.command == 'POST':
+        payload = _read_json(body)
+        cand = str(payload.get('url') or '').strip()
+        test_fn = ctx.get('test_cache_url') or (lambda url='': accel_mod.test_cache_url(url))
+        res = test_fn(cand)
         return _send_json(handler, 200, res)
 
     if path == '/api/admin/security' and handler.command == 'GET':

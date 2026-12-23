@@ -439,6 +439,58 @@
             </table>
           </div>
         </div>
+
+        <div class="two-col" style="margin-top:12px;">
+          <div class="tray">
+            <div class="tray-head">
+              <h2 class="tray-title">Hugging Face 只读 Token（防限流）</h2>
+              <span class="chip" id="hf-status-chip">未配置</span>
+            </div>
+            <p class="muted" style="margin:0 0 8px;font-size:12px;line-height:1.45;">防止 Colab 共享出口 IP 偶发触发匿名下载 429 限速；明文仅以 0600 权限存于本机并传给 VM，不影响模型精度。</p>
+            <div class="toggle-row">
+              <span class="muted">当前状态</span>
+              <span class="mono" id="hf-masked-txt">未配置（匿名下载）</span>
+            </div>
+            <div class="field" style="margin-top:8px;">
+              <label class="field-label" for="inp-hf-token">只读 Token（留空点测试则校验已保存 Token）</label>
+              <input id="inp-hf-token" type="password" class="input mono" autocomplete="off" placeholder="hf_..." />
+            </div>
+            <div class="inline-actions">
+              <button type="button" class="btn btn-primary" id="btn-hf-save">保存 Token</button>
+              <button type="button" class="btn" id="btn-hf-test">测试连通</button>
+              <button type="button" class="btn btn-danger" id="btn-hf-clear" disabled>清除</button>
+            </div>
+            <div id="hf-feedback" class="accel-feedback" hidden></div>
+          </div>
+
+          <div class="tray">
+            <div class="tray-head">
+              <h2 class="tray-title">llama.cpp 预编译缓存加速</h2>
+              <span class="chip" id="cache-mode-chip">待首次编译</span>
+            </div>
+            <div class="toggle-row">
+              <span class="muted">本机瘦身缓存</span>
+              <div class="copy-cell">
+                <span class="mono" id="cache-local-meta">未生成（首启自动存 ~30MB）</span>
+                <button type="button" class="btn btn-xs" id="btn-copy-cache-path">复制路径</button>
+              </div>
+            </div>
+            <div class="toggle-row">
+              <span class="muted">指纹与安全自检</span>
+              <span class="mono" id="cache-fp-meta">期望 -- · 自动校验 CUDA ABI</span>
+            </div>
+            <div class="field" style="margin-top:8px;">
+              <label class="field-label" for="inp-cache-url">云端缓存直链（可选 · 自动识别 Google 云盘分享链接 / GitHub Release）</label>
+              <input id="inp-cache-url" class="input mono" placeholder="https://drive.google.com/file/d/.../view?usp=sharing" />
+            </div>
+            <div class="inline-actions">
+              <button type="button" class="btn btn-primary" id="btn-cache-url-save">保存直链</button>
+              <button type="button" class="btn" id="btn-cache-url-test">测试链接</button>
+              <button type="button" class="btn" id="btn-cache-url-clear" disabled>清空直链</button>
+            </div>
+            <div id="cache-url-feedback" class="accel-feedback" hidden></div>
+          </div>
+        </div>
       </div>
 
       <!-- Tab: Sandbox -->
