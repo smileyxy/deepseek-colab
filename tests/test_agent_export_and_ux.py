@@ -263,12 +263,13 @@ class TestKeysAndAgentExport(unittest.TestCase):
     def test_stop_cloud_skips_ledger_for_unallocated_start(self):
         llm = _load_llm()
         with tempfile.TemporaryDirectory() as td:
-            old_state, old_sess, old_alive, old_usage, old_ledger = (
-                llm.STATE, llm.SESSION, llm.session_alive, llm.usage, llm.LEDGER
+            old_state, old_sess, old_log, old_alive, old_usage, old_ledger = (
+                llm.STATE, llm.SESSION, llm.LOG, llm.session_alive, llm.usage, llm.LEDGER
             )
             try:
                 llm.STATE = td
                 llm.SESSION = os.path.join(td, 'session.json')
+                llm.LOG = os.path.join(td, 'llm.log')
                 llm.LEDGER = None
                 sess = {'name': 'llm-ds41', 't0': time.time() - 600, 'stages': {}}
                 llm.save_session(sess)
@@ -280,8 +281,8 @@ class TestKeysAndAgentExport(unittest.TestCase):
                 self.assertFalse(os.path.exists(llm.SESSION))
                 self.assertFalse(os.path.exists(os.path.join(td, 'billing_ledger.jsonl')))
             finally:
-                llm.STATE, llm.SESSION, llm.session_alive, llm.usage, llm.LEDGER = (
-                    old_state, old_sess, old_alive, old_usage, old_ledger
+                llm.STATE, llm.SESSION, llm.LOG, llm.session_alive, llm.usage, llm.LEDGER = (
+                    old_state, old_sess, old_log, old_alive, old_usage, old_ledger
                 )
 
     def test_close_action_exit_and_tray_idle_off_tooltip(self):

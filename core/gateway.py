@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import agent_export
 from . import auth as auth_mod
+from . import time_utils
 from . import watchdog as wd_mod
 
 UI_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ui')
@@ -193,7 +194,7 @@ def build_admin_state(ctx):
         },
         'schedule': ctx['scheduler'].get_public_state(mgr_state=st['state']) if ctx.get('scheduler') else None,
         'desktop_embedded': bool(ctx.get('desktop_mode')),
-        'server_time': time.strftime('%Y-%m-%dT%H:%M:%S'),
+        'server_time': time_utils.format_beijing(),
     }
 
 
@@ -508,7 +509,7 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         if qs.get('vm', ['0'])[0] == '1' and mgr.ready():
             rc, out = ctx['vmx_fn']('tail -n 60 /content/res/timeline.txt /content/res/server.log 2>/dev/null', 25)
             if rc == 0:
-                vm_lines = [auth_mod.redact_secrets(l) for l in (out or '').splitlines()[-80:]]
+                vm_lines = [time_utils.normalize_beijing_text(auth_mod.redact_secrets(l)) for l in (out or '').splitlines()[-80:]]
         return _send_json(handler, 200, {'local': local_lines, 'vm': vm_lines})
 
     if path == '/api/admin/security' and handler.command == 'GET':

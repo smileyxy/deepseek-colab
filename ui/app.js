@@ -57,6 +57,10 @@
     return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
   }
 
+  function fmtTime(s) {
+    return String(s == null ? '' : s).replace(/(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?/, '$1 $2');
+  }
+
   async function api(path, opts) {
     opts = opts || {};
     var headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
@@ -390,7 +394,7 @@
 
     var hist = sch.history || [];
     $('sch-history').textContent = hist.length
-      ? hist.map(function (h) { return h.at + ' [' + h.label + '] ' + h.message; }).join('\n')
+      ? hist.map(function (h) { return fmtTime(h.at) + ' [' + h.label + '] ' + h.message; }).join('\n')
       : '暂无定时执行记录';
   }
 
@@ -714,7 +718,7 @@
         return;
       }
       $('ledger-tbody').innerHTML = rows.map(function (r) {
-        return '<tr><td class="mono">' + esc(r.stopped_at) + '</td><td>' + esc(r.model_gen + ' · ' + r.engram_mode + (r.images ? ' · 看图' : '')) + '</td>' +
+        return '<tr><td class="mono">' + esc(fmtTime(r.stopped_at)) + '</td><td>' + esc(r.model_gen + ' · ' + r.engram_mode + (r.images ? ' · 看图' : '')) + '</td>' +
           '<td class="mono">' + mmss(r.ran_s) + '</td><td class="mono">' + Number(r.estimated_cu || 0).toFixed(2) + '</td>' +
           '<td class="mono">' + (r.balance_delta_cu != null ? Number(r.balance_delta_cu).toFixed(2) : '--') + '</td>' +
           '<td class="mono">' + esc(r.requests_served || 0) + '</td><td><span class="chip">' + esc(r.reason || '--') + '</span></td></tr>';
@@ -725,11 +729,11 @@
   async function loadLogs() {
     try {
       var lg = await api('/api/admin/logs?limit=120');
-      $('log-local').textContent = (lg.local || []).length ? lg.local.join('\n') : '(暂无本地日志)';
+      $('log-local').textContent = (lg.local || []).length ? lg.local.map(fmtTime).join('\n') : '(暂无本地日志)';
       var sec = await api('/api/admin/security');
       $('sec-bans').textContent = '活跃封禁：' + (sec.active_bans || []).length + ' IP · 允许 Host：' + ((sec.allowed_hosts || []).join(', ') || '仅本机');
       $('log-sec').textContent = (sec.recent_events || []).length
-        ? sec.recent_events.map(function (e) { return e.at + ' [' + e.kind + '] ip=' + e.ip + ' ' + e.path + ' ' + e.reason; }).join('\n')
+        ? sec.recent_events.map(function (e) { return fmtTime(e.at) + ' [' + e.kind + '] ip=' + e.ip + ' ' + e.path + ' ' + e.reason; }).join('\n')
         : '暂无异常鉴权事件';
     } catch (_) {}
   }

@@ -3,6 +3,7 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    TZ=Asia/Shanghai \
     LLM_STATE=/data/state \
     LLM_BIND=0.0.0.0 \
     LLM_PORT=18080 \

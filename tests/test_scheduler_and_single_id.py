@@ -292,6 +292,45 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
         tip = tray.format_tooltip({'state': 'off'}, 1999.99, '1214')
         self.assertIn('1999.99 CU', tip)
 
+    def test_beijing_time_format_and_normalization(self):
+        from core import time_utils
+        self.assertEqual(time_utils.format_beijing(0), '1970-01-01 08:00:00')
+        self.assertEqual(
+            time_utils.normalize_beijing_text('2026-12-22T12:45:38Z | 2026-12-22T20:45:38'),
+            '2026-12-22 20:45:38 | 2026-12-22 20:45:38',
+        )
+
+    def test_run_start_cancelled_skips_fail_cooldown_and_isolates_log(self):
+        import llm
+        with tempfile.TemporaryDirectory() as td:
+            old_state, old_sess, old_log = llm.STATE, llm.SESSION, llm.LOG
+            try:
+                llm.STATE = td
+                llm.SESSION = os.path.join(td, 'session.json')
+                llm.LOG = os.path.join(td, 'llm.log')
+                mgr = llm.Manager()
+                stopped_reasons = []
+                mgr._stop = lambda r: stopped_reasons.append(r)
+
+                def _cancelled_start(new):
+                    mgr.stop_reason = 'console manual stop'
+                    mgr.cancel_event.set()
+                    raise llm.StartError('allocation cancelled')
+
+                mgr._start = _cancelled_start
+                mgr.state = 'starting'
+                mgr._run_start(1, True)
+                self.assertEqual(mgr.fail_msg, '')
+                self.assertEqual(mgr.fail_until, 0.0)
+                self.assertEqual(stopped_reasons, ['console manual stop'])
+                with open(llm.LOG, 'r', encoding='utf-8') as f:
+                    txt = f.read()
+                self.assertIn('start cancelled (console manual stop)', txt)
+                self.assertNotIn('start failed', txt)
+                self.assertNotIn('T', txt.split(' ', 1)[0])
+            finally:
+                llm.STATE, llm.SESSION, llm.LOG = old_state, old_sess, old_log
+
 
 if __name__ == '__main__':
     unittest.main()

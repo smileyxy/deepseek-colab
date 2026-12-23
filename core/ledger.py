@@ -5,6 +5,8 @@ import threading
 import time
 from collections import deque
 
+from . import time_utils
+
 
 class BillingLedger:
     """Persists session start/stop settlements (estimated + balance delta) and rolling request metrics."""
@@ -49,8 +51,8 @@ class BillingLedger:
             delta_cu = round(max(0.0, float(balance_start) - float(balance_end)), 4)
         rec = {
             'session': session_name,
-            'started_at': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(started_ts)) if started_ts else '',
-            'stopped_at': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(stopped_ts)),
+            'started_at': time_utils.format_beijing(started_ts) if started_ts else '',
+            'stopped_at': time_utils.format_beijing(stopped_ts),
             'started_ts': round(float(started_ts or stopped_ts), 2),
             'stopped_ts': round(float(stopped_ts), 2),
             'ran_s': round(ran_s, 1),
@@ -74,7 +76,7 @@ class BillingLedger:
     def record_request(self, key_id, model, path, duration_s, status_code, tokens=None, tok_per_s=None, ttft_ms=None):
         rec = {
             'ts': time.time(),
-            'at': time.strftime('%Y-%m-%dT%H:%M:%S'),
+            'at': time_utils.format_beijing(),
             'key_id': key_id or 'local',
             'model': model or '',
             'path': path or '',
@@ -106,7 +108,13 @@ class BillingLedger:
                         if not line:
                             continue
                         try:
-                            items.append(json.loads(line))
+                            obj = json.loads(line)
+                            if isinstance(obj, dict):
+                                if obj.get('started_at'):
+                                    obj['started_at'] = time_utils.normalize_beijing_text(obj['started_at'])
+                                if obj.get('stopped_at'):
+                                    obj['stopped_at'] = time_utils.normalize_beijing_text(obj['stopped_at'])
+                                items.append(obj)
                         except ValueError:
                             continue
             except OSError:
@@ -117,7 +125,10 @@ class BillingLedger:
     def recent_requests(self, limit=50):
         with self._lock:
             if self._recent_requests:
-                return list(reversed(list(self._recent_requests)))[:limit]
+                return [
+                    dict(r, at=time_utils.normalize_beijing_text(r.get('at', '')))
+                    for r in list(reversed(list(self._recent_requests)))[:limit]
+                ]
         if not os.path.exists(self.requests_path):
             return []
         items = []
@@ -125,7 +136,11 @@ class BillingLedger:
             with open(self.requests_path, 'r', encoding='utf-8') as f:
                 for line in f:
                     try:
-                        items.append(json.loads(line))
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            if obj.get('at'):
+                                obj['at'] = time_utils.normalize_beijing_text(obj['at'])
+                            items.append(obj)
                     except ValueError:
                         continue
         except OSError:
@@ -135,8 +150,8 @@ class BillingLedger:
 
     def summary(self, current_balance=None):
         sessions = self.list_sessions(limit=5000)
-        today_prefix = time.strftime('%Y-%m-%d')
-        month_prefix = time.strftime('%Y-%m')
+        today_prefix = time_utils.format_beijing(fmt='%Y-%m-%d')
+        month_prefix = time_utils.format_beijing(fmt='%Y-%m')
         total_est = sum(float(s.get('estimated_cu') or 0.0) for s in sessions)
         total_delta = sum(float(s.get('balance_delta_cu') or 0.0) for s in sessions if s.get('balance_delta_cu') is not None)
         today_est = sum(float(s.get('estimated_cu') or 0.0) for s in sessions if str(s.get('stopped_at', '')).startswith(today_prefix))

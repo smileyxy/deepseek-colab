@@ -22,6 +22,7 @@ from core import headless_keyring
 from core import ledger as ledger_mod
 from core import power_guard
 from core import scheduler as scheduler_mod
+from core import time_utils
 from core import tunnel as tunnel_mod
 from core import watchdog as wd_mod
 
@@ -548,7 +549,7 @@ def log(msg, echo=None):
             pass
         try:
             with open(LOG, 'a', encoding='utf-8') as f:
-                f.write(time.strftime('%Y-%m-%dT%H:%M:%S ') + msg + '\n')
+                f.write(time_utils.format_beijing() + ' ' + msg + '\n')
         except OSError:
             pass
     if ECHO[0] if echo is None else echo:
@@ -1282,17 +1283,31 @@ class Manager:
                     self.state = 'off'
                     self.cond.notify_all()
                     return
-                self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
-                self.state = 'stopping'
-                self.queue_status = ''
-                self.cond.notify_all()
-                push_hold = None
-        if push_hold is not None:
+                was_cancelled = bool(self.stop_reason or self.cancel_event.is_set() or 'cancelled' in str(err).lower())
+                if was_cancelled:
+                    cancel_why = self.stop_reason or 'user cancelled'
+                    self.errors[attempt] = 'start cancelled (%s)' % cancel_why
+                    self.fail_msg, self.fail_until = '', 0.0
+                    self.state = 'stopping'
+                    self.queue_status = ''
+                    self.cond.notify_all()
+                    push_hold = ('cancelled', cancel_why)
+                else:
+                    self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
+                    self.state = 'stopping'
+                    self.queue_status = ''
+                    self.cond.notify_all()
+                    push_hold = ('failed', err)
+        if not isinstance(push_hold, tuple):
             if push_hold:
                 push_vm_watchdog_overrides_async(self)
             return
-        log('start failed: ' + err)
-        self._stop('start failed')
+        if push_hold[0] == 'cancelled':
+            log('start cancelled (%s)' % push_hold[1])
+            self._stop(push_hold[1])
+        else:
+            log('start failed: ' + push_hold[1])
+            self._stop('start failed')
 
     def request_stop(self, reason, only_idle=False):
         with self.cond:
@@ -1353,7 +1368,7 @@ class Manager:
         s = load_session()
         if session_alive():
             log('session %s is running, adopting it' % NAME)
-            s = s or {'name': NAME, 'started': time.strftime('%Y-%m-%dT%H:%M:%S'), 't0': time.time(), 'stages': {}}
+            s = s or {'name': NAME, 'started': time_utils.format_beijing(), 't0': time.time(), 'stages': {}}
             s['adopted'] = True
             s.pop('stopping', None)
             s['serve'] = me()
@@ -1477,7 +1492,7 @@ class Manager:
         t0 = time.time()
         s = {
             'name': NAME,
-            'started': time.strftime('%Y-%m-%dT%H:%M:%S'),
+            'started': time_utils.format_beijing(),
             'balance_start': bal,
             't0': t0,
             'stages': {},
@@ -1500,7 +1515,7 @@ class Manager:
         alloc_s = round(time.time() - t0, 1)
         t_vm = time.time()
         s['t0'] = t_vm
-        s['started'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+        s['started'] = time_utils.format_beijing()
         s['stages']['allocated'] = alloc_s
         save_session(s)
         t0 = t_vm
@@ -1920,7 +1935,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = _read(LOG)
             if raw is None:
                 return []
-            return [redact(l) for l in raw.decode('utf-8', 'replace').splitlines()[-limit:]]
+            return [time_utils.normalize_beijing_text(redact(l)) for l in raw.decode('utf-8', 'replace').splitlines()[-limit:]]
 
         def _on_key_rotated(key_id):
             if key_id == 'local-default':
@@ -2374,11 +2389,11 @@ def watch(port):
                 st = json.loads(r.read())
                 conn.close()
             except (OSError, ValueError, http.client.HTTPException):
-                live.line('  %s  the endpoint has stopped' % paint(time.strftime('%H:%M'), 'dim'))
+                live.line('  %s  the endpoint has stopped' % paint(time_utils.format_beijing(fmt='%H:%M:%S'), 'dim'))
                 return
             state = 'ready' if st['state'].startswith('ready') else st['state']
             if prev and state != prev:
-                live.line('  %s  %s' % (paint(time.strftime('%H:%M'), 'dim'), watch_event(prev, state, st)))
+                live.line('  %s  %s' % (paint(time_utils.format_beijing(fmt='%H:%M:%S'), 'dim'), watch_event(prev, state, st)))
             prev = state
             spent = 'ran %s · %s' % (mmss(st['ran']), units(st['cu'])) if st.get('ran') is not None else ''
             if state == 'ready':

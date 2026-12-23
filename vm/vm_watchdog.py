@@ -8,6 +8,7 @@ and requests Colab runtime unassign/shutdown when any safety trigger fires:
   3. host_orphaned:   host_heartbeat stale > HOST_HEARTBEAT_TIMEOUT_S and no live VM tunnel
   4. server_crashed:  after READY, llama-server PID missing for 2 consecutive checks
 """
+import datetime
 import json
 import os
 import shutil
@@ -86,10 +87,16 @@ def evaluate_triggers(
     return None, crash_count
 
 
+_BJ_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
 def _log_timeline(res_dir, msg):
     try:
+        t0 = float(os.environ.get('VM_BOOT_T0') or time.time())
+        elapsed = max(0, int(time.time() - t0))
+        ts_str = datetime.datetime.now(_BJ_TZ).strftime('%H:%M:%S')
         with open(os.path.join(res_dir, 'timeline.txt'), 'a', encoding='utf-8') as f:
-            f.write('%ds %s VM_WATCHDOG: %s\n' % (0, time.strftime('%H:%M:%S'), msg))
+            f.write('%ds %s VM_WATCHDOG: %s\n' % (elapsed, ts_str, msg))
     except OSError:
         pass
 

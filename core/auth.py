@@ -10,6 +10,8 @@ import threading
 import time
 from collections import defaultdict, deque
 
+from . import time_utils
+
 
 DEFAULT_TRUSTED_PROXIES = ('127.0.0.1/8', '::1/128', '172.16.0.0/12', '192.168.0.0/16', '10.0.0.0/8')
 
@@ -168,6 +170,10 @@ class AuthManager:
     def _public_key_view(self, item, include_raw=False):
         pub = {k: v for k, v in item.items() if k != 'key_hash'}
         pub['has_raw_key'] = bool(item.get('raw_key'))
+        if pub.get('created_at'):
+            pub['created_at'] = time_utils.normalize_beijing_text(pub['created_at'])
+        if pub.get('last_used_at'):
+            pub['last_used_at'] = time_utils.normalize_beijing_text(pub['last_used_at'])
         if not include_raw:
             pub.pop('raw_key', None)
         return pub
@@ -204,7 +210,7 @@ class AuthManager:
                 'allow_cold_start': True,
                 'rpm_limit': 120,
                 'enabled': True,
-                'created_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                'created_at': time_utils.format_beijing(),
                 'total_requests': 0,
                 'last_used_at': None,
             })
@@ -290,7 +296,7 @@ class AuthManager:
             'allow_cold_start': bool(allow_cold_start),
             'rpm_limit': max(1, min(6000, int(rpm_limit or 60))),
             'enabled': True,
-            'created_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
+            'created_at': time_utils.format_beijing(),
             'total_requests': 0,
             'last_used_at': None,
         }
@@ -392,7 +398,7 @@ class AuthManager:
             for item in self._data.get('client_keys', []):
                 if item.get('id') == key_id:
                     item['total_requests'] = int(item.get('total_requests') or 0) + 1
-                    item['last_used_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+                    item['last_used_at'] = time_utils.format_beijing()
                     break
             return True
 
@@ -480,7 +486,7 @@ class AuthManager:
         return banned_now
 
     def _record_event(self, kind, ip, path, reason):
-        at = time.strftime('%Y-%m-%dT%H:%M:%S')
+        at = time_utils.format_beijing()
         entry = {'at': at, 'kind': kind, 'ip': ip, 'path': path, 'reason': reason}
         with self._lock:
             self._recent_events.appendleft(entry)
@@ -500,7 +506,7 @@ class AuthManager:
                 for ip, until in list(self._bans.items())
                 if until > now
             ]
-            events = list(self._recent_events)[:50]
+            events = [dict(e, at=time_utils.normalize_beijing_text(e.get('at', ''))) for e in list(self._recent_events)[:50]]
             return {
                 'active_bans': active_bans,
                 'recent_events': events,

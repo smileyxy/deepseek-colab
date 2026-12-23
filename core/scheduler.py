@@ -11,6 +11,7 @@ import threading
 import time
 
 from . import power_guard
+from . import time_utils
 
 TIME_RE = re.compile(r'^([01]\d|2[0-3]):([0-5]\d)$')
 VALID_REPEATS = ('daily', 'workdays', 'weekends', 'custom', 'once')
@@ -54,7 +55,7 @@ def _normalize_days(repeat, raw_days=None):
 
 def evaluate_slot_window(slot, now_dt=None):
     """Return active window metadata for `slot` at local datetime `now_dt`."""
-    now_dt = now_dt or dt.datetime.now()
+    now_dt = now_dt or time_utils.now_beijing_naive()
     sh, sm = _parse_hhmm(slot.get('start_time', '08:30'))
     eh, em = _parse_hhmm(slot.get('end_time', '10:00'))
     start_min = sh * 60 + sm
@@ -104,7 +105,7 @@ def next_upcoming_window(config, now_dt=None):
     """Find the active or soonest upcoming eligible window across the next 8 days."""
     if not config or not config.get('enabled', True):
         return None
-    now_dt = now_dt or dt.datetime.now()
+    now_dt = now_dt or time_utils.now_beijing_naive()
     skip_today = bool(config.get('skip_remaining_today', True))
     daily_date = str(config.get('daily_grabbed_date') or '')
 
@@ -125,7 +126,7 @@ def next_upcoming_window(config, now_dt=None):
                 'label': slot.get('label') or '定时抢卡',
                 'start_time': slot['start_time'],
                 'end_time': slot['end_time'],
-                'start_at_iso': now_dt.isoformat(timespec='seconds'),
+                'start_at_iso': now_dt.strftime('%Y-%m-%d %H:%M:%S'),
                 'display_text': '进行中 · %s (%s–%s)' % (slot.get('label') or '定时抢卡', slot['start_time'], slot['end_time']),
                 'active_now': True,
             }
@@ -153,7 +154,7 @@ def next_upcoming_window(config, now_dt=None):
                     'label': slot.get('label') or '定时抢卡',
                     'start_time': slot['start_time'],
                     'end_time': slot['end_time'],
-                    'start_at_iso': cand_dt.isoformat(timespec='seconds'),
+                    'start_at_iso': cand_dt.strftime('%Y-%m-%d %H:%M:%S'),
                     'display_text': '%s%s–%s · %s' % (day_prefix, slot['start_time'], slot['end_time'], slot.get('label') or '定时抢卡'),
                     'active_now': False,
                 })
@@ -211,7 +212,7 @@ class ScheduleManager:
 
     def _add_history_locked(self, slot_id, label, kind, message):
         self._config.setdefault('history', []).insert(0, {
-            'at': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'at': time_utils.format_beijing(),
             'slot_id': slot_id,
             'label': label,
             'kind': kind,
@@ -304,7 +305,7 @@ class ScheduleManager:
             return True
 
     def reset_daily_lock(self):
-        today = dt.date.today().isoformat()
+        today = time_utils.now_beijing_naive().date().isoformat()
         with self._lock:
             self._config['daily_grabbed_date'] = ''
             self._config['daily_grabbed_slot_id'] = ''
@@ -320,7 +321,7 @@ class ScheduleManager:
             return self.get_public_state()
 
     def get_public_state(self, now_dt=None, mgr_state='off'):
-        now_dt = now_dt or dt.datetime.now()
+        now_dt = now_dt or time_utils.now_beijing_naive()
         today = now_dt.date().isoformat()
         with self._lock:
             skip_today = bool(self._config.get('skip_remaining_today', True))
@@ -372,8 +373,7 @@ class ScheduleManager:
 
     def tick(self, now_dt=None):
         """Run one deterministic scheduler supervision tick (called every 5s and by unit tests)."""
-        now_dt = now_dt or dt.datetime.now()
-        now_ts = now_dt.timestamp()
+        now_dt = now_dt or time_utils.now_beijing_naive()
         mgr_status = self.mgr.status()
         mgr_state = str(mgr_status.get('state') or 'off')
         ready = mgr_state.startswith('ready')
@@ -408,7 +408,7 @@ class ScheduleManager:
                     self.log_fn('scheduler: slot %s grabbed G4 and reached READY' % act['label'])
                     notify_item = ('G4 定时抢卡成功', '时段「%s」已抢到 G4 并就绪，保底预热等待 %d 分钟。' % (act['label'], hold_min))
                     auto_tunnel = bool(self._config.get('auto_start_tunnel', False))
-                elif now_ts >= act['end_ts']:
+                elif now_dt >= act['end_dt']:
                     if mgr_state == 'starting' and 'allocated' not in ((mgr_status.get('stages')) or {}):
                         self.mgr.request_stop('定时时段结束自动停抢')
                         if slot is not None:
@@ -464,7 +464,7 @@ class ScheduleManager:
                             'label': slot.get('label') or '定时抢卡',
                             'window_key': ev['window_key'],
                             'anchor_date': ev['anchor_date'],
-                            'end_ts': ev['end_dt'].timestamp(),
+                            'end_dt': ev['end_dt'],
                             'stop_at_end': bool(slot.get('stop_at_end', False)),
                             'notified_ready': False,
                         }
