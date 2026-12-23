@@ -199,7 +199,7 @@
     var idleEnabled = (gpu.idle_enabled !== undefined) ? !!gpu.idle_enabled : ((st.settings && st.settings.idle_enabled) !== false);
     var cfgMaxH = gpu.max_hours || (st.settings && st.settings.max_hours) || 6;
     $('wd-gw-dot').className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : ''));
-    $('wd-gw-txt').textContent = ready ? (idleEnabled ? '运行中' : ('仅硬上限 ' + cfgMaxH + 'h')) : (queueing ? '排队待命' : (gState === 'starting' ? '守护启动' : '待命'));
+    $('wd-gw-txt').textContent = ready ? (idleEnabled ? '运行中' : ('仅上限 ' + cfgMaxH + 'h')) : (queueing ? '排队待命' : (gState === 'starting' ? '守护启动' : '待命'));
     $('wd-pwr-dot').className = 'dot ready';
     $('wd-pwr-txt').textContent = '就绪';
     $('wd-vm-dot').className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : ''));
@@ -216,13 +216,19 @@
     $('kpi-bans').textContent = '活跃封禁 ' + ((st.security && st.security.active_bans_count) || 0) + ' IP';
 
     if (!idleEnabled) {
-      $('idle-timer').textContent = '已关闭 (上限 ' + cfgMaxH + 'h)';
+      $('idle-timer').textContent = '已关闭';
     } else if (ready) {
       var limMin = Number(gpu.idle_stop_min || (st.settings && st.settings.idle_min) || 10);
       var left = Math.max(0, limMin * 60 - (gpu.idle_s || 0));
       $('idle-timer').textContent = mmss(left) + ' / ' + mmss(limMin * 60);
     } else {
       $('idle-timer').textContent = '--:-- / ' + mmss(((st.settings && st.settings.idle_min) || 10) * 60);
+    }
+    var sessFoot = $('rack-session-foot');
+    if (sessFoot) sessFoot.hidden = Boolean(st.desktop_mode || st.desktop_embedded);
+    var retSel = $('sel-log-retention');
+    if (retSel && st.settings && st.settings.log_retention_days != null && document.activeElement !== retSel) {
+      retSel.value = String(st.settings.log_retention_days);
     }
 
     // Memory bars (show live telemetry when active, estimated config preview when idle)
@@ -820,6 +826,10 @@
     try {
       var lg = await api('/api/admin/logs?limit=120');
       $('log-local').textContent = (lg.local || []).length ? lg.local.map(fmtTime).join('\n') : '(暂无本地日志)';
+      var retSel = $('sel-log-retention');
+      if (retSel && lg.retention_days != null && document.activeElement !== retSel) {
+        retSel.value = String(lg.retention_days);
+      }
       var sec = await api('/api/admin/security');
       $('sec-bans').textContent = '活跃封禁：' + (sec.active_bans || []).length + ' IP · 允许 Host：' + ((sec.allowed_hosts || []).join(', ') || '仅本机');
       $('log-sec').textContent = (sec.recent_events || []).length
@@ -1241,6 +1251,58 @@
   });
 
   $('btn-refresh-logs').addEventListener('click', loadLogs);
+  $('sel-log-retention').addEventListener('change', async function () {
+    var sel = this;
+    var days = Math.max(1, Math.min(90, Number(sel.value || 7)));
+    sel.disabled = true;
+    try {
+      await api('/api/admin/settings', { method: 'POST', body: JSON.stringify({ log_retention_days: days }) });
+      await loadLogs();
+      showToast('已设为自动保留 ' + days + ' 天并清理过期日志');
+    } catch (err) {
+      showToast('保存保留周期失败：' + err.message);
+    } finally {
+      sel.disabled = false;
+    }
+  });
+  $('btn-clear-local-logs').addEventListener('click', function () {
+    openConfirmDialog(
+      '清空脱敏运行日志',
+      '确定清空所有本地运行日志（含旧轮转文件）吗？不影响当前 G4 运行或结算账本。',
+      '确认清空',
+      async function (okBtn) {
+        okBtn.disabled = true; okBtn.textContent = '清空中…';
+        try {
+          await api('/api/admin/logs/clear', { method: 'POST', body: JSON.stringify({ target: 'local' }) });
+          $('confirm-modal').hidden = true;
+          await loadLogs();
+          showToast('已清空脱敏运行日志');
+        } catch (err) {
+          okBtn.disabled = false; okBtn.textContent = '确认清空';
+          showToast('清空失败：' + err.message);
+        }
+      }
+    );
+  });
+  $('btn-clear-sec-logs').addEventListener('click', function () {
+    openConfirmDialog(
+      '清空安全审计日志',
+      '确定清空异常鉴权事件与 security.log 吗？当前生效的 IP 临时封禁不会被解除。',
+      '确认清空',
+      async function (okBtn) {
+        okBtn.disabled = true; okBtn.textContent = '清空中…';
+        try {
+          await api('/api/admin/logs/clear', { method: 'POST', body: JSON.stringify({ target: 'security' }) });
+          $('confirm-modal').hidden = true;
+          await loadLogs();
+          showToast('已清空安全审计日志');
+        } catch (err) {
+          okBtn.disabled = false; okBtn.textContent = '确认清空';
+          showToast('清空失败：' + err.message);
+        }
+      }
+    );
+  });
 
   // Desktop close dialog
   $('btn-close-cancel').addEventListener('click', function () { $('close-modal').hidden = true; });

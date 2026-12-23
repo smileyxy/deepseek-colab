@@ -288,6 +288,9 @@ th { font-weight: 600; color: var(--ink-muted); background: var(--bg); }
   padding: 10px; font-size: 12px; line-height: 1.5; max-height: 360px; overflow: auto;
   white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal;
 }
+.log-head-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.log-ret-label { white-space: nowrap; }
+.select-xs { width: auto; padding: 3px 6px; font-size: 12px; }
 
 .key-val-cell { display: inline-flex; align-items: center; gap: 6px; }
 .key-val-text { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
@@ -343,6 +346,7 @@ th { font-weight: 600; color: var(--ink-muted); background: var(--bg); }
   .status-pill { display: none; }
   .btn { padding: 8px 10px; min-height: 34px; }
   .btn-xs { padding: 6px 8px; min-height: 32px; }
+  .select-xs { min-height: 32px; }
   .mini-chip { min-height: 32px; padding: 4px 8px; }
   .input-compact { min-height: 34px; }
   .inline-check { min-height: 32px; }

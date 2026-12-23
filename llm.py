@@ -75,6 +75,7 @@ DEFAULTS = {
     'stop_on_sleep': True,
     'notify_enabled': True,
     'notify_sound': True,
+    'log_retention_days': 7,
     'close_action': 'tray',
 }
 
@@ -93,6 +94,7 @@ def save_settings_dict(updates):
     global IDLE_MIN, MAX_HOURS, QUEUE_TIMEOUT_MIN
     cur = load_settings()
     wd_changed = False
+    log_ret_changed = False
     for k, v in (updates or {}).items():
         if k not in DEFAULTS:
             continue
@@ -151,6 +153,14 @@ def save_settings_dict(updates):
             if str(v) not in ('ask', 'tray', 'stop_exit', 'exit'):
                 raise ValueError('close_action must be ask, tray, stop_exit, or exit')
             cur[k] = str(v)
+        elif k == 'log_retention_days':
+            nv = number(v, 1, 90)
+            if nv is None:
+                raise ValueError('log_retention_days must be 1-90')
+            days = int(round(nv))
+            if days != int(cur.get('log_retention_days') or 7):
+                log_ret_changed = True
+            cur[k] = days
         elif k in ('images', 'draft', 'uncensor', 'build_cache', 'stop_on_sleep', 'notify_enabled', 'notify_sound'):
             cur[k] = bool(v)
     os.makedirs(STATE, mode=0o700, exist_ok=True)
@@ -165,6 +175,11 @@ def save_settings_dict(updates):
     QUEUE_TIMEOUT_MIN = float(os.environ.get('LLM_QUEUE_TIMEOUT_MIN') or cur['queue_timeout_min'])
     if wd_changed and ACTIVE_MGR[0] is not None:
         push_vm_watchdog_overrides_async(ACTIVE_MGR[0])
+    if log_ret_changed:
+        try:
+            prune_all_logs(cur.get('log_retention_days', 7))
+        except Exception:
+            pass
     return dict(cur)
 
 
@@ -556,6 +571,40 @@ def log(msg, echo=None):
             pass
     if ECHO[0] if echo is None else echo:
         print(msg, flush=True)
+
+
+def prune_all_logs(retention_days=None, now_dt=None):
+    """Prune expired lines from local llm.log and security.log according to retention_days."""
+    days = max(1, int(retention_days if retention_days is not None else SETTINGS.get('log_retention_days', 7)))
+    with _log_lock:
+        removed_local = time_utils.prune_log_file(LOG, days, now_dt=now_dt)
+    if AUTH is not None:
+        removed_sec = AUTH.prune_security_log(days, now_dt=now_dt)
+    else:
+        removed_sec = time_utils.prune_log_file(os.path.join(STATE, 'security.log'), days, now_dt=now_dt)
+    return {'local': removed_local, 'security': removed_sec, 'retention_days': days}
+
+
+def clear_logs(target='local'):
+    """Manually clear local runtime logs and/or security audit logs."""
+    kind = str(target or 'local').strip().lower()
+    if kind not in ('local', 'security', 'all'):
+        raise ValueError('target must be local, security, or all')
+    if kind in ('local', 'all'):
+        with _log_lock:
+            for p in (LOG, LOG + '.1'):
+                if os.path.isfile(p):
+                    try:
+                        if p.endswith('.1'):
+                            os.remove(p)
+                        else:
+                            with open(p, 'w', encoding='utf-8'):
+                                pass
+                    except OSError:
+                        pass
+    if kind in ('security', 'all'):
+        get_auth().clear_security_logs()
+    return {'ok': True, 'target': kind}
 
 
 def kill_tree(pid, hard=False):
@@ -1734,9 +1783,16 @@ class Manager:
         threading.Thread(target=self._repair, daemon=True).start()
 
     def monitor(self):
+        last_log_prune = 0.0
         while True:
             time.sleep(0.5)
             now = time.time()
+            if now - last_log_prune >= 3600.0:
+                last_log_prune = now
+                try:
+                    prune_all_logs()
+                except Exception:
+                    pass
             with self.cond:
                 st, s, p = self.state, self.sess, self.tunnel
                 local_last = self.last_activity
@@ -2034,6 +2090,7 @@ class Handler(BaseHTTPRequestHandler):
             'master_key': api_key,
             'start_async': mgr.start_async,
             'read_logs': _read_logs,
+            'clear_logs': clear_logs,
             'desktop_mode': bool(getattr(self.server, 'desktop_mode', False)),
             'on_window_show': getattr(self.server, 'on_window_show', None),
             'on_close_decision': getattr(self.server, 'on_close_decision', None),

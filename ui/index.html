@@ -140,8 +140,8 @@
 
       <div class="field field-last">
         <div class="field-label">
-          <span>最长硬性上限</span>
-          <span class="muted">Colab 上限 24h</span>
+          <span>最长运行上限</span>
+          <span class="muted">最大 24h</span>
         </div>
         <div class="inline-num-row">
           <div class="preset-chips" role="group" aria-label="最长运行上限预设">
@@ -150,7 +150,7 @@
             <button type="button" class="mini-chip" data-maxh-preset="24">24h</button>
           </div>
           <div class="num-unit">
-            <input id="inp-max-hours" type="number" min="1" max="24" step="1" class="input input-compact mono" value="6" aria-label="最长硬性上限小时数" />
+            <input id="inp-max-hours" type="number" min="1" max="24" step="1" class="input input-compact mono" value="6" aria-label="最长运行上限小时数" />
             <span class="muted">时</span>
           </div>
         </div>
@@ -180,9 +180,9 @@
         <span>空闲退租倒计时</span>
         <strong id="idle-timer">--:-- / 10:00</strong>
       </div>
-      <div class="rack-foot">
-        <span class="muted">管理员会话</span>
-        <button type="button" class="link-btn" id="btn-logout">退出登录</button>
+      <div class="rack-foot" id="rack-session-foot">
+        <span class="muted">控制台会话</span>
+        <button type="button" class="link-btn" id="btn-logout">锁屏退出</button>
       </div>
     </aside>
 
@@ -483,12 +483,25 @@
           <div class="tray">
             <div class="tray-head">
               <h2 class="tray-title">脱敏运行日志</h2>
-              <button type="button" class="btn btn-xs" id="btn-refresh-logs">刷新</button>
+              <div class="log-head-actions">
+                <label class="muted log-ret-label" for="sel-log-retention">自动清理</label>
+                <select id="sel-log-retention" class="input select-xs" aria-label="日志自动保留周期">
+                  <option value="3">3 天</option>
+                  <option value="7" selected>7 天</option>
+                  <option value="14">14 天</option>
+                  <option value="30">30 天</option>
+                </select>
+                <button type="button" class="btn btn-xs" id="btn-refresh-logs">刷新</button>
+                <button type="button" class="btn btn-xs btn-danger" id="btn-clear-local-logs">清空</button>
+              </div>
             </div>
             <pre class="log-pre mono" id="log-local">加载中...</pre>
           </div>
           <div class="tray">
-            <div class="tray-head"><h2 class="tray-title">安全审计与 IP 封禁</h2></div>
+            <div class="tray-head">
+              <h2 class="tray-title">安全审计与 IP 封禁</h2>
+              <button type="button" class="btn btn-xs btn-danger" id="btn-clear-sec-logs">清空</button>
+            </div>
             <div id="sec-bans" class="muted" style="margin-bottom:8px;">活跃封禁：0 IP</div>
             <pre class="log-pre mono" id="log-sec">暂无异常鉴权事件</pre>
           </div>

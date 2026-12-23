@@ -193,6 +193,7 @@ def build_admin_state(ctx):
             'allowed_hosts': sec_sum['allowed_hosts'],
         },
         'schedule': ctx['scheduler'].get_public_state(mgr_state=st['state']) if ctx.get('scheduler') else None,
+        'desktop_mode': bool(ctx.get('desktop_mode', False)),
         'last_notification': ctx['notifier'].last_notification() if ctx.get('notifier') else None,
         'desktop_embedded': bool(ctx.get('desktop_mode')),
         'server_time': time_utils.format_beijing(),
@@ -532,7 +533,16 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             rc, out = ctx['vmx_fn']('tail -n 60 /content/res/timeline.txt /content/res/server.log 2>/dev/null', 25)
             if rc == 0:
                 vm_lines = [time_utils.normalize_beijing_text(auth_mod.redact_secrets(l)) for l in (out or '').splitlines()[-80:]]
-        return _send_json(handler, 200, {'local': local_lines, 'vm': vm_lines})
+        ret_days = int((ctx['get_settings']() or {}).get('log_retention_days', 7))
+        return _send_json(handler, 200, {'local': local_lines, 'vm': vm_lines, 'retention_days': ret_days})
+
+    if path == '/api/admin/logs/clear' and handler.command == 'POST':
+        payload = _read_json(body)
+        target = str(payload.get('target') or 'local').strip().lower()
+        if target not in ('local', 'security', 'all'):
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': 'target must be local, security, or all'}})
+        res = ctx['clear_logs'](target)
+        return _send_json(handler, 200, res)
 
     if path == '/api/admin/security' and handler.command == 'GET':
         return _send_json(handler, 200, auth_mgr.security_summary())

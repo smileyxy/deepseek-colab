@@ -513,3 +513,38 @@ class AuthManager:
                 'allowed_hosts': sorted(self._static_allowed_hosts | self._dynamic_allowed_hosts),
                 'trust_proxy': self.trust_proxy,
             }
+
+    def prune_security_log(self, retention_days=7, now_dt=None):
+        """Prune expired security audit entries & disk lines without lifting active IP bans."""
+        import datetime as dt
+
+        days = max(1, int(retention_days or 7))
+        ref_now = now_dt or time_utils.now_beijing_naive()
+        cutoff = ref_now - dt.timedelta(days=days)
+        with self._lock:
+            removed = time_utils.prune_log_file(self.security_log_file, days, now_dt=ref_now)
+            kept_mem = []
+            for e in self._recent_events:
+                ts = time_utils.parse_beijing_line_ts(e.get('at', ''))
+                if ts is None or ts >= cutoff:
+                    kept_mem.append(e)
+            if len(kept_mem) != len(self._recent_events):
+                self._recent_events.clear()
+                self._recent_events.extend(kept_mem)
+            return removed
+
+    def clear_security_logs(self):
+        """Clear audit event history & security.log while preserving active IP bans."""
+        with self._lock:
+            self._recent_events.clear()
+            for p in (self.security_log_file, self.security_log_file + '.1'):
+                if os.path.isfile(p):
+                    try:
+                        if p.endswith('.1'):
+                            os.remove(p)
+                        else:
+                            with open(p, 'w', encoding='utf-8'):
+                                pass
+                    except OSError:
+                        pass
+        return True
