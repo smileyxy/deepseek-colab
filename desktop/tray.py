@@ -43,7 +43,9 @@ def format_tooltip(status_dict, balance=None, model_gen='1214'):
         mm, ss = divmod(rem, 60)
         return 'DeepSeek %s | 运行中 剩余 %d:%02d | %s' % (model_gen, mm, ss, bal_txt)
     if st == 'starting':
-        return 'DeepSeek %s | 启动/排队中' % model_gen
+        if (status_dict or {}).get('allocated') is False:
+            return 'DeepSeek %s | 排队抢卡中 (0 CU)' % model_gen
+        return 'DeepSeek %s | G4 启动中' % model_gen
     if st == 'stopping':
         return 'DeepSeek %s | 正在释放 G4' % model_gen
     bal_txt = (' | %.2f CU' % balance) if balance is not None else ''

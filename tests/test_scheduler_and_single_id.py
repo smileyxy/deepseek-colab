@@ -380,6 +380,74 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
             finally:
                 llm.STATE, llm.SESSION, llm.LOG = old_state, old_sess, old_log
 
+    def test_queueing_status_reports_zero_cost_and_defers_watchdog(self):
+        import llm
+        with tempfile.TemporaryDirectory() as td:
+            old_state, old_sess, old_log = llm.STATE, llm.SESSION, llm.LOG
+            old_key, old_ssh = llm.KEY_FILE, llm.SSH_KEY
+            old_missing, old_usage = llm.missing_vm_files, llm.usage
+            old_spawn, old_bundle = llm.spawn_watchdog, llm.build_bundle
+            try:
+                llm.STATE = td
+                llm.SESSION = os.path.join(td, 'session.json')
+                llm.LOG = os.path.join(td, 'llm.log')
+                llm.KEY_FILE = os.path.join(td, 'api_key')
+                llm.SSH_KEY = os.path.join(td, 'id_ed25519')
+                for p in (llm.KEY_FILE, llm.SSH_KEY):
+                    with open(p, 'w', encoding='utf-8') as f:
+                        f.write('dummy')
+
+                mgr = llm.Manager()
+                mgr.state = 'starting'
+                mgr.sess = {'queue_t0': time.time() - 180, 't0': None, 'stages': {}}
+                st = mgr.status()
+                self.assertFalse(st['allocated'])
+                self.assertIsNone(st['ran'])
+                self.assertIsNone(st['cu'])
+                self.assertGreaterEqual(st['queue_s'], 175)
+                tip_q = tray.format_tooltip(st, 1999.99, '1214')
+                self.assertIn('排队抢卡中', tip_q)
+                self.assertIn('0 CU', tip_q)
+
+                # Defensive guard: stale t0 without allocated stage still reports 0 cost
+                mgr.sess = {'queue_t0': time.time() - 120, 't0': time.time() - 120, 'stages': {}}
+                st_guard = mgr.status()
+                self.assertFalse(st_guard['allocated'])
+                self.assertIsNone(st_guard['ran'])
+                self.assertIsNone(st_guard['cu'])
+
+                # Once allocated, timer ticks strictly from post-allocation t0
+                mgr.sess = {'queue_t0': time.time() - 210, 't0': time.time() - 30, 'stages': {'allocated': 180.0}}
+                st_a = mgr.status()
+                self.assertTrue(st_a['allocated'])
+                self.assertIsNone(st_a['queue_s'])
+                self.assertTrue(25 <= st_a['ran'] <= 35)
+                self.assertGreater(st_a['cu'], 0)
+                tip_a = tray.format_tooltip(st_a, 1999.99, '1214')
+                self.assertIn('G4 启动中', tip_a)
+
+                # _launch() must NOT spawn watchdog before _allocate_g4 succeeds,
+                # and MUST spawn it afterwards with exact post-allocation t0.
+                events = []
+                spawn_args = []
+                llm.missing_vm_files = lambda: []
+                llm.usage = lambda: (100.0, 8.9)
+                llm.spawn_watchdog = lambda t_val: (events.append('watchdog'), spawn_args.append(t_val), {'pid': 99999, 'start': 'x'})[2]
+                llm.build_bundle = lambda path: (_ for _ in ()).throw(llm.StartError('stop after alloc'))
+                mgr2 = llm.Manager()
+                mgr2._allocate_g4 = lambda bal: (events.append('allocate'), {'endpoint': 'ep-1'})[1]
+                with self.assertRaises(llm.StartError):
+                    mgr2._launch()
+                self.assertEqual(events, ['allocate', 'watchdog'])
+                self.assertEqual(len(spawn_args), 1)
+                self.assertIn('allocated', mgr2.sess['stages'])
+                self.assertAlmostEqual(spawn_args[0], mgr2.sess['t0'], delta=1e-6)
+            finally:
+                llm.STATE, llm.SESSION, llm.LOG = old_state, old_sess, old_log
+                llm.KEY_FILE, llm.SSH_KEY = old_key, old_ssh
+                llm.missing_vm_files, llm.usage = old_missing, old_usage
+                llm.spawn_watchdog, llm.build_bundle = old_spawn, old_bundle
+
 
 if __name__ == '__main__':
     unittest.main()

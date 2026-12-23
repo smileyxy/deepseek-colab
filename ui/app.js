@@ -174,14 +174,18 @@
     var gpu = st.gpu || {};
     var gState = String(gpu.state || 'off');
     var ready = gState.indexOf('ready') === 0;
+    var allocated = !!gpu.allocated;
+    var queueing = (gState === 'starting' && !allocated);
     var dot = $('status-dot');
     dot.className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : (gState === 'stopping' ? ' stopping' : '')));
-    $('status-text').textContent = ready ? 'G4 运行中' : (gState === 'starting' ? '启动/排队中' : (gState === 'stopping' ? '正在释放' : '已释放'));
+    $('status-text').textContent = ready ? 'G4 运行中' : (queueing ? '排队抢卡中' : (gState === 'starting' ? 'G4 启动中' : (gState === 'stopping' ? '正在释放' : '已释放')));
     var pBtn = $('btn-power');
     if (gState === 'off') {
       pBtn.textContent = '申请 G4'; pBtn.className = 'btn btn-primary'; pBtn.disabled = false;
     } else if (gState === 'stopping') {
       pBtn.textContent = '释放中…'; pBtn.className = 'btn btn-danger'; pBtn.disabled = true;
+    } else if (queueing) {
+      pBtn.textContent = '取消排队'; pBtn.className = 'btn btn-danger'; pBtn.disabled = false;
     } else {
       pBtn.textContent = '立即退租'; pBtn.className = 'btn btn-danger'; pBtn.disabled = false;
     }
@@ -189,7 +193,7 @@
     var idleEnabled = (gpu.idle_enabled !== undefined) ? !!gpu.idle_enabled : ((st.settings && st.settings.idle_enabled) !== false);
     var cfgMaxH = gpu.max_hours || (st.settings && st.settings.max_hours) || 6;
     $('wd-gw-dot').className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : ''));
-    $('wd-gw-txt').textContent = ready ? (idleEnabled ? '运行中' : ('仅硬上限 ' + cfgMaxH + 'h')) : (gState === 'starting' ? '守护启动' : '待命');
+    $('wd-gw-txt').textContent = ready ? (idleEnabled ? '运行中' : ('仅硬上限 ' + cfgMaxH + 'h')) : (queueing ? '排队待命' : (gState === 'starting' ? '守护启动' : '待命'));
     $('wd-pwr-dot').className = 'dot ready';
     $('wd-pwr-txt').textContent = '就绪';
     $('wd-vm-dot').className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : ''));
@@ -199,7 +203,9 @@
     $('kpi-bal').innerHTML = (bal != null ? Number(bal).toFixed(2) : '--') + ' <span class="kpi-unit">CU</span>';
     $('kpi-bal-sub').textContent = bal != null ? ('约剩余 ' + (bal / 8.9).toFixed(1) + ' 小时 G4') : '开机时自动读取余额';
     $('kpi-cu').innerHTML = (gpu.cu != null ? Number(gpu.cu).toFixed(2) : '0.00') + ' <span class="kpi-unit">CU</span>';
-    $('kpi-ran').textContent = gpu.ran != null ? ('已运行 ' + mmss(gpu.ran) + ' · 8.9 CU/h') : '未运行 · 8.9 CU/h';
+    $('kpi-ran').textContent = gpu.ran != null
+      ? ('已运行 ' + mmss(gpu.ran) + ' · 8.9 CU/h')
+      : (queueing ? ('排队中 ' + mmss(gpu.queue_s || 0) + ' · 尚未计费') : '未运行 · 8.9 CU/h');
     $('kpi-reqs').innerHTML = String(gpu.served || 0) + ' <span class="kpi-unit">请求</span>';
     $('kpi-bans').textContent = '活跃封禁 ' + ((st.security && st.security.active_bans_count) || 0) + ' IP';
 
@@ -994,8 +1000,9 @@
         await api('/api/admin/up', { method: 'POST', body: JSON.stringify(draftCfg) });
         showToast('已开始排队申请 G4 GPU');
       } else {
+        var wasQueueing = (gState === 'starting' && !(appState && appState.gpu && appState.gpu.allocated));
         await api('/api/admin/down', { method: 'POST', body: JSON.stringify({ reason: 'console manual stop' }) });
-        showToast('正在释放 G4 实例');
+        showToast(wasQueueing ? '已取消排队（0.00 CU）' : '正在释放 G4 实例');
       }
       renderState(await api('/api/admin/state'));
     } catch (err) { showToast('操作失败：' + err.message); }

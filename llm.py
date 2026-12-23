@@ -1540,12 +1540,13 @@ class Manager:
         if bal < MIN_BALANCE:
             raise StartError('Colab balance %.2f compute units is below LLM_MIN_BALANCE %.0f' % (bal, MIN_BALANCE))
         self._check_stop()
-        t0 = time.time()
+        queue_t0 = time.time()
         s = {
             'name': NAME,
-            'started': time_utils.format_beijing(),
+            'started': None,
             'balance_start': bal,
-            't0': t0,
+            'queue_t0': queue_t0,
+            't0': None,
             'stages': {},
             'serve': me(),
             'choice': list(choice()),
@@ -1555,19 +1556,19 @@ class Manager:
             'uncensor': active_uncensor(),
         }
         save_session(s)
-        s['watchdog'] = spawn_watchdog(t0)
-        save_session(s)
         self.sess = s
         log('up: %s, balance %.2f CU, hard stop after %.1f h, idle stop after %.1f min' % (
             describe(*choice()), bal, MAX_HOURS, IDLE_MIN
         ))
         self._allocate_g4(bal)
         self._check_stop()
-        alloc_s = round(time.time() - t0, 1)
+        alloc_s = round(time.time() - queue_t0, 1)
         t_vm = time.time()
         s['t0'] = t_vm
         s['started'] = time_utils.format_beijing()
         s['stages']['allocated'] = alloc_s
+        save_session(s)
+        s['watchdog'] = spawn_watchdog(t_vm)
         save_session(s)
         t0 = t_vm
         log('G4 allocated after %.0f s' % s['stages']['allocated'])
@@ -1741,7 +1742,7 @@ class Manager:
                 local_last = self.last_activity
                 last_hb = self.last_heartbeat
                 last_vp = self.last_vm_poll
-            if st in ('starting', 'ready') and s and now > s.get('t0', now) + MAX_HOURS * 3600:
+            if st in ('starting', 'ready') and s and s.get('t0') and now > s['t0'] + MAX_HOURS * 3600:
                 self.request_stop('hard stop after %.2f h' % MAX_HOURS)
             elif st == 'ready':
                 idle_s = now - local_last
@@ -1794,9 +1795,15 @@ class Manager:
         with self.cond:
             s = self.sess or {}
             state = 'ready (tunnel reconnecting)' if self.state == 'ready' and not self.tunnel_ok else self.state
-            ran = time.time() - s['t0'] if s.get('t0') and self.state != 'off' else None
+            allocated = bool(s.get('adopted') or 'allocated' in (s.get('stages') or {}))
+            t0 = s.get('t0') if allocated else None
+            qt0 = s.get('queue_t0')
+            ran = (time.time() - t0) if (t0 and self.state != 'off') else None
+            queue_s = (time.time() - qt0) if (qt0 and self.state == 'starting' and not allocated) else None
             return {
                 'state': state,
+                'allocated': allocated,
+                'queue_s': queue_s,
                 'stage': self.activity() if self.state == 'starting' else '',
                 'session': NAME,
                 'active': self.active,
