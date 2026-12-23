@@ -172,6 +172,7 @@ def wake_existing_instance(port, admin_key=''):
 def main():
     import llm
     from core import power_guard
+    from desktop import notifier as notifier_mod
     from desktop import tray
 
     _set_windows_app_id()
@@ -316,7 +317,17 @@ def main():
     window_holder['tray'] = tray_ctl
     tray_ctl.start()
 
-    srv.scheduler = llm.get_scheduler(srv.mgr, on_notify=tray_ctl.notify)
+    notifier = notifier_mod.DesktopNotifier(
+        tray_notify_fn=tray_ctl.notify,
+        flash_fn=lambda force=False: notifier_mod.flash_taskbar(window_holder['win'], APP_TITLE, count=4, force=force),
+        sound_fn=notifier_mod.play_chime,
+        get_settings_fn=lambda: dict(llm.SETTINGS),
+        log_fn=lambda m: llm.log(m, echo=False),
+    )
+    srv.notifier = notifier
+    srv.mgr.on_notify = notifier.notify
+
+    srv.scheduler = llm.get_scheduler(srv.mgr, on_notify=lambda t, m: notifier.notify('info', t, m))
     srv.scheduler.start()
 
     url = 'http://127.0.0.1:%d/' % port

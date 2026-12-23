@@ -406,7 +406,6 @@ class ScheduleManager:
                     self._add_history_locked(act['slot_id'], act['label'], 'ready', '已抢到 G4 并就绪（保底预热 %d 分钟）' % hold_min)
                     self._save_locked()
                     self.log_fn('scheduler: slot %s grabbed G4 and reached READY' % act['label'])
-                    notify_item = ('G4 定时抢卡成功', '时段「%s」已抢到 G4 并就绪，保底预热等待 %d 分钟。' % (act['label'], hold_min))
                     auto_tunnel = bool(self._config.get('auto_start_tunnel', False))
                 elif now_dt >= act['end_dt']:
                     if mgr_state == 'starting' and 'allocated' not in ((mgr_status.get('stages')) or {}):

@@ -73,6 +73,8 @@ DEFAULTS = {
     'build_cache': True,
     'tunnel_mode': 'gateway',
     'stop_on_sleep': True,
+    'notify_enabled': True,
+    'notify_sound': True,
     'close_action': 'ask',
 }
 
@@ -149,7 +151,7 @@ def save_settings_dict(updates):
             if str(v) not in ('ask', 'tray', 'stop_exit', 'exit'):
                 raise ValueError('close_action must be ask, tray, stop_exit, or exit')
             cur[k] = str(v)
-        elif k in ('images', 'draft', 'uncensor', 'build_cache', 'stop_on_sleep'):
+        elif k in ('images', 'draft', 'uncensor', 'build_cache', 'stop_on_sleep', 'notify_enabled', 'notify_sound'):
             cur[k] = bool(v)
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     tmp = '%s.%d.tmp' % (SETTINGS_FILE, os.getpid())
@@ -1109,6 +1111,29 @@ class Manager:
         self.scheduled_hold_until = 0.0
         self.scheduled_first_req_seen = False
         self.ready_ts = 0.0
+        self.on_notify = None
+        self._start_source = 'manual'
+        self._start_slot_label = ''
+
+    def _emit_notify(self, kind, title, message):
+        cb = self.on_notify
+        if cb is None:
+            return
+        def _send():
+            try:
+                cb(kind, title, message)
+            except Exception:
+                pass
+        threading.Thread(target=_send, daemon=True).start()
+
+    def _source_label(self):
+        if self._start_source == 'scheduled':
+            return '定时「%s」' % (self._start_slot_label or '定时抢卡')
+        if self._start_source == 'api':
+            return 'API 自动唤醒'
+        if self._start_source == 'adopt':
+            return '接管云端实例'
+        return '手动申请'
 
     def ready(self):
         return self.state == 'ready' and self.tunnel_ok
@@ -1165,6 +1190,8 @@ class Manager:
                     self._backoff_profile = 'standard'
                     self._queue_timeout_override_s = None
                     self._pending_warmup_min = 0.0
+                    self._start_source = 'api'
+                    self._start_slot_label = ''
                     self._begin(True)
                 if self.state == 'starting':
                     mine = self.attempt
@@ -1191,6 +1218,8 @@ class Manager:
     def adopt(self):
         with self.cond:
             if self.state == 'off':
+                self._start_source = 'adopt'
+                self._start_slot_label = ''
                 self._begin(False)
 
     def discover_cloud_async(self):
@@ -1227,6 +1256,8 @@ class Manager:
                 self._backoff_profile = 'standard'
                 self._queue_timeout_override_s = None
                 self._pending_warmup_min = 0.0
+                self._start_source = 'manual'
+                self._start_slot_label = ''
                 self._begin(True)
                 return True
         return False
@@ -1238,6 +1269,8 @@ class Manager:
                 self._backoff_profile = str(backoff_profile or 'gentle')
                 self._queue_timeout_override_s = max(60.0, float(queue_timeout_s))
                 self._pending_warmup_min = max(0.0, float(warmup_hold_min or 0))
+                self._start_source = 'scheduled'
+                self._start_slot_label = str(slot_label or '定时抢卡')
                 self._begin(True)
                 return True
         return False
@@ -1301,12 +1334,24 @@ class Manager:
         if not isinstance(push_hold, tuple):
             if push_hold:
                 push_vm_watchdog_overrides_async(self)
+            src_txt = self._source_label()
+            if self._start_source == 'scheduled' and self._pending_warmup_min > 0:
+                ready_msg = '%s的 DeepSeek %s 已就绪，保底预热等待 %d 分钟，可立即对话。' % (
+                    src_txt, active_model_gen(), int(self._pending_warmup_min)
+                )
+            else:
+                idle_txt = '已关闭' if effective_idle_min() <= 0 else ('%g 分钟' % effective_idle_min())
+                ready_msg = 'DeepSeek %s 已就绪（%s），空闲自动退租：%s，可立即对话。' % (
+                    active_model_gen(), src_txt, idle_txt
+                )
+            self._emit_notify('ready', 'G4 模型已就绪，可立即对话', ready_msg)
             return
         if push_hold[0] == 'cancelled':
             log('start cancelled (%s)' % push_hold[1])
             self._stop(push_hold[1])
         else:
             log('start failed: ' + push_hold[1])
+            self._emit_notify('failed', 'G4 启动失败', '启动异常中止：%s（详见脱敏运行日志）。' % str(push_hold[1])[:140])
             self._stop('start failed')
 
     def request_stop(self, reason, only_idle=False):
@@ -1335,6 +1380,12 @@ class Manager:
             stop_cloud(load_session(), reason, served=served_cnt)
             cu, ran = _cache.get('stopped', (None, None))
             self.last_stop = {'reason': reason, 'cu': cu, 'ran': ran, 'at': time.time()}
+            if (cu is not None or ran is not None) and reason != 'desktop exit':
+                self._emit_notify(
+                    'stopped',
+                    'G4 已退租释放',
+                    '原因：%s · 本次运行 %s，估算 %.2f CU（已停止计费）。' % (reason, mmss(ran or 0), float(cu or 0.0)),
+                )
         except Exception as e:
             log('stop failed: %r' % e)
         with self.cond:
@@ -1521,6 +1572,13 @@ class Manager:
         t0 = t_vm
         log('G4 allocated after %.0f s' % s['stages']['allocated'])
         self.steps.append(('allocated', time.time(), 'G4 GPU allocated'))
+        self._emit_notify(
+            'allocated',
+            '已抢到 G4 显卡，正在冷启动',
+            '%s已成功分配 96GB G4（耗时 %.0f 秒），正在加载 DeepSeek %s，约 4 分钟后可用。' % (
+                self._source_label(), alloc_s, active_model_gen()
+            ),
+        )
         bundle = os.path.join(STATE, 'bundle.tgz')
         try:
             build_bundle(bundle)
@@ -1951,6 +2009,7 @@ class Handler(BaseHTTPRequestHandler):
             'ledger': get_ledger(),
             'tunnel': get_tunnel(),
             'scheduler': getattr(self.server, 'scheduler', None) or get_scheduler(mgr),
+            'notifier': getattr(self.server, 'notifier', None),
             'state_dir': STATE,
             'host': HOST,
             'port': getattr(self.server, 'server_port', PORT),

@@ -9,7 +9,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from core import gateway, power_guard
-from desktop import tray, win_app
+from desktop import notifier, tray, win_app
 
 
 class _DummyHandler:
@@ -94,6 +94,35 @@ class TestDesktopAndPowerGuard(unittest.TestCase):
             rendered = icon_gen.draw_icon(64)
             cx, cy = 32, 32
             self.assertGreater(rendered.getpixel((cx, cy))[3], 200)
+
+    def test_desktop_notifier_policy_sound_and_force(self):
+        events = {'tray': [], 'flash': [], 'sound': []}
+        cfg = {'notify_enabled': True, 'notify_sound': True}
+        dn = notifier.DesktopNotifier(
+            tray_notify_fn=lambda t, m: (events['tray'].append((t, m)) or True),
+            flash_fn=lambda force=False: (events['flash'].append(force) or True),
+            sound_fn=lambda k: (events['sound'].append(k) or True),
+            get_settings_fn=lambda: cfg,
+        )
+        r1 = dn.notify('ready', 'G4 就绪', 'ok')
+        self.assertTrue(r1['desktop_sent'] and r1['flashed'] and r1['sound_played'])
+        self.assertEqual(r1['notification']['id'], 1)
+        self.assertNotIn('T', r1['notification']['at'])
+
+        # Disabled sound skips chime only
+        cfg['notify_sound'] = False
+        r2 = dn.notify('allocated', '已抢到', 'booting')
+        self.assertTrue(r2['desktop_sent'] and r2['flashed'])
+        self.assertFalse(r2['sound_played'])
+
+        # Disabled master skips normal events, force=True still fires test
+        cfg['notify_enabled'] = False
+        r3 = dn.notify('stopped', '已释放', '0.00 CU')
+        self.assertTrue(r3['skipped'])
+        r4 = dn.notify('test', '测试', 'hello', force=True, sound_override=True)
+        self.assertTrue(r4['desktop_sent'] and r4['flashed'] and r4['sound_played'])
+        self.assertEqual(len(events['tray']), 3)
+        self.assertEqual(len(events['sound']), 2)
 
 
 if __name__ == '__main__':

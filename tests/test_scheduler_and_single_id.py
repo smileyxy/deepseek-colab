@@ -242,10 +242,11 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
             self.assertEqual(mgr.calls[0][1], 'gentle')
             self.assertEqual(mgr.calls[0][2], 25)
 
-            # Reaches READY -> marks grabbed, disables one-shot, sets daily lock, notifies & triggers tunnel
+            # Reaches READY -> marks grabbed, disables one-shot, sets daily lock & triggers tunnel
+            # (Desktop READY toast is emitted centrally by Manager so it never double-notifies)
             mgr.state = 'ready'
             sm.tick(dt.datetime(2026, 12, 22, 8, 20))
-            self.assertEqual(len(notified), 1)
+            self.assertEqual(len(notified), 0)
             self.assertEqual(len(tunnels), 1)
             pub = sm.get_public_state(dt.datetime(2026, 12, 22, 8, 25), mgr_state='ready')
             morning = next(x for x in pub['slots'] if x['id'] == s1['id'])
@@ -328,6 +329,52 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
                 self.assertIn('start cancelled (console manual stop)', txt)
                 self.assertNotIn('start failed', txt)
                 self.assertNotIn('T', txt.split(' ', 1)[0])
+            finally:
+                llm.STATE, llm.SESSION, llm.LOG = old_state, old_sess, old_log
+
+    def test_manager_unified_4_event_notifications(self):
+        import llm
+        with tempfile.TemporaryDirectory() as td:
+            old_state, old_sess, old_log = llm.STATE, llm.SESSION, llm.LOG
+            try:
+                llm.STATE = td
+                llm.SESSION = os.path.join(td, 'session.json')
+                llm.LOG = os.path.join(td, 'llm.log')
+                mgr = llm.Manager()
+                got = []
+                mgr.on_notify = lambda k, t, m: got.append((k, t, m))
+
+                # Ready notification (scheduled source with warmup hold)
+                mgr._start_source = 'scheduled'
+                mgr._start_slot_label = '早间蹲卡'
+                mgr._pending_warmup_min = 25
+                mgr._start = lambda new: True
+                mgr._run_start(1, True)
+
+                # Failed notification (genuine failure)
+                mgr.stop_reason = None
+                mgr.cancel_event.clear()
+                mgr._stop = lambda r: None
+                mgr._start = lambda new: (_ for _ in ()).throw(llm.StartError('HTTP 400 no entitlement'))
+                mgr._run_start(2, True)
+
+                # Cancelled must NOT emit failed notification
+                mgr.stop_reason = 'manual stop'
+                mgr.cancel_event.set()
+                mgr._start = lambda new: (_ for _ in ()).throw(llm.StartError('allocation cancelled'))
+                mgr._run_start(3, True)
+
+                # Wait briefly for daemon notification threads
+                deadline = time.time() + 2.0
+                while len(got) < 2 and time.time() < deadline:
+                    time.sleep(0.02)
+                kinds = [x[0] for x in got]
+                self.assertIn('ready', kinds)
+                self.assertIn('failed', kinds)
+                self.assertEqual(len(kinds), 2)
+                ready_msg = next(x[2] for x in got if x[0] == 'ready')
+                self.assertIn('早间蹲卡', ready_msg)
+                self.assertIn('25', ready_msg)
             finally:
                 llm.STATE, llm.SESSION, llm.LOG = old_state, old_sess, old_log
 

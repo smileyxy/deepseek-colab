@@ -188,6 +188,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .num-unit { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .input-compact { width: 64px; padding: 4px 6px; text-align: right; }
 .input-compact:disabled { background: var(--bg); color: var(--ink-muted); }
+.notify-subrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0 6px; }
 .rack-actions { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); display: flex; gap: 8px; }
 .rack-hint { margin-top: 6px; font-size: 12px; line-height: 1.35; }
 .rack-foot { margin-top: 8px; font-size: 12px; color: var(--ink-muted); display: flex; justify-content: space-between; align-items: center; }

@@ -19,8 +19,11 @@
   var draftCfg = {
     model_gen: '1214', engram_mode: 'full', context: 262144,
     images: true, draft: true, uncensor: true, build_cache: true, tunnel_mode: 'gateway',
-    idle_enabled: true, idle_min: 10, max_hours: 6
+    idle_enabled: true, idle_min: 10, max_hours: 6,
+    notify_enabled: true, notify_sound: true
   };
+  var lastNotifId = 0;
+  var notifPrimed = false;
   var evtSource = null;
   var pendingImageUrl = null;
   var toastTimer = null;
@@ -141,9 +144,14 @@
     setActiveSeg('data-engram', draftCfg.engram_mode);
     setActiveSeg('data-ctx', draftCfg.context);
     setActiveSeg('data-tunmode', draftCfg.tunnel_mode);
-    [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache'], ['sw-idle', 'idle_enabled']].forEach(function (p) {
+    [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache'], ['sw-idle', 'idle_enabled'], ['sw-notify', 'notify_enabled']].forEach(function (p) {
       $(p[0]).setAttribute('aria-checked', String(!!draftCfg[p[1]]));
     });
+    var sndChk = $('chk-notify-sound');
+    if (sndChk) {
+      sndChk.checked = !!draftCfg.notify_sound;
+      sndChk.disabled = !draftCfg.notify_enabled;
+    }
     var idleInp = $('inp-idle-min');
     if (idleInp) {
       idleInp.disabled = !draftCfg.idle_enabled;
@@ -269,6 +277,16 @@
     if (st.schedule) {
       renderScheduleState(st.schedule);
     }
+
+    // Mirror new desktop notifications into an in-app toast
+    var ln = st.last_notification;
+    if (ln && ln.id) {
+      if (notifPrimed && ln.id > lastNotifId) {
+        showToast((ln.title || '') + (ln.message ? '：' + ln.message : ''));
+      }
+      lastNotifId = Math.max(lastNotifId, Number(ln.id));
+    }
+    notifPrimed = true;
   }
 
   var REPEAT_LABELS = { daily: '每天', workdays: '工作日', weekends: '周末', custom: '自定义', once: '仅单次' };
@@ -435,7 +453,9 @@
         tunnel_mode: st.settings.tunnel_mode || 'gateway',
         idle_enabled: st.settings.idle_enabled !== false,
         idle_min: Number(st.settings.idle_min || 10),
-        max_hours: Number(st.settings.max_hours || 6)
+        max_hours: Number(st.settings.max_hours || 6),
+        notify_enabled: st.settings.notify_enabled !== false,
+        notify_sound: st.settings.notify_sound !== false
       });
     }
     updateDraftPreview();
@@ -904,8 +924,30 @@
   document.querySelectorAll('[data-tunmode]').forEach(function (el) {
     el.addEventListener('click', function () { draftCfg.tunnel_mode = el.getAttribute('data-tunmode'); updateDraftPreview(); });
   });
-  [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache'], ['sw-idle', 'idle_enabled']].forEach(function (pair) {
+  [['sw-vision', 'images'], ['sw-draft', 'draft'], ['sw-uncensor', 'uncensor'], ['sw-cache', 'build_cache'], ['sw-idle', 'idle_enabled'], ['sw-notify', 'notify_enabled']].forEach(function (pair) {
     $(pair[0]).addEventListener('click', function () { draftCfg[pair[1]] = !draftCfg[pair[1]]; updateDraftPreview(); });
+  });
+  $('chk-notify-sound').addEventListener('change', function () {
+    draftCfg.notify_sound = !!this.checked;
+  });
+  $('btn-test-notify').addEventListener('click', async function () {
+    var btn = this; var oldTxt = btn.textContent;
+    btn.disabled = true; btn.textContent = '发送中…';
+    try {
+      var res = await api('/api/admin/notify/test', {
+        method: 'POST',
+        body: JSON.stringify({ sound: !!draftCfg.notify_sound })
+      });
+      if (res.desktop_sent) {
+        showToast('已发出桌面提示（请查看系统右下角通知与任务栏）');
+      } else {
+        showToast(res.message || '当前为无桌面模式，已触发页面内提示');
+      }
+    } catch (err) {
+      showToast('测试失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
   });
   document.querySelectorAll('[data-idle-preset]').forEach(function (el) {
     el.addEventListener('click', function () {

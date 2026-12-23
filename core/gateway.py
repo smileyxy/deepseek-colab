@@ -193,6 +193,7 @@ def build_admin_state(ctx):
             'allowed_hosts': sec_sum['allowed_hosts'],
         },
         'schedule': ctx['scheduler'].get_public_state(mgr_state=st['state']) if ctx.get('scheduler') else None,
+        'last_notification': ctx['notifier'].last_notification() if ctx.get('notifier') else None,
         'desktop_embedded': bool(ctx.get('desktop_mode')),
         'server_time': time_utils.format_beijing(),
     }
@@ -501,6 +502,26 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
     if path == '/api/admin/schedules/reset-today' and handler.command == 'POST':
         sch = ctx.get('scheduler')
         return _send_json(handler, 200, {'ok': True, 'schedule': sch.reset_daily_lock()})
+
+    if path == '/api/admin/notify/test' and handler.command == 'POST':
+        payload = _read_json(body)
+        notifier = ctx.get('notifier')
+        if notifier is None:
+            return _send_json(handler, 200, {
+                'ok': True,
+                'desktop_sent': False,
+                'flashed': False,
+                'sound_played': False,
+                'message': '当前为无桌面/浏览器模式，仅显示页面内 Toast 提示',
+            })
+        res = notifier.notify(
+            'test',
+            'DeepSeek-Colab 桌面提示测试',
+            '桌面通知、任务栏闪烁与提示音已连通！抢到 G4、模型就绪、异常及退租时都会自动提醒。',
+            force=True,
+            sound_override=payload.get('sound') if 'sound' in payload else None,
+        )
+        return _send_json(handler, 200, res)
 
     if path == '/api/admin/logs' and handler.command == 'GET':
         limit = min(500, max(10, int((qs.get('limit') or ['160'])[0])))
