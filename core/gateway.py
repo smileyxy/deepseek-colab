@@ -256,6 +256,7 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         handler.end_headers()
         shut_evt = ctx.get('shutting_down')
         try:
+            handler.chunk(b'retry: 2000\n\n')
             for _ in range(180):
                 if shut_evt is not None and shut_evt.is_set():
                     break

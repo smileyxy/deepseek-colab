@@ -25,6 +25,11 @@
   var lastNotifId = 0;
   var notifPrimed = false;
   var evtSource = null;
+  var sseReconnectTimer = null;
+  var stateWatchdogTimer = null;
+  var lastStateSyncAt = 0;
+  var isUnlocked = false;
+  var syncingState = false;
   var pendingImageUrl = null;
   var toastTimer = null;
   var lastKeysList = [];
@@ -170,6 +175,7 @@
   }
 
   function renderState(st) {
+    lastStateSyncAt = Date.now();
     appState = st;
     var gpu = st.gpu || {};
     var gState = String(gpu.state || 'off');
@@ -467,23 +473,81 @@
     updateDraftPreview();
     renderState(st);
     startEvents();
+    startStateWatchdog();
     loadKeys();
     loadSchedules();
     loadLedger();
     loadLogs();
   }
 
-  function startEvents() {
-    if (evtSource) { evtSource.close(); evtSource = null; }
+  function stopLiveSync() {
+    isUnlocked = false;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
+    if (stateWatchdogTimer) { clearInterval(stateWatchdogTimer); stateWatchdogTimer = null; }
+    if (evtSource) { try { evtSource.close(); } catch (_) {} evtSource = null; }
+  }
+
+  function scheduleEventsReconnect(delayMs) {
+    if (!isUnlocked || sseReconnectTimer) return;
+    sseReconnectTimer = setTimeout(function () {
+      sseReconnectTimer = null;
+      syncStateNow(true);
+    }, delayMs || 2000);
+  }
+
+  async function syncStateNow(ensureSse) {
+    if (!isUnlocked || syncingState) return;
+    syncingState = true;
     try {
-      evtSource = new EventSource('/api/admin/events');
-      evtSource.onmessage = function (ev) {
+      var st = await api('/api/admin/state');
+      renderState(st);
+      if (ensureSse && isUnlocked && (!evtSource || evtSource.readyState === 2)) {
+        startEvents();
+      }
+    } catch (err) {
+      if (err && err.status === 401) {
+        stopLiveSync();
+        $('app-root').hidden = true;
+        $('login-screen').hidden = false;
+      } else if (ensureSse && isUnlocked) {
+        scheduleEventsReconnect(3000);
+      }
+    } finally {
+      syncingState = false;
+    }
+  }
+
+  function startStateWatchdog() {
+    if (stateWatchdogTimer) { clearInterval(stateWatchdogTimer); stateWatchdogTimer = null; }
+    stateWatchdogTimer = setInterval(function () {
+      if (!isUnlocked) return;
+      if (Date.now() - lastStateSyncAt > 6000 || !evtSource || evtSource.readyState === 2) {
+        syncStateNow(true);
+      }
+    }, 3000);
+  }
+
+  function startEvents() {
+    if (!isUnlocked) return;
+    if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
+    if (evtSource) { try { evtSource.close(); } catch (_) {} evtSource = null; }
+    try {
+      var es = new EventSource('/api/admin/events');
+      evtSource = es;
+      es.onmessage = function (ev) {
+        if (evtSource !== es) return;
         try { renderState(JSON.parse(ev.data)); } catch (_) {}
       };
-      evtSource.onerror = function () {
-        if (evtSource) { evtSource.close(); evtSource = null; }
+      es.onerror = function () {
+        if (evtSource !== es) return;
+        try { es.close(); } catch (_) {}
+        evtSource = null;
+        if (!isUnlocked) return;
+        scheduleEventsReconnect(2000);
       };
-    } catch (_) {}
+    } catch (_) {
+      scheduleEventsReconnect(3000);
+    }
   }
 
   function copyText(txt, okMsg) {
@@ -766,6 +830,7 @@
 
   function unlockUI(token) {
     if (token) csrfToken = token;
+    isUnlocked = true;
     $('login-screen').hidden = true;
     $('app-root').hidden = false;
     // Prevent WebView2 initial auto-focus ring on the first nav button when opening via mouse/auto-unlock
@@ -792,6 +857,13 @@
   }
 
   window.__DS_AUTO_UNLOCK__ = function (token) { unlockUI(token); };
+  window.__DS_SYNC_NOW__ = function () { if (isUnlocked) syncStateNow(true); };
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && isUnlocked) syncStateNow(true);
+  });
+  window.addEventListener('focus', function () {
+    if (isUnlocked) syncStateNow(true);
+  });
   window.__DS_SHOW_CLOSE_DIALOG__ = function (mode) {
     $('close-busy-box').hidden = true;
     ['btn-close-cancel', 'btn-close-tray', 'btn-close-keep-exit', 'btn-close-stop'].forEach(function (id) {
@@ -834,7 +906,7 @@
 
   $('btn-logout').addEventListener('click', async function () {
     try { await api('/api/admin/logout', { method: 'POST', body: '{}' }); } catch (_) {}
-    if (evtSource) { evtSource.close(); evtSource = null; }
+    stopLiveSync();
     $('app-root').hidden = true;
     $('login-screen').hidden = false;
   });
@@ -846,6 +918,7 @@
       document.querySelectorAll('.tab-panel').forEach(function (p) { p.classList.remove('active'); });
       btn.classList.add('active');
       $('tab-' + tab).classList.add('active');
+      syncStateNow(true);
       if (tab === 'keys') loadKeys();
       if (tab === 'schedule') loadSchedules();
       if (tab === 'ledger') loadLedger();
@@ -1176,12 +1249,12 @@
     await api('/api/admin/app/close-decision', { method: 'POST', body: JSON.stringify({ action: 'tray', remember: $('close-remember').checked }) });
   });
   $('btn-close-keep-exit').addEventListener('click', async function () {
-    if (evtSource) { evtSource.close(); evtSource = null; }
+    stopLiveSync();
     setCloseModalBusy('exit');
     await api('/api/admin/app/close-decision', { method: 'POST', body: JSON.stringify({ action: 'exit', remember: $('close-remember').checked }) });
   });
   $('btn-close-stop').addEventListener('click', async function () {
-    if (evtSource) { evtSource.close(); evtSource = null; }
+    stopLiveSync();
     setCloseModalBusy('stop_exit');
     await api('/api/admin/app/close-decision', { method: 'POST', body: JSON.stringify({ action: 'stop_exit', remember: $('close-remember').checked }) });
   });

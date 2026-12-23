@@ -358,6 +358,12 @@ def main():
             except Exception:
                 pass
             _bring_window_to_front(w, APP_TITLE)
+            def _sync_js():
+                try:
+                    w.evaluate_js('if (window.__DS_SYNC_NOW__) window.__DS_SYNC_NOW__();')
+                except Exception:
+                    pass
+            threading.Thread(target=_sync_js, daemon=True).start()
 
     def hide_window():
         w = window_holder['win']

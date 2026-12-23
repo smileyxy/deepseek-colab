@@ -448,6 +448,114 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
                 llm.missing_vm_files, llm.usage = old_missing, old_usage
                 llm.spawn_watchdog, llm.build_bundle = old_spawn, old_bundle
 
+    def test_active_slot_hot_reload_extend_disable_delete_and_master_off(self):
+        with tempfile.TemporaryDirectory() as td:
+            class _FakeMgr:
+                def __init__(self):
+                    self.state = 'off'
+                    self.allocated = False
+                    self.stages = {}
+                    self.last_error = ''
+                    self.fail_until = 0.0
+                    self.calls = []
+                    self.stops = []
+
+                def status(self):
+                    return {
+                        'state': self.state,
+                        'allocated': self.allocated,
+                        'stages': dict(self.stages),
+                        'active': 0,
+                        'last_error': self.last_error,
+                    }
+
+                def start_scheduled(self, queue_timeout_s, backoff_profile='gentle', warmup_hold_min=30, slot_label=''):
+                    self.calls.append((queue_timeout_s, slot_label))
+                    self.state = 'starting'
+                    self.allocated = False
+                    self.stages = {}
+                    self.last_error = ''
+                    return True
+
+                def request_stop(self, reason):
+                    self.stops.append(reason)
+                    self.state = 'off'
+                    self.allocated = False
+                    self.stages = {}
+
+            mgr = _FakeMgr()
+            sm = scheduler.ScheduleManager(td, mgr=mgr)
+            sm.update_policy({'enabled': True, 'prevent_system_sleep': False})
+            slot = sm.upsert_slot({
+                'label': 'test', 'start_time': '11:45', 'end_time': '14:00', 'repeat': 'once', 'enabled': True,
+            }, now_dt=dt.datetime(2026, 12, 23, 11, 40))
+
+            # Starts at 11:45:02
+            sm.tick(dt.datetime(2026, 12, 23, 11, 45, 2))
+            self.assertEqual(len(mgr.calls), 1)
+
+            # User extends end_time from 14:00 to 18:00 while actively queueing
+            sm.upsert_slot({
+                'id': slot['id'], 'label': 'test', 'start_time': '11:45', 'end_time': '18:00',
+                'repeat': 'once', 'enabled': True,
+            }, now_dt=dt.datetime(2026, 12, 23, 12, 30))
+
+            # At 14:00:05 it MUST NOT stop at old 14:00 deadline!
+            sm.tick(dt.datetime(2026, 12, 23, 14, 0, 5))
+            self.assertEqual(mgr.stops, [])
+            self.assertEqual(mgr.state, 'starting')
+
+            # If old allocator timed out at 14:00:10 before new 18:00 end_time, scheduler resumes automatically
+            mgr.state = 'off'
+            mgr.last_error = 'Colab returned HTTP 503 until timeout'
+            sm.tick(dt.datetime(2026, 12, 23, 14, 0, 10))
+            self.assertEqual(len(mgr.calls), 2, 'extended window must automatically resume after old allocator timeout')
+            self.assertGreater(mgr.calls[1][0], 14000)
+
+            # At 18:00:05 it stops cleanly at the new deadline
+            sm.tick(dt.datetime(2026, 12, 23, 18, 0, 5))
+            self.assertEqual(len(mgr.stops), 1)
+            self.assertEqual(mgr.state, 'off')
+
+            # Disabling an actively queueing slot immediately cancels queue
+            slot2 = sm.upsert_slot({
+                'label': 'afternoon', 'start_time': '15:00', 'end_time': '17:00', 'repeat': 'daily', 'enabled': True,
+            }, now_dt=dt.datetime(2026, 12, 24, 15, 0))
+            sm.tick(dt.datetime(2026, 12, 24, 15, 5))
+            self.assertEqual(mgr.state, 'starting')
+            sm.upsert_slot({
+                'id': slot2['id'], 'label': 'afternoon', 'start_time': '15:00', 'end_time': '17:00',
+                'repeat': 'daily', 'enabled': False,
+            }, now_dt=dt.datetime(2026, 12, 24, 15, 10))
+            self.assertEqual(mgr.state, 'off')
+            self.assertEqual(mgr.stops[-1], '定时时段已停用')
+
+            # Deleting an actively queueing slot immediately cancels queue
+            slot3 = sm.upsert_slot({
+                'label': 'eve', 'start_time': '19:00', 'end_time': '21:00', 'repeat': 'daily', 'enabled': True,
+            }, now_dt=dt.datetime(2026, 12, 24, 19, 0))
+            sm.tick(dt.datetime(2026, 12, 24, 19, 5))
+            self.assertEqual(mgr.state, 'starting')
+            self.assertTrue(sm.delete_slot(slot3['id']))
+            self.assertEqual(mgr.state, 'off')
+            self.assertEqual(mgr.stops[-1], '定时时段已删除')
+
+            # Master switch OFF cancels unallocated queue, but MUST NOT kill already-allocated GPU
+            slot4 = sm.upsert_slot({
+                'label': 'night', 'start_time': '21:00', 'end_time': '23:00', 'repeat': 'daily', 'enabled': True,
+            }, now_dt=dt.datetime(2026, 12, 24, 21, 0))
+            sm.tick(dt.datetime(2026, 12, 24, 21, 5))
+            mgr.allocated = True
+            mgr.stages = {'allocated': 12.0}
+            sm.update_policy({'enabled': False})
+            self.assertEqual(mgr.state, 'starting', 'must never kill an already-allocated GPU when disabling schedule')
+            mgr.allocated = False
+            mgr.stages = {}
+            sm.update_policy({'enabled': True})
+            sm.update_policy({'enabled': False})
+            self.assertEqual(mgr.state, 'off')
+            self.assertEqual(mgr.stops[-1], '定时总开关已关闭')
+
 
 if __name__ == '__main__':
     unittest.main()

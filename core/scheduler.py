@@ -224,7 +224,19 @@ class ScheduleManager:
         with self._lock:
             return has_armed_schedules(self._config)
 
+    def _is_queueing_unallocated(self):
+        if self.mgr is None:
+            return False
+        st = self.mgr.status() or {}
+        if str(st.get('state') or 'off') != 'starting':
+            return False
+        if st.get('allocated') is True:
+            return False
+        return 'allocated' not in (st.get('stages') or {})
+
     def update_policy(self, updates):
+        cancel_reason = None
+        is_queueing = self._is_queueing_unallocated()
         with self._lock:
             for k in ('enabled', 'skip_remaining_today', 'auto_start_tunnel', 'prevent_system_sleep'):
                 if k in (updates or {}):
@@ -237,10 +249,20 @@ class ScheduleManager:
                 if not (5 <= val <= 240):
                     raise ValueError('保底预热时长必须为 5~240 分钟')
                 self._config['warmup_hold_min'] = val
+            if not self._config.get('enabled', True) and self._active is not None and is_queueing:
+                act = self._active
+                slot = self._find_slot_locked(act['slot_id'])
+                if slot is not None:
+                    slot['last_status'] = '总开关已关停抢'
+                self._add_history_locked(act['slot_id'], act['label'], 'stopped', '定时总开关已关闭，已自动取消排队 (0.00 CU)')
+                self._active = None
+                cancel_reason = '定时总开关已关闭'
             self._save_locked()
-            return self.get_public_state()
+        if cancel_reason and self.mgr is not None:
+            self.mgr.request_stop(cancel_reason)
+        return self.get_public_state()
 
-    def upsert_slot(self, payload):
+    def upsert_slot(self, payload, now_dt=None):
         if not isinstance(payload, dict):
             raise ValueError('无效的时段参数')
         st = str(payload.get('start_time') or '').strip()
@@ -257,6 +279,10 @@ class ScheduleManager:
         stop_at_end = bool(payload.get('stop_at_end', False))
         enabled = bool(payload.get('enabled', True))
         slot_id = str(payload.get('id') or '').strip()
+        now_dt = now_dt or time_utils.now_beijing_naive()
+        is_queueing = self._is_queueing_unallocated()
+        cancel_reason = None
+        result = None
 
         with self._lock:
             slots = self._config.setdefault('slots', [])
@@ -270,39 +296,89 @@ class ScheduleManager:
                         item['days'] = days
                         item['stop_at_end'] = stop_at_end
                         item['enabled'] = enabled
-                        item['last_attempt_window_key'] = ''
-                        if enabled and item.get('last_status') in ('已手动停抢', '已暂停'):
-                            item['last_status'] = ''
+                        if self._active and self._active.get('slot_id') == slot_id:
+                            act = self._active
+                            ev = evaluate_slot_window(item, now_dt)
+                            act['label'] = label
+                            act['stop_at_end'] = stop_at_end
+                            if not enabled:
+                                if is_queueing:
+                                    item['last_status'] = '已手动停用'
+                                    self._add_history_locked(slot_id, label, 'stopped', '定时时段已停用，已自动取消排队 (0.00 CU)')
+                                    self._active = None
+                                    cancel_reason = '定时时段已停用'
+                            elif ev['in_window']:
+                                old_end = act.get('end_dt')
+                                act['end_dt'] = ev['end_dt']
+                                act['window_key'] = ev['window_key']
+                                act['anchor_date'] = ev['anchor_date']
+                                alloc_dl = act.get('alloc_deadline') or old_end
+                                if alloc_dl is not None and ev['end_dt'] > alloc_dl:
+                                    act['extended'] = True
+                                item['last_attempt_window_key'] = ev['window_key']
+                                if old_end is not None and ev['end_dt'] != old_end:
+                                    self._add_history_locked(
+                                        slot_id, label, 'updated',
+                                        '进行中时段已热更新为 %s–%s' % (item['start_time'], item['end_time']),
+                                    )
+                            else:
+                                item['last_attempt_window_key'] = ''
+                                if is_queueing:
+                                    item['last_status'] = '时段调整已停抢'
+                                    self._add_history_locked(
+                                        slot_id, label, 'stopped',
+                                        '时段已调整至 %s–%s（当前不在窗口内），已自动取消排队 (0.00 CU)' % (item['start_time'], item['end_time']),
+                                    )
+                                    self._active = None
+                                    cancel_reason = '定时时段调整不在当前窗口'
+                        else:
+                            item['last_attempt_window_key'] = ''
+                            if enabled and item.get('last_status') in ('已手动停抢', '已暂停', '已手动停用', '时段调整已停抢', '总开关已关停抢'):
+                                item['last_status'] = ''
                         self._save_locked()
-                        return dict(item)
-                raise ValueError('找不到指定的定时时段')
-            new_slot = {
-                'id': 'sch_' + secrets.token_hex(4),
-                'label': label,
-                'start_time': '%02d:%02d' % (sh, sm),
-                'end_time': '%02d:%02d' % (eh, em),
-                'repeat': repeat,
-                'days': days,
-                'stop_at_end': stop_at_end,
-                'enabled': enabled,
-                'last_grabbed_window_key': '',
-                'last_attempt_window_key': '',
-                'last_status': '',
-            }
-            slots.append(new_slot)
-            self._save_locked()
-            return dict(new_slot)
+                        result = dict(item)
+                        break
+                if result is None:
+                    raise ValueError('找不到指定的定时时段')
+            else:
+                new_slot = {
+                    'id': 'sch_' + secrets.token_hex(4),
+                    'label': label,
+                    'start_time': '%02d:%02d' % (sh, sm),
+                    'end_time': '%02d:%02d' % (eh, em),
+                    'repeat': repeat,
+                    'days': days,
+                    'stop_at_end': stop_at_end,
+                    'enabled': enabled,
+                    'last_grabbed_window_key': '',
+                    'last_attempt_window_key': '',
+                    'last_status': '',
+                }
+                slots.append(new_slot)
+                self._save_locked()
+                result = dict(new_slot)
+        if cancel_reason and self.mgr is not None:
+            self.mgr.request_stop(cancel_reason)
+        return result
 
     def delete_slot(self, slot_id):
+        cancel_reason = None
+        is_queueing = self._is_queueing_unallocated()
         with self._lock:
             before = len(self._config.get('slots', []))
             self._config['slots'] = [s for s in self._config.get('slots', []) if s.get('id') != slot_id]
             if len(self._config['slots']) == before:
                 return False
             if self._active and self._active.get('slot_id') == slot_id:
+                act = self._active
                 self._active = None
+                if is_queueing:
+                    self._add_history_locked(slot_id, act['label'], 'stopped', '定时时段已删除，已自动取消排队 (0.00 CU)')
+                    cancel_reason = '定时时段已删除'
             self._save_locked()
-            return True
+        if cancel_reason and self.mgr is not None:
+            self.mgr.request_stop(cancel_reason)
+        return True
 
     def reset_daily_lock(self):
         today = time_utils.now_beijing_naive().date().isoformat()
@@ -320,8 +396,10 @@ class ScheduleManager:
             self._save_locked()
             return self.get_public_state()
 
-    def get_public_state(self, now_dt=None, mgr_state='off'):
+    def get_public_state(self, now_dt=None, mgr_state=None):
         now_dt = now_dt or time_utils.now_beijing_naive()
+        if mgr_state is None:
+            mgr_state = str((self.mgr.status() if self.mgr is not None else {}).get('state') or 'off')
         today = now_dt.date().isoformat()
         with self._lock:
             skip_today = bool(self._config.get('skip_remaining_today', True))
@@ -425,13 +503,26 @@ class ScheduleManager:
                         self._save_locked()
                         self._active = None
                 elif mgr_state == 'off':
-                    # Ended early (manual cancel, fatal error, or idle stop after warmup)
+                    # Ended early (manual cancel, fatal error, old allocator timeout after window extension, or idle stop)
                     if slot is not None and not act.get('notified_ready'):
                         err = str(mgr_status.get('last_error') or '已取消/失败')
-                        slot['last_attempt_window_key'] = act['window_key']
-                        slot['last_status'] = ('已中止: ' + err)[:36]
-                        self._add_history_locked(act['slot_id'], act['label'], 'stopped', '定时抢卡中止：' + err[:120])
-                        self._save_locked()
+                        if (
+                            act.get('extended')
+                            and now_dt < act['end_dt'] - dt.timedelta(seconds=60)
+                            and 'timeout' in err.lower()
+                        ):
+                            slot['last_attempt_window_key'] = ''
+                            slot['last_status'] = '时段已延长，准备续排'
+                            self._add_history_locked(
+                                act['slot_id'], act['label'], 'resume',
+                                '原排队超时但结束时间已延长，冷却后自动续排（复用同一请求 ID）',
+                            )
+                            self._save_locked()
+                        else:
+                            slot['last_attempt_window_key'] = act['window_key']
+                            slot['last_status'] = ('已中止: ' + err)[:36]
+                            self._add_history_locked(act['slot_id'], act['label'], 'stopped', '定时抢卡中止：' + err[:120])
+                            self._save_locked()
                     self._active = None
 
             # 3. Trigger eligible window when GPU is off
@@ -464,6 +555,8 @@ class ScheduleManager:
                             'window_key': ev['window_key'],
                             'anchor_date': ev['anchor_date'],
                             'end_dt': ev['end_dt'],
+                            'alloc_deadline': ev['end_dt'],
+                            'extended': False,
                             'stop_at_end': bool(slot.get('stop_at_end', False)),
                             'notified_ready': False,
                         }
