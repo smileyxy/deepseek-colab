@@ -67,7 +67,7 @@
 
   <main class="shell">
     <!-- Left Control Rack -->
-    <aside class="tray" aria-label="运行时配置架">
+    <aside class="tray rack" aria-label="运行时配置架">
       <div class="tray-head">
         <h2 class="tray-title">运行时配置架</h2>
         <span class="chip mono" id="rack-gen-badge">1214</span>
@@ -99,21 +99,23 @@
         </div>
       </div>
 
-      <div class="toggle-row">
-        <div><div class="row-title">看图写代码 (Vision)</div><div class="muted">BF16 视觉头 · 关闭可切 DMA</div></div>
-        <button type="button" class="switch" id="sw-vision" role="switch" aria-checked="true" aria-label="看图写代码开关"></button>
-      </div>
-      <div class="toggle-row">
-        <div><div class="row-title">DSpark 投机加速</div><div class="muted">同代草稿器 · 约 2.25 tok/步</div></div>
-        <button type="button" class="switch" id="sw-draft" role="switch" aria-checked="true" aria-label="DSpark 投机加速开关"></button>
-      </div>
-      <div class="toggle-row">
-        <div><div class="row-title">无监管自由版</div><div class="muted">AtomicChat 预合并 · 免说教</div></div>
-        <button type="button" class="switch" id="sw-uncensor" role="switch" aria-checked="true" aria-label="无监管自由版开关"></button>
-      </div>
-      <div class="toggle-row">
-        <div><div class="row-title">编译缓存秒传</div><div class="muted">命中跳过约 100 秒源码编译</div></div>
-        <button type="button" class="switch" id="sw-cache" role="switch" aria-checked="true" aria-label="编译缓存秒传开关"></button>
+      <div class="toggle-grid" role="group" aria-label="运行特性开关">
+        <div class="toggle-tile" title="看图写代码 (Vision)：BF16 视觉头 · 关闭可切 DMA">
+          <span class="tile-title">看图 Vision</span>
+          <button type="button" class="switch" id="sw-vision" role="switch" aria-checked="true" aria-label="看图写代码开关"></button>
+        </div>
+        <div class="toggle-tile" title="DSpark 投机加速：同代草稿器 · 约 2.25 tok/步">
+          <span class="tile-title">DSpark 加速</span>
+          <button type="button" class="switch" id="sw-draft" role="switch" aria-checked="true" aria-label="DSpark 投机加速开关"></button>
+        </div>
+        <div class="toggle-tile" title="无监管自由版：AtomicChat 预合并 · 免说教">
+          <span class="tile-title">无监管自由</span>
+          <button type="button" class="switch" id="sw-uncensor" role="switch" aria-checked="true" aria-label="无监管自由版开关"></button>
+        </div>
+        <div class="toggle-tile" title="编译缓存秒传：命中跳过约 100 秒源码编译">
+          <span class="tile-title">编译缓存</span>
+          <button type="button" class="switch" id="sw-cache" role="switch" aria-checked="true" aria-label="编译缓存秒传开关"></button>
+        </div>
       </div>
 
       <div class="rack-divider"></div>
@@ -136,7 +138,7 @@
         </div>
       </div>
 
-      <div class="field" style="margin-bottom:6px;">
+      <div class="field field-last">
         <div class="field-label">
           <span>最长硬性上限</span>
           <span class="muted">Colab 上限 24h</span>
@@ -156,13 +158,18 @@
 
       <div class="rack-divider"></div>
 
-      <div class="toggle-row" style="padding:5px 0;">
-        <div><div class="row-title">桌面通知提示</div><div class="muted">抢卡 / 就绪 / 异常 / 退租</div></div>
-        <button type="button" class="switch" id="sw-notify" role="switch" aria-checked="true" aria-label="桌面通知提示开关"></button>
-      </div>
-      <div class="notify-subrow">
-        <label class="inline-check"><input type="checkbox" id="chk-notify-sound" checked />轻提示音</label>
-        <button type="button" class="btn btn-xs" id="btn-test-notify">测试提示</button>
+      <div class="notify-group">
+        <div class="notify-head">
+          <div>
+            <div class="row-title">桌面通知提示</div>
+            <div class="muted">抢卡 / 就绪 / 异常 / 退租</div>
+          </div>
+          <button type="button" class="switch" id="sw-notify" role="switch" aria-checked="true" aria-label="桌面通知提示开关"></button>
+        </div>
+        <div class="notify-subrow">
+          <label class="inline-check"><input type="checkbox" id="chk-notify-sound" checked />轻提示音</label>
+          <button type="button" class="btn btn-xs" id="btn-test-notify">测试提示</button>
+        </div>
       </div>
 
       <div class="rack-actions">
@@ -173,7 +180,7 @@
         <span>空闲退租倒计时</span>
         <strong id="idle-timer">--:-- / 10:00</strong>
       </div>
-      <div class="rack-foot" style="margin-top:6px;">
+      <div class="rack-foot">
         <span class="muted">管理员会话</span>
         <button type="button" class="link-btn" id="btn-logout">退出登录</button>
       </div>

@@ -15,6 +15,12 @@ import sys
 import time
 import uuid
 
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+
+def _win_no_window_flags():
+    return CREATE_NO_WINDOW if os.name == 'nt' else 0
+
 
 class AllocationError(Exception):
     def __init__(self, message, code=1):
@@ -555,7 +561,7 @@ def run_allocator_subprocess(
     on_status = status_fn or (lambda msg: None)
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     helper_code = (
-        'import json, subprocess, sys\n'
+        'import json, os, subprocess, sys\n'
         'sys.path.insert(0, %r)\n'
         'from colab_cli.common import state as state_obj\n'
         'from core.allocator import grab_with_client, AllocationError\n'
@@ -564,7 +570,7 @@ def run_allocator_subprocess(
         '    print(tag + str(msg), flush=True)\n'
         'def verify_vram(sess):\n'
         '    code = "import subprocess\\nr=subprocess.run([\'nvidia-smi\',\'--query-gpu=name,memory.total\',\'--format=csv,noheader,nounits\'],capture_output=True,text=True)\\nprint(r.stdout.strip() or r.stderr.strip())"\n'
-        '    p = subprocess.run([colab_bin, "--auth", "oauth2", "exec", "--timeout", "45", "-s", sess], input=code, text=True, capture_output=True, timeout=75)\n'
+        '    p = subprocess.run([colab_bin, "--auth", "oauth2", "exec", "--timeout", "45", "-s", sess], input=code, text=True, capture_output=True, timeout=75, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0))\n'
         '    txt = (p.stdout or "") + (p.stderr or "")\n'
         '    if p.returncode != 0: return False, txt.strip()[:200]\n'
         '    for ln in txt.splitlines():\n'
@@ -607,6 +613,7 @@ def run_allocator_subprocess(
         encoding='utf-8',
         errors='replace',
         env=sub_env,
+        creationflags=_win_no_window_flags(),
     )
     import threading
     lines = []
@@ -676,7 +683,7 @@ def run_allocator_subprocess(
             '    pass\n'
         ) % (repo_root, list(result_box.get('baseline') or []), session)
         try:
-            subprocess.run([colab_py, '-u', '-c', sweep_code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, env=sub_env)
+            subprocess.run([colab_py, '-u', '-c', sweep_code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, env=sub_env, creationflags=_win_no_window_flags())
         except Exception:
             pass
         raise AllocationError('allocation cancelled', code=130)

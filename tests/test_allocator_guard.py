@@ -222,6 +222,90 @@ class TestAllocator(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 130)
         self.assertEqual(unassigned, ['ep-leaked'])
 
+    def test_win_no_window_flags(self):
+        from unittest import mock
+
+        with mock.patch.object(allocator.os, 'name', 'nt'):
+            self.assertEqual(allocator._win_no_window_flags(), allocator.CREATE_NO_WINDOW)
+            self.assertEqual(allocator.CREATE_NO_WINDOW, 0x08000000)
+        with mock.patch.object(allocator.os, 'name', 'posix'):
+            self.assertEqual(allocator._win_no_window_flags(), 0)
+
+    def test_run_allocator_subprocess_passes_create_no_window(self):
+        import io
+        from unittest import mock
+
+        popen_calls = []
+
+        class FakeProc:
+            def __init__(self, args, **kw):
+                popen_calls.append((args, kw))
+                self.stdout = io.StringIO('ALLOC_JSON={"endpoint":"ep1"}\n')
+                self.returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        with mock.patch.object(allocator.os, 'name', 'nt'), \
+                mock.patch.object(allocator.subprocess, 'Popen', side_effect=FakeProc):
+            res = allocator.run_allocator_subprocess('fake-py', 'fake-colab', 's1', queue_timeout_s=5)
+        self.assertEqual(res, {'endpoint': 'ep1'})
+        self.assertEqual(len(popen_calls), 1)
+        args, kw = popen_calls[0]
+        self.assertEqual(kw.get('creationflags'), allocator.CREATE_NO_WINDOW)
+        helper_code = args[3]
+        self.assertIn('CREATE_NO_WINDOW', helper_code)
+        self.assertIn('import json, os, subprocess, sys', helper_code)
+
+    def test_run_allocator_subprocess_cancel_sweep_passes_create_no_window(self):
+        import io
+        from unittest import mock
+
+        evt = threading.Event()
+        evt.set()
+        run_calls = []
+
+        class FakeProc:
+            def __init__(self, args, **kw):
+                self.stdout = io.StringIO('ALLOC_BASELINE=[]\n')
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        def fake_run(args, **kw):
+            run_calls.append((args, kw))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(allocator.os, 'name', 'nt'), \
+                mock.patch.object(allocator.subprocess, 'Popen', side_effect=FakeProc), \
+                mock.patch.object(allocator.subprocess, 'run', side_effect=fake_run):
+            with self.assertRaises(allocator.AllocationError) as ctx:
+                allocator.run_allocator_subprocess(
+                    'fake-py', 'fake-colab', 's1', queue_timeout_s=5, cancel_event=evt
+                )
+        self.assertEqual(ctx.exception.code, 130)
+        self.assertEqual(len(run_calls), 1)
+        self.assertEqual(run_calls[0][1].get('creationflags'), allocator.CREATE_NO_WINDOW)
+
 
 class TestWatchdogAndLedger(unittest.TestCase):
     def test_vm_watchdog_triggers(self):
