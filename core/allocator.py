@@ -9,6 +9,7 @@ import datetime as dt
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -22,10 +23,14 @@ def _win_no_window_flags():
     return CREATE_NO_WINDOW if os.name == 'nt' else 0
 
 
+VALID_BACKOFF_PROFILES = ('fast', 'balanced', 'gentle', 'standard')
+
+
 class AllocationError(Exception):
-    def __init__(self, message, code=1):
+    def __init__(self, message, code=1, safe_to_clear_nbh=False):
         super().__init__(message)
         self.code = code
+        self.safe_to_clear_nbh = bool(safe_to_clear_nbh)
 
 
 def find_colab_python(colab_exe=None):
@@ -111,14 +116,29 @@ def _write_nbh_file(nbh_file, session, u):
     os.replace(tmp, nbh_file)
 
 
-def load_or_create_nbh(nbh_file, session):
-    """Return persisted notebook_hash UUID for `session` so retries reuse one stable request ID."""
+def load_or_create_nbh(nbh_file, session, max_age_s=7200.0, clock_fn=time.time):
+    """Return persisted notebook_hash UUID for `session` so retries in the same round reuse one ID.
+
+    Automatically mints a fresh UUID if the previous round ended and sat idle longer than `max_age_s`.
+    """
     if nbh_file and os.path.isfile(nbh_file):
         try:
             with open(nbh_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict) and data.get('session') == session and data.get('nbh'):
-                return uuid.UUID(str(data['nbh']))
+                upd = data.get('updated_at')
+                expired = (
+                    max_age_s is not None
+                    and upd is not None
+                    and (float(clock_fn()) - float(upd)) > float(max_age_s)
+                )
+                if not expired:
+                    u = uuid.UUID(str(data['nbh']))
+                    try:
+                        _write_nbh_file(nbh_file, session, u)
+                    except OSError:
+                        pass
+                    return u
         except (OSError, ValueError, TypeError):
             pass
     u = uuid.uuid4()
@@ -152,27 +172,128 @@ def clear_persisted_nbh(nbh_file_or_dir):
         pass
 
 
-def jitter_delay(attempt, base_schedule=(20.0, 30.0, 45.0), retry_after=None, rng=random.uniform, backoff_profile='standard'):
-    """Decorrelated jitter backoff obeying optional Retry-After header."""
-    if backoff_profile == 'gentle':
-        delay = (45.0 + rng(-10.0, 10.0)) if attempt <= 2 else (120.0 + rng(-30.0, 30.0))
-        if retry_after is not None:
-            try:
-                ra = float(retry_after)
-                if ra > 0:
-                    delay = max(delay, min(300.0, ra + rng(0.0, 3.0)))
-            except (TypeError, ValueError):
-                pass
+def _parse_vram_result(raw):
+    """Normalize structured or legacy verify_vram_fn result into ('ok'|'downgrade'|'inconclusive', info_str).
+
+    NEVER regex-parses free-form error text: only an explicit structured status=='downgrade'
+    (dict or 3-tuple) is classified as a confirmed hardware downgrade eligible for unassign.
+    """
+    if isinstance(raw, dict):
+        status = str(raw.get('status') or '').strip().lower()
+        info = str(raw.get('info') or raw.get('message') or '')
+        if status == 'ok':
+            return 'ok', info
+        if status == 'downgrade':
+            return 'downgrade', info
+        return 'inconclusive', info
+    if isinstance(raw, (tuple, list)):
+        if len(raw) >= 3:
+            ok, info, kind = raw[0], str(raw[1] or ''), str(raw[2] or '').strip().lower()
+            if ok:
+                return 'ok', info
+            if kind == 'downgrade':
+                return 'downgrade', info
+            return 'inconclusive', info
+        if len(raw) == 2:
+            ok, info = raw[0], str(raw[1] or '')
+            return ('ok', info) if ok else ('inconclusive', info)
+    return 'inconclusive', str(raw or '')
+
+
+def parse_retry_after(value, now_ts=None):
+    """Parse HTTP Retry-After header (delta-seconds or RFC 7231 HTTP-date) into non-negative seconds."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return max(0.0, v) if v >= 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        v = float(text)
+        return max(0.0, v) if v >= 0 else None
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        target = parsedate_to_datetime(text)
+        if target is None:
+            return None
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=dt.timezone.utc)
+        now = float(now_ts) if now_ts is not None else time.time()
+        return max(0.0, target.timestamp() - now)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def jitter_delay(
+    attempt,
+    base_schedule=(20.0, 30.0, 45.0),
+    retry_after=None,
+    rng=random.uniform,
+    backoff_profile='standard',
+    is_rate_limited=False,
+    consecutive_503=0,
+    now_ts=None,
+):
+    """Decorrelated jitter backoff honoring full server Retry-After (seconds or HTTP-date) & 503 relaxation."""
+    profile = str(backoff_profile or 'standard').strip().lower()
+    c503 = max(0, int(consecutive_503 or 0))
+    ra = parse_retry_after(retry_after, now_ts=now_ts)
+
+    if profile == 'gentle':
+        if c503 > 10:
+            delay = 210.0 + rng(-30.0, 30.0)
+        elif c503 > 5:
+            delay = 150.0 + rng(-30.0, 30.0)
+        else:
+            delay = (45.0 + rng(-10.0, 10.0)) if attempt <= 2 else (120.0 + rng(-30.0, 30.0))
+        if is_rate_limited:
+            delay = max(delay, 90.0 + rng(0.0, 30.0))
+        if ra is not None and ra > 0:
+            delay = max(delay, ra + rng(0.0, 3.0))
         return max(30.0, delay)
-    if retry_after is not None:
-        try:
-            ra = float(retry_after)
-            if ra > 0:
-                return max(5.0, min(180.0, ra + rng(0.0, 3.0)))
-        except (TypeError, ValueError):
-            pass
-    base = base_schedule[min(max(0, attempt - 1), len(base_schedule) - 1)]
-    return max(5.0, base + rng(-4.0, 6.0))
+
+    if profile == 'fast':
+        if is_rate_limited:
+            delay = 60.0 + rng(0.0, 30.0)
+        elif c503 > 20:
+            delay = 37.5 + rng(-7.5, 7.5)
+        elif c503 > 10:
+            delay = 22.5 + rng(-7.5, 7.5)
+        else:
+            delay = 11.5 + rng(-3.5, 3.5)
+        if ra is not None and ra > 0:
+            delay = max(delay, ra + rng(0.0, 3.0))
+        return max(60.0 if is_rate_limited else 6.0, delay)
+
+    if profile == 'balanced':
+        if is_rate_limited:
+            delay = 60.0 + rng(0.0, 30.0)
+        elif c503 > 15:
+            delay = 75.0 + rng(-15.0, 15.0)
+        elif c503 > 6:
+            delay = 47.5 + rng(-12.5, 12.5)
+        else:
+            delay = 27.5 + rng(-7.5, 7.5)
+        if ra is not None and ra > 0:
+            delay = max(delay, ra + rng(0.0, 3.0))
+        return max(60.0 if is_rate_limited else 15.0, delay)
+
+    if c503 > 10:
+        delay = 105.0 + rng(-15.0, 15.0)
+    elif c503 > 4:
+        delay = 75.0 + rng(-15.0, 15.0)
+    else:
+        base = base_schedule[min(max(0, attempt - 1), len(base_schedule) - 1)]
+        delay = max(5.0, base + rng(-4.0, 6.0))
+    if is_rate_limited:
+        delay = max(delay, 60.0 + rng(0.0, 20.0))
+    if ra is not None and ra > 0:
+        delay = max(delay, ra + rng(0.0, 3.0))
+    return max(5.0, delay)
 
 
 def _extract_retry_after(exc):
@@ -181,6 +302,30 @@ def _extract_retry_after(exc):
     if not headers:
         return None
     return headers.get('Retry-After') or headers.get('retry-after')
+
+
+def _extract_error_snippet(exc, max_len=140):
+    """Extract a concise, secret-redacted error body snippet for 503/429 diagnostics."""
+    import html as _html
+
+    raw = getattr(exc, 'response_body', None)
+    if not raw:
+        resp = getattr(exc, 'response', None)
+        raw = getattr(resp, 'text', None) if resp is not None else None
+    text = str(raw or '').strip()
+    if text.startswith(")]}'"):
+        text = text.split('\n', 1)[-1].strip()
+    if not text:
+        return ''
+    if text.lstrip().lower().startswith(('<!doctype', '<html')):
+        text = re.sub(r'(?is)<(script|style)\b[^>]*>.*?</\1>', ' ', text)
+        text = re.sub(r'(?s)<[^>]+>', ' ', text)
+        text = _html.unescape(text)
+    text = ' '.join(text.split())
+    text = re.sub(r'(?i)(bearer\s+|token["\'=:\s]+)[A-Za-z0-9._~+/=-]{8,}', r'\1<REDACTED>', text)
+    if len(text) > max_len:
+        text = text[:max_len - 1] + '…'
+    return text
 
 
 def grab_with_client(
@@ -301,81 +446,125 @@ def grab_with_client(
     start_t = clock_fn()
     deadline = start_t + (0.0 if no_wait else max(0.0, float(queue_timeout_s)))
     attempt = 0
+    consecutive_503 = 0
     nbh = load_or_create_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
     nbh_history = []
-    recovered_ep = None
+    last_timeout_err = None
 
     def _cancelled():
         return cancel_event is not None and cancel_event.is_set()
 
-    def _sweep_leaked():
+    def _sleep(delay):
+        if cancel_event is not None and sleep_fn is time.sleep:
+            cancel_event.wait(max(0.0, float(delay)))
+        else:
+            sleep_fn(delay)
+
+    def _past_deadline(extra_s=0.0):
+        return bool(no_wait or (clock_fn() + float(extra_s)) >= deadline)
+
+    def _inspect_after_cancel():
+        """Read-only post-cancel cloud check. NEVER calls unassign() on any cloud GPU."""
         try:
-            cur_eps = {a.endpoint for a in state_obj.client.list_assignments()}
-            leaked = cur_eps - baseline_endpoints
-            if recovered_ep:
-                leaked.add(recovered_ep)
-            if leaked:
-                _safe_unassign(state_obj.client, leaked, log)
+            cur_list = state_obj.client.list_assignments()
+            new_eps = [a for a in cur_list if a.endpoint not in baseline_endpoints]
+            for a in new_eps:
+                if _acc_value(a) == gpu:
+                    log('allocator: cancel preserved cloud %s (%s) without unassigning' % (gpu, a.endpoint))
+            return len(new_eps) == 0
         except Exception as exc:
-            log('allocator warn: leak sweep failed: %r' % exc)
+            log('allocator warn: post-cancel cloud check failed: %r' % exc)
+            return False
 
     try:
         while True:
             if _cancelled():
-                _sweep_leaked()
-                raise AllocationError('allocation cancelled', code=130)
+                safe_clear = _inspect_after_cancel()
+                raise AllocationError('allocation cancelled', code=130, safe_to_clear_nbh=safe_clear)
+            if attempt > 0 and _past_deadline():
+                raise last_timeout_err or AllocationError(
+                    'allocation deadline reached after %ds' % int(max(0.0, clock_fn() - start_t)),
+                    code=7,
+                )
             attempt += 1
+            res = None
             if attempt >= 2:
                 try:
                     ls2, ca2 = state_obj.sync_sessions()
-                    if session in ls2:
-                        ex2 = ls2[session]
-                        live2 = {x.endpoint: x for x in ca2}.get(getattr(ex2, 'endpoint', ''))
-                        if _acc_value(live2 or ex2) == gpu:
-                            log('allocator: pre-retry check adopted live %s session [%s]' % (gpu, session))
-                            return {
-                                'ok': True,
-                                'adopted': True,
-                                'endpoint': getattr(ex2, 'endpoint', ''),
-                                'balance': balance,
-                                'vram_info': gpu,
-                                'attempts': attempt - 1,
-                                'nbh_history': nbh_history,
-                            }
-                    for a in ca2:
-                        if _acc_value(a) == gpu:
-                            raise AllocationError(
-                                'account already has an active %s instance (%s); skipping duplicate assign' % (gpu, getattr(a, 'endpoint', '?')),
-                                code=4,
-                            )
-                except AllocationError:
-                    raise
                 except Exception as exc:
-                    log('allocator warn: pre-retry sync skipped (%r)' % exc)
-            nbh_history.append(str(nbh))
-            res = None
-            on_status('requesting %s (attempt #%d, waited %ds)' % (gpu, attempt, int(clock_fn() - start_t)))
-            try:
-                res = state_obj.client.assign(
-                    nbh,
-                    variant=variant_enum.GPU,
-                    accelerator=target_acc,
-                    shape=shape,
-                )
-            except exc_too_many:
-                cur_list = state_obj.client.list_assignments()
-                new_eps = [a for a in cur_list if a.endpoint not in baseline_endpoints]
-                if new_eps:
-                    picked = new_eps[0]
-                    if _acc_value(picked) == gpu:
-                        res = picked
-                        recovered_ep = picked.endpoint
-                        log('allocator: recovered %s endpoint %s after 412 race' % (gpu, picked.endpoint))
+                    # Fail-closed: NEVER blindly call assign() when cloud state cannot be confirmed.
+                    delay = jitter_delay(
+                        attempt, rng=rng, backoff_profile=backoff_profile,
+                        consecutive_503=consecutive_503, now_ts=clock_fn(),
+                    )
+                    err_obj = AllocationError('pre-retry cloud sync failed: %s' % exc, code=8)
+                    if _past_deadline(delay):
+                        raise err_obj
+                    last_timeout_err = err_obj
+                    on_status('cloud sync check failed, keeping request id %s, retry in %.0fs' % (nbh.hex[:8], delay))
+                    log('allocator warn: pre-retry sync failed (%r), skipping assign and retrying in %.0fs' % (exc, delay))
+                    _sleep(delay)
+                    continue
+                if session in ls2:
+                    ex2 = ls2[session]
+                    live2 = {x.endpoint: x for x in ca2}.get(getattr(ex2, 'endpoint', ''))
+                    if _acc_value(live2 or ex2) == gpu:
+                        log('allocator: pre-retry check adopted live %s session [%s]' % (gpu, session))
+                        return {
+                            'ok': True,
+                            'adopted': True,
+                            'endpoint': getattr(ex2, 'endpoint', ''),
+                            'balance': balance,
+                            'vram_info': gpu,
+                            'attempts': attempt - 1,
+                            'nbh_history': nbh_history,
+                        }
+                cloud_gpus = [a for a in ca2 if _acc_value(a) == gpu]
+                if cloud_gpus:
+                    # Prove server-side ownership via GET /tun/m/assign?nbh=<OUR_NBH>.
+                    # NEVER blindly hijack an external/web-created G4!
+                    owned_res = None
+                    get_assign_fn = getattr(state_obj.client, '_get_assignment', None)
+                    if callable(get_assign_fn):
+                        try:
+                            chk = get_assign_fn(
+                                nbh,
+                                variant=variant_enum.GPU,
+                                accelerator=target_acc,
+                                shape=shape,
+                            )
+                            chk_ep = getattr(chk, 'endpoint', None)
+                            if chk_ep and any(a.endpoint == chk_ep for a in cloud_gpus):
+                                owned_res = chk
+                        except Exception as chk_exc:
+                            log('allocator warn: nbh ownership check failed (%r), treating cloud %s as external' % (chk_exc, gpu))
+                    if owned_res is not None:
+                        res = owned_res
+                        nbh_history.append(str(nbh))
+                        log('allocator: server confirmed nbh=%s owns %s endpoint %s, recovering cleanly' % (nbh.hex[:8], gpu, owned_res.endpoint))
                     else:
-                        log('allocator: 412 race returned %s, unassigning immediately' % _acc_value(picked))
-                        _safe_unassign(state_obj.client, {picked.endpoint}, log)
-                        nbh = rotate_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
-                else:
+                        raise AllocationError(
+                            'account already has an active %s instance (%s); skipping duplicate assign' % (gpu, getattr(cloud_gpus[0], 'endpoint', '?')),
+                            code=4,
+                        )
+                if res is None and _past_deadline():
+                    raise last_timeout_err or AllocationError(
+                        'allocation deadline reached after %ds' % int(max(0.0, clock_fn() - start_t)),
+                        code=7,
+                    )
+            if res is None:
+                nbh_history.append(str(nbh))
+                on_status('requesting %s (attempt #%d, waited %ds)' % (gpu, attempt, int(clock_fn() - start_t)))
+                try:
+                    res = state_obj.client.assign(
+                        nbh,
+                        variant=variant_enum.GPU,
+                        accelerator=target_acc,
+                        shape=shape,
+                    )
+                except exc_too_many:
+                    consecutive_503 = 0
+                    cur_list = state_obj.client.list_assignments()
                     blocking = [
                         a for a in cur_list
                         if getattr(getattr(a, 'variant', None), 'name', '') != 'DEFAULT'
@@ -386,39 +575,88 @@ def grab_with_client(
                             'account already has active GPU/TPU quota occupied (HTTP 412): %s' % desc,
                             code=4,
                         )
-                    if no_wait or clock_fn() >= deadline:
-                        raise AllocationError('no %s free (HTTP 412 stockout) after %ds' % (gpu, int(clock_fn() - start_t)), code=5)
-                    delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile)
-                    on_status('%s temporarily out of stock, keeping id %s, retrying in %.0fs (attempt #%d)' % (gpu, nbh.hex[:8], delay, attempt))
-                    log('allocator: %s 412 stockout, preserving nbh=%s, retry in %.0fs' % (gpu, nbh.hex[:8], delay))
-                    sleep_fn(delay)
+                    # Keep identical nbh within the same grab round for GET /tun/m/assign idempotency
+                    delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile, now_ts=clock_fn())
+                    err_obj = AllocationError('no %s free (HTTP 412 stockout) after %ds' % (gpu, int(clock_fn() - start_t)), code=5, safe_to_clear_nbh=True)
+                    if _past_deadline(delay):
+                        raise err_obj
+                    last_timeout_err = err_obj
+                    on_status('%s temporarily out of stock, keeping request id %s, retrying in %.0fs (attempt #%d)' % (gpu, nbh.hex[:8], delay, attempt))
+                    log('allocator: %s 412 stockout (0 cloud leaks), preserving nbh=%s, retry in %.0fs' % (gpu, nbh.hex[:8], delay))
+                    _sleep(delay)
                     continue
-            except exc_request as exc:
-                code = status_code_fn(exc) if status_code_fn else getattr(exc, 'status_code', None)
-                if code == 400:
-                    raise AllocationError('no entitlement or quota for %s (HTTP 400)' % gpu, code=6)
-                if code in (429, 500, 502, 503, 504):
-                    if no_wait or clock_fn() >= deadline:
-                        raise AllocationError('Colab returned HTTP %s until timeout' % code, code=7)
-                    # KEEP identical nbh across uncertain 429/5xx to prevent zombie double allocation!
-                    delay = jitter_delay(attempt, retry_after=_extract_retry_after(exc), rng=rng, backoff_profile=backoff_profile)
-                    on_status('Colab HTTP %s, keeping request id %s, retry in %.0fs' % (code, nbh.hex[:8], delay))
-                    log('allocator: HTTP %s, preserving nbh=%s, retry in %.0fs' % (code, nbh.hex[:8], delay))
-                    sleep_fn(delay)
+                except exc_request as exc:
+                    code = status_code_fn(exc) if status_code_fn else getattr(exc, 'status_code', None)
+                    if code == 400:
+                        raise AllocationError('no entitlement or quota for %s (HTTP 400)' % gpu, code=6, safe_to_clear_nbh=True)
+                    if code in (429, 500, 502, 503, 504):
+                        snippet = _extract_error_snippet(exc)
+                        note = (' | ' + snippet) if snippet else ''
+                        is_rl = (code == 429)
+                        if is_rl:
+                            consecutive_503 = 0
+                        else:
+                            consecutive_503 += 1
+                        delay = jitter_delay(
+                            attempt,
+                            retry_after=_extract_retry_after(exc),
+                            rng=rng,
+                            backoff_profile=backoff_profile,
+                            is_rate_limited=is_rl,
+                            consecutive_503=(0 if is_rl else consecutive_503),
+                            now_ts=clock_fn(),
+                        )
+                        if _past_deadline(delay):
+                            safe_clear_429 = False
+                            if is_rl:
+                                try:
+                                    cur_list = state_obj.client.list_assignments()
+                                    safe_clear_429 = not any(a.endpoint not in baseline_endpoints for a in cur_list)
+                                except Exception:
+                                    safe_clear_429 = False
+                            raise AllocationError(
+                                'Colab returned HTTP %s until timeout%s' % (code, note),
+                                code=7,
+                                # Treat 500/502/503/504 as uncertain POSTs (matching colab_cli): keep nbh for GET reconciliation
+                                safe_to_clear_nbh=safe_clear_429,
+                            )
+                        if nbh_file:
+                            try:
+                                _write_nbh_file(nbh_file, session, nbh)
+                            except OSError:
+                                pass
+                        last_timeout_err = AllocationError(
+                            'Colab returned HTTP %s until timeout%s' % (code, note),
+                            code=7,
+                            safe_to_clear_nbh=False,
+                        )
+                        on_status('Colab HTTP %s%s, keeping request id %s, retry in %.0fs' % (code, ' (rate limit)' if is_rl else '', nbh.hex[:8], delay))
+                        log('allocator: HTTP %s%s, preserving nbh=%s, retry in %.0fs%s' % (code, ' rate-limited' if is_rl else '', nbh.hex[:8], delay, note))
+                        _sleep(delay)
+                        continue
+                    else:
+                        raise
+                except (exc_timeout, exc_conn) as exc:
+                    consecutive_503 = 0
+                    delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile, now_ts=clock_fn())
+                    err_obj = AllocationError('allocation network error after timeout: %s' % exc, code=8)
+                    if _past_deadline(delay):
+                        raise err_obj
+                    # KEEP identical nbh across timeout/drop so server can return silently created VM!
+                    if nbh_file:
+                        try:
+                            _write_nbh_file(nbh_file, session, nbh)
+                        except OSError:
+                            pass
+                    last_timeout_err = err_obj
+                    on_status('network timeout, keeping request id %s, retry in %.0fs' % (nbh.hex[:8], delay))
+                    log('allocator: timeout (%r), preserving nbh=%s, retry in %.0fs' % (exc, nbh.hex[:8], delay))
+                    _sleep(delay)
                     continue
-                raise
-            except (exc_timeout, exc_conn) as exc:
-                if no_wait or clock_fn() >= deadline:
-                    raise AllocationError('allocation network error after timeout: %s' % exc, code=8)
-                # KEEP identical nbh across timeout/drop so server can return silently created VM!
-                delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile)
-                on_status('network timeout, keeping request id %s, retry in %.0fs' % (nbh.hex[:8], delay))
-                log('allocator: timeout (%r), preserving nbh=%s, retry in %.0fs' % (exc, nbh.hex[:8], delay))
-                sleep_fn(delay)
-                continue
 
             if res is None:
                 continue
+            consecutive_503 = 0
 
             assigned_ep = res.endpoint
             assigned_acc = _acc_value(res)
@@ -435,9 +673,12 @@ def grab_with_client(
                 log('allocator: downgrade detected (%s != %s), unassigning %s immediately' % (assigned_acc, gpu, assigned_ep))
                 _safe_unassign(state_obj.client, {assigned_ep}, log)
                 nbh = rotate_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
-                if no_wait or clock_fn() >= deadline:
-                    raise AllocationError('received downgraded GPU %s instead of %s' % (assigned_acc, gpu), code=9)
-                sleep_fn(jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile))
+                delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile, now_ts=clock_fn())
+                err_obj = AllocationError('received downgraded GPU %s instead of %s' % (assigned_acc, gpu), code=9)
+                if _past_deadline(delay):
+                    raise err_obj
+                last_timeout_err = err_obj
+                _sleep(delay)
                 continue
 
             # Persist SessionState matching google-colab-cli schema
@@ -467,22 +708,35 @@ def grab_with_client(
             )
             state_obj.store.add(sess_state)
 
-            # Live nvidia-smi verification (2-second downgrade / fault catch)
+            # Live nvidia-smi verification (structured verdict; NEVER regex-parse error text!)
             vram_info = gpu
             if verify_vram_fn is not None:
-                ok_hw, vram_info = verify_vram_fn(session)
-                if not ok_hw:
-                    log('allocator: hardware check failed (%s), unassigning %s' % (vram_info, assigned_ep))
+                vram_status, vram_info = _parse_vram_result(verify_vram_fn(session))
+                if vram_status == 'downgrade':
+                    log('allocator: confirmed VRAM downgrade (%s), unassigning %s immediately' % (vram_info, assigned_ep))
                     _safe_unassign(state_obj.client, {assigned_ep}, log)
                     try:
                         state_obj.store.remove(session)
                     except Exception:
                         pass
                     nbh = rotate_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
-                    if no_wait or clock_fn() >= deadline:
-                        raise AllocationError('GPU hardware verification failed: %s' % vram_info, code=10)
-                    sleep_fn(jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile))
+                    delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile, now_ts=clock_fn())
+                    err_obj = AllocationError('GPU hardware verification failed (downgrade): %s' % vram_info, code=10)
+                    if _past_deadline(delay):
+                        raise err_obj
+                    last_timeout_err = err_obj
+                    _sleep(delay)
                     continue
+                if vram_status != 'ok':
+                    log('allocator: hardware check inconclusive (%s), preserving cloud %s (%s) without unassigning' % (vram_info, gpu, assigned_ep))
+                    try:
+                        state_obj.store.remove(session)
+                    except Exception:
+                        pass
+                    raise AllocationError(
+                        'G4 显存验真超时/通信异常（已保留云端 G4 %s 未释放，请在顶部横幅一键接管）：%s' % (assigned_ep, vram_info),
+                        code=10,
+                    )
 
             log('allocator: %s ready (%s, endpoint=%s)' % (gpu, vram_info, assigned_ep))
             return {
@@ -495,7 +749,7 @@ def grab_with_client(
                 'nbh_history': nbh_history,
             }
     except KeyboardInterrupt:
-        _sweep_leaked()
+        _inspect_after_cancel()
         raise AllocationError('allocation interrupted', code=130)
 
 
@@ -523,6 +777,11 @@ def allocate_via_cli_fallback(
     while True:
         if cancel_event is not None and cancel_event.is_set():
             raise AllocationError('allocation cancelled', code=130)
+        if attempt > 0 and (no_wait or clock_fn() >= deadline):
+            raise AllocationError(
+                'no %s GPU from Colab (none free, or plan has no compute units for it): %s' % (gpu, last_out[-200:]),
+                code=5,
+            )
         attempt += 1
         on_status('allocating %s GPU (attempt #%d)' % (gpu, attempt))
         rc, out = colab_runner(['new', '-s', session, '--gpu', gpu], 300)
@@ -532,12 +791,12 @@ def allocate_via_cli_fallback(
         log('allocation attempt %d failed: %s' % (attempt, last_out[-300:]))
         if '400' in last_out or 'entitlement' in last_out.lower():
             raise AllocationError('no entitlement for %s: %s' % (gpu, last_out[-200:]), code=6)
-        if no_wait or (max_attempts_override is not None and attempt >= max_attempts_override) or clock_fn() >= deadline:
+        delay = jitter_delay(attempt, backoff_profile=backoff_profile, now_ts=clock_fn())
+        if no_wait or (max_attempts_override is not None and attempt >= max_attempts_override) or (clock_fn() + delay) >= deadline:
             raise AllocationError(
                 'no %s GPU from Colab (none free, or plan has no compute units for it): %s' % (gpu, last_out[-200:]),
                 code=5,
             )
-        delay = jitter_delay(attempt, backoff_profile=backoff_profile)
         on_status('%s temporarily unavailable, retrying in %.0fs' % (gpu, delay))
         sleep_fn(delay)
 
@@ -561,7 +820,7 @@ def run_allocator_subprocess(
     on_status = status_fn or (lambda msg: None)
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     helper_code = (
-        'import json, os, subprocess, sys\n'
+        'import json, os, subprocess, sys, time\n'
         'sys.path.insert(0, %r)\n'
         'from colab_cli.common import state as state_obj\n'
         'from core.allocator import grab_with_client, AllocationError\n'
@@ -569,28 +828,38 @@ def run_allocator_subprocess(
         'def _emit(tag, msg):\n'
         '    print(tag + str(msg), flush=True)\n'
         'def verify_vram(sess):\n'
-        '    code = "import subprocess\\nr=subprocess.run([\'nvidia-smi\',\'--query-gpu=name,memory.total\',\'--format=csv,noheader,nounits\'],capture_output=True,text=True)\\nprint(r.stdout.strip() or r.stderr.strip())"\n'
-        '    p = subprocess.run([colab_bin, "--auth", "oauth2", "exec", "--timeout", "45", "-s", sess], input=code, text=True, capture_output=True, timeout=75, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0))\n'
-        '    txt = (p.stdout or "") + (p.stderr or "")\n'
-        '    if p.returncode != 0: return False, txt.strip()[:200]\n'
-        '    for ln in txt.splitlines():\n'
-        '        if "," in ln:\n'
-        '            parts = [x.strip() for x in ln.split(",")]\n'
-        '            try:\n'
-        '                mib = int(float(parts[-1]))\n'
-        '                return (mib >= 85000, f"{parts[0]} ({mib} MiB)")\n'
-        '            except ValueError: pass\n'
-        '    return False, txt.strip()[:200]\n'
+        '    code = "import json, subprocess\\nr=subprocess.run([\'nvidia-smi\',\'--query-gpu=name,memory.total\',\'--format=csv,noheader,nounits\'],capture_output=True,text=True)\\nif r.returncode==0:\\n    for ln in r.stdout.splitlines():\\n        if \',\' in ln:\\n            p=[x.strip() for x in ln.split(\',\')]\\n            try:\\n                mib=int(float(p[-1]))\\n                print(\'VRAM_JSON=\' + json.dumps({\'name\': p[0], \'mib\': mib}))\\n                break\\n            except ValueError: pass\\nelse:\\n    print(r.stderr.strip() or r.stdout.strip())"\n'
+        '    last_err = "nvidia-smi no output"\n'
+        '    for _try in range(2):\n'
+        '        try:\n'
+        '            p = subprocess.run([colab_bin, "--auth", "oauth2", "exec", "--timeout", "45", "-s", sess], input=code, text=True, capture_output=True, timeout=75, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0))\n'
+        '        except subprocess.TimeoutExpired:\n'
+        '            last_err = "colab exec timeout"\n'
+        '            if _try == 0: time.sleep(4)\n'
+        '            continue\n'
+        '        txt = (p.stdout or "") + (p.stderr or "")\n'
+        '        if p.returncode == 0:\n'
+        '            for ln in txt.splitlines():\n'
+        '                if ln.startswith("VRAM_JSON="):\n'
+        '                    try:\n'
+        '                        obj = json.loads(ln[10:])\n'
+        '                        mib = int(obj["mib"])\n'
+        '                        info = f"{obj.get(\'name\', \'GPU\')} ({mib} MiB)"\n'
+        '                        return {"status": ("ok" if mib >= 85000 else "downgrade"), "info": info, "mib": mib}\n'
+        '                    except Exception: pass\n'
+        '        last_err = (txt.strip() or f"exec rc={p.returncode}")[:200]\n'
+        '        if _try == 0: time.sleep(4)\n'
+        '    return {"status": "inconclusive", "info": last_err}\n'
         'try:\n'
         '    _bl = [a.endpoint for a in state_obj.client.list_assignments()]\n'
         '    print("ALLOC_BASELINE=" + json.dumps(_bl), flush=True)\n'
         'except Exception:\n'
-        '    print("ALLOC_BASELINE=[]", flush=True)\n'
+        '    pass\n'
         'try:\n'
         '    res = grab_with_client(session=%r, state_obj=state_obj, gpu=%r, min_balance=%r, queue_timeout_s=%r, no_wait=%r, verify_vram_fn=verify_vram, backoff_profile=%r, nbh_file=%r, log_fn=lambda m: _emit("ALLOC_LOG=", m), status_fn=lambda m: _emit("ALLOC_STATUS=", m))\n'
         '    print("ALLOC_JSON=" + json.dumps(res), flush=True)\n'
         'except AllocationError as e:\n'
-        '    print("ALLOC_ERR=" + json.dumps({"message": str(e), "code": e.code}), flush=True)\n'
+        '    print("ALLOC_ERR=" + json.dumps({"message": str(e), "code": e.code, "safe_to_clear_nbh": bool(getattr(e, "safe_to_clear_nbh", False))}), flush=True)\n'
         '    sys.exit(e.code)\n'
         'except Exception as e:\n'
         '    import traceback; traceback.print_exc()\n'
@@ -617,7 +886,7 @@ def run_allocator_subprocess(
     )
     import threading
     lines = []
-    result_box = {'baseline': []}
+    result_box = {'baseline': None}
 
     def _reader():
         try:
@@ -662,34 +931,324 @@ def run_allocator_subprocess(
     if proc.stdout:
         proc.stdout.close()
     if cancelled:
-        sweep_code = (
+        # Read-only post-cancel inspection: NEVER call client.unassign() on cancel so
+        # pre-existing or newly web-grabbed cloud G4s can NEVER be destroyed.
+        had_baseline = result_box.get('baseline') is not None
+        known_baseline = list(result_box.get('baseline') or [])
+        inspect_code = (
             'import json, sys\n'
             'sys.path.insert(0, %r)\n'
             'from colab_cli.common import state as state_obj\n'
+            'from core.allocator import _acc_value\n'
+            'had_baseline = %r\n'
             'baseline = set(%r)\n'
             'try:\n'
-            '    for a in state_obj.client.list_assignments():\n'
-            '        if a.endpoint not in baseline:\n'
-            '            try:\n'
-            '                state_obj.client.unassign(a.endpoint)\n'
-            '                print("SWEPT=" + a.endpoint, flush=True)\n'
-            '            except Exception:\n'
-            '                pass\n'
+            '    cur = list(state_obj.client.list_assignments())\n'
+            '    found = [{"endpoint": getattr(a, "endpoint", ""), "accelerator": _acc_value(a)} for a in cur]\n'
+            '    print("CANCEL_CLOUD=" + json.dumps(found), flush=True)\n'
+            '    new_eps = [x for x in found if (not had_baseline) or (x["endpoint"] not in baseline)]\n'
             '    try:\n'
             '        state_obj.store.remove(%r)\n'
             '    except Exception:\n'
             '        pass\n'
+            '    if not new_eps:\n'
+            '        print("INSPECT_CLEAN=1", flush=True)\n'
+            '    else:\n'
+            '        print("INSPECT_PRESERVED=" + json.dumps(new_eps), flush=True)\n'
             'except Exception:\n'
             '    pass\n'
-        ) % (repo_root, list(result_box.get('baseline') or []), session)
+        ) % (repo_root, had_baseline, known_baseline, session)
+        safe_clear = False
         try:
-            subprocess.run([colab_py, '-u', '-c', sweep_code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, env=sub_env, creationflags=_win_no_window_flags())
+            sp = subprocess.run([colab_py, '-u', '-c', inspect_code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, env=sub_env, creationflags=_win_no_window_flags())
+            inspect_out = (sp.stdout or b'').decode('utf-8', 'replace') if isinstance(sp.stdout, bytes) else str(sp.stdout or '')
+            safe_clear = ('INSPECT_CLEAN=1' in inspect_out)
+            for ln in inspect_out.splitlines():
+                if ln.startswith('INSPECT_PRESERVED='):
+                    log('allocator: cancel preserved cloud instances (not unassigned): %s' % ln[18:][:160])
         except Exception:
-            pass
-        raise AllocationError('allocation cancelled', code=130)
+            safe_clear = False
+        raise AllocationError('allocation cancelled', code=130, safe_to_clear_nbh=safe_clear)
     if 'ok' in result_box:
         return result_box['ok']
     if 'err' in result_box:
         err = result_box['err']
-        raise AllocationError(err.get('message', 'allocation failed'), code=err.get('code', 1))
+        raise AllocationError(
+            err.get('message', 'allocation failed'),
+            code=err.get('code', 1),
+            safe_to_clear_nbh=bool(err.get('safe_to_clear_nbh', False)),
+        )
     raise AllocationError('allocator exited (%s): %s' % (proc.returncode, '\n'.join(lines)[-400:]), code=proc.returncode or 1)
+
+
+def adopt_external_assignment(
+    session,
+    state_obj,
+    endpoint='',
+    gpu='G4',
+    verify_vram_fn=None,
+    nbh_file=None,
+    log_fn=None,
+    session_state_cls=None,
+):
+    """Bind an existing unmanaged cloud G4 assignment (e.g. from Colab Web UI) to local CLI `session`.
+
+    NEVER unassigns the user's cloud runtime on failure; only adds/removes the local SessionStore alias.
+    """
+    log = log_fn or (lambda msg: None)
+    gpu = str(gpu or 'G4').upper()
+    endpoint = str(endpoint or '').strip()
+
+    if session_state_cls is None:
+        from colab_cli.state import SessionState as _SessState
+        session_state_cls = _SessState
+
+    local_sessions, assignments = state_obj.sync_sessions()
+    if not assignments:
+        raise AllocationError('云端未检测到活跃的 Colab 实例（可能已释放）', code=11)
+
+    target = None
+    if endpoint:
+        for a in assignments:
+            if getattr(a, 'endpoint', '') == endpoint:
+                target = a
+                break
+        if target is None:
+            raise AllocationError('未在云端找到指定实例 %s（可能已释放）' % endpoint, code=11)
+    else:
+        bound_eps = {getattr(s, 'endpoint', '') for n, s in local_sessions.items() if n != session}
+        for a in assignments:
+            if _acc_value(a) == gpu and getattr(a, 'endpoint', '') not in bound_eps:
+                target = a
+                break
+        if target is None:
+            for a in assignments:
+                if _acc_value(a) == gpu:
+                    target = a
+                    break
+        if target is None:
+            raise AllocationError('云端未检测到可接管的活跃 %s 实例' % gpu, code=11)
+
+    actual_acc = _acc_value(target)
+    if actual_acc != gpu:
+        raise AllocationError('只能接管 %s 显卡实例，当前所选实例为 %s' % (gpu, actual_acc or 'UNKNOWN'), code=3)
+
+    rpi = getattr(target, 'runtime_proxy_info', None)
+    token = rpi.token if rpi is not None else getattr(target, 'runtime_proxy_token', '')
+    url = rpi.url if rpi is not None else getattr(target, 'url', '')
+    if rpi is not None and hasattr(rpi, 'expires_at'):
+        exp_at = rpi.expires_at()
+    else:
+        exp_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
+    if getattr(exp_at, 'tzinfo', None) is None:
+        exp_at = exp_at.replace(tzinfo=dt.timezone.utc)
+
+    raw_var = getattr(target, 'variant', None)
+    variant_str = getattr(raw_var, 'name', None) or (raw_var.value if hasattr(raw_var, 'value') else str(raw_var or 'GPU'))
+    if str(variant_str).isdigit():
+        variant_str = 'GPU'
+    raw_shape = getattr(target, 'machine_shape', None)
+    shape_str = getattr(raw_shape, 'name', None) or str(raw_shape or 'STANDARD')
+    if str(shape_str).upper() not in ('STANDARD', 'HIGH_RAM'):
+        shape_str = 'HIGH_RAM' if str(shape_str) == '1' else 'STANDARD'
+
+    sess_state = session_state_cls(
+        name=session,
+        token=token,
+        url=url,
+        endpoint=target.endpoint,
+        token_expires_at=exp_at,
+        variant=str(variant_str).upper(),
+        accelerator=actual_acc,
+        machine_shape=str(shape_str).upper(),
+    )
+    state_obj.store.add(sess_state)
+
+    vram_info = actual_acc
+    if verify_vram_fn is not None:
+        vstatus, vram_info = _parse_vram_result(verify_vram_fn(session))
+        if vstatus != 'ok':
+            try:
+                state_obj.store.remove(session)
+            except Exception:
+                pass
+            raise AllocationError('接管实例显存验真失败（未释放你的云端实例）：%s' % vram_info, code=10)
+
+    clear_persisted_nbh(nbh_file)
+    log('allocator: adopted external %s assignment %s (%s) as session [%s]' % (gpu, target.endpoint, vram_info, session))
+    return {
+        'ok': True,
+        'adopted': True,
+        'adopted_external': True,
+        'endpoint': target.endpoint,
+        'accelerator': actual_acc,
+        'machine_shape': str(shape_str).upper(),
+        'vram_info': vram_info,
+    }
+
+
+def run_adopt_subprocess(
+    colab_py,
+    session,
+    endpoint='',
+    gpu='G4',
+    colab_exe=None,
+    nbh_file=None,
+    log_fn=None,
+):
+    """Run adopt_external_assignment inside google-colab-cli's Python interpreter."""
+    log = log_fn or (lambda msg: None)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    helper_code = (
+        'import json, os, subprocess, sys, time\n'
+        'sys.path.insert(0, %r)\n'
+        'from colab_cli.common import state as state_obj\n'
+        'from core.allocator import adopt_external_assignment, AllocationError\n'
+        'colab_bin = %r\n'
+        'def _emit(tag, msg):\n'
+        '    print(tag + str(msg), flush=True)\n'
+        'def verify_vram(sess):\n'
+        '    code = "import json, subprocess\\nr=subprocess.run([\'nvidia-smi\',\'--query-gpu=name,memory.total\',\'--format=csv,noheader,nounits\'],capture_output=True,text=True)\\nif r.returncode==0:\\n    for ln in r.stdout.splitlines():\\n        if \',\' in ln:\\n            p=[x.strip() for x in ln.split(\',\')]\\n            try:\\n                mib=int(float(p[-1]))\\n                print(\'VRAM_JSON=\' + json.dumps({\'name\': p[0], \'mib\': mib}))\\n                break\\n            except ValueError: pass\\nelse:\\n    print(r.stderr.strip() or r.stdout.strip())"\n'
+        '    last_err = "nvidia-smi no output"\n'
+        '    for _try in range(2):\n'
+        '        try:\n'
+        '            p = subprocess.run([colab_bin, "--auth", "oauth2", "exec", "--timeout", "45", "-s", sess], input=code, text=True, capture_output=True, timeout=75, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0))\n'
+        '        except subprocess.TimeoutExpired:\n'
+        '            last_err = "colab exec timeout"\n'
+        '            if _try == 0: time.sleep(4)\n'
+        '            continue\n'
+        '        txt = (p.stdout or "") + (p.stderr or "")\n'
+        '        if p.returncode == 0:\n'
+        '            for ln in txt.splitlines():\n'
+        '                if ln.startswith("VRAM_JSON="):\n'
+        '                    try:\n'
+        '                        obj = json.loads(ln[10:])\n'
+        '                        mib = int(obj["mib"])\n'
+        '                        info = f"{obj.get(\'name\', \'GPU\')} ({mib} MiB)"\n'
+        '                        return {"status": ("ok" if mib >= 85000 else "downgrade"), "info": info, "mib": mib}\n'
+        '                    except Exception: pass\n'
+        '        last_err = (txt.strip() or f"exec rc={p.returncode}")[:200]\n'
+        '        if _try == 0: time.sleep(4)\n'
+        '    return {"status": "inconclusive", "info": last_err}\n'
+        'try:\n'
+        '    res = adopt_external_assignment(session=%r, state_obj=state_obj, endpoint=%r, gpu=%r, verify_vram_fn=verify_vram, nbh_file=%r, log_fn=lambda m: _emit("ADOPT_LOG=", m))\n'
+        '    print("ADOPT_JSON=" + json.dumps(res, ensure_ascii=False), flush=True)\n'
+        'except AllocationError as e:\n'
+        '    print("ADOPT_ERR=" + json.dumps({"message": str(e), "code": e.code}, ensure_ascii=False), flush=True)\n'
+        '    sys.exit(e.code)\n'
+        'except Exception as e:\n'
+        '    print("ADOPT_ERR=" + json.dumps({"message": repr(e), "code": 1}, ensure_ascii=False), flush=True)\n'
+        '    sys.exit(1)\n'
+    ) % (repo_root, colab_exe or shutil.which('colab') or 'colab', session, str(endpoint or ''), str(gpu or 'G4'), nbh_file)
+    sub_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+    proc = subprocess.run(
+        [colab_py, '-u', '-c', helper_code],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=90,
+        env=sub_env,
+        creationflags=_win_no_window_flags(),
+    )
+    out_ok = None
+    out_err = None
+    for raw in (proc.stdout or '').splitlines():
+        line = raw.strip()
+        if line.startswith('ADOPT_LOG='):
+            log(line[10:])
+        elif line.startswith('ADOPT_JSON='):
+            try:
+                out_ok = json.loads(line[11:])
+            except ValueError:
+                pass
+        elif line.startswith('ADOPT_ERR='):
+            try:
+                out_err = json.loads(line[10:])
+            except ValueError:
+                pass
+    if out_ok is not None:
+        return out_ok
+    if out_err is not None:
+        raise AllocationError(out_err.get('message', 'adopt failed'), code=out_err.get('code', 1))
+    raise AllocationError('adopt subprocess failed (%s): %s' % (proc.returncode, (proc.stdout or '')[-300:]), code=proc.returncode or 1)
+
+
+def run_unassign_endpoints_subprocess(colab_py, endpoints):
+    """Unassign one or more cloud endpoints (including unmanaged [?] web runtimes) cleanly via OAuth2 API."""
+    eps = [str(e).strip() for e in (endpoints or []) if str(e).strip()]
+    if not eps or not colab_py:
+        return []
+    helper_code = (
+        'import json, sys\n'
+        'from colab_cli.common import state as state_obj\n'
+        'targets = set(%r)\n'
+        'done = []\n'
+        'local_s = state_obj.store.list()\n'
+        'for ep in list(targets):\n'
+        '    try:\n'
+        '        state_obj.client.unassign(ep)\n'
+        '        done.append(ep)\n'
+        '    except Exception:\n'
+        '        pass\n'
+        'for name, s in list(local_s.items()):\n'
+        '    if getattr(s, "endpoint", "") in targets:\n'
+        '        try:\n'
+        '            state_obj.store.remove(name)\n'
+        '        except Exception:\n'
+        '            pass\n'
+        'print("UNASSIGNED=" + json.dumps(done), flush=True)\n'
+    ) % (eps,)
+    sub_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+    try:
+        proc = subprocess.run(
+            [colab_py, '-u', '-c', helper_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=45,
+            env=sub_env,
+            creationflags=_win_no_window_flags(),
+        )
+        for raw in (proc.stdout or '').splitlines():
+            if raw.startswith('UNASSIGNED='):
+                return json.loads(raw[11:])
+    except Exception:
+        pass
+    return []
+
+
+def run_detach_session_subprocess(colab_py, session):
+    """Remove local CLI SessionStore alias WITHOUT calling client.unassign() (leaves cloud VM intact)."""
+    if not colab_py or not session:
+        return False
+    helper_code = (
+        'from colab_cli.common import state as state_obj\n'
+        'try:\n'
+        '    state_obj.store.remove(%r)\n'
+        '    print("DETACHED=1", flush=True)\n'
+        'except Exception:\n'
+        '    print("DETACHED=0", flush=True)\n'
+    ) % (session,)
+    sub_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+    try:
+        proc = subprocess.run(
+            [colab_py, '-u', '-c', helper_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=20,
+            env=sub_env,
+            creationflags=_win_no_window_flags(),
+        )
+        return 'DETACHED=1' in (proc.stdout or '')
+    except Exception:
+        return False

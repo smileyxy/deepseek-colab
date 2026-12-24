@@ -18,6 +18,7 @@ import models as vm_models
 from core import accel as accel_mod
 from core import allocator as g4_allocator
 from core import auth as auth_mod
+from core import colab_auth as colab_auth_mod
 from core import gateway as admin_gw
 from core import headless_keyring
 from core import ledger as ledger_mod
@@ -257,6 +258,7 @@ AUTH = None
 LEDGER = None
 TUNNEL = None
 SCHEDULER = None
+COLAB_AUTH = None
 ACTIVE_MGR = [None]
 
 
@@ -323,6 +325,39 @@ def get_scheduler(mgr=None, on_notify=None, on_auto_tunnel=None):
         if on_auto_tunnel is not None:
             SCHEDULER.on_auto_tunnel = on_auto_tunnel
     return SCHEDULER
+
+
+def get_colab_auth(mgr=None):
+    global COLAB_AUTH
+    if COLAB_AUTH is None:
+        def _resolve_exe():
+            if os.environ.get('LLM_COLAB'):
+                return COLAB[0] if COLAB else None
+            cand = COLAB[0] if COLAB else ''
+            if cand and (os.path.exists(cand) or shutil.which(cand)):
+                return cand
+            fresh = colab_cmd()
+            fc = fresh[0] if fresh else ''
+            return fc if (fc and (os.path.exists(fc) or shutil.which(fc))) else None
+
+        def _on_auth(bal):
+            target = ACTIVE_MGR[0] or mgr
+            if target is not None and bal is not None:
+                target.last_balance = float(bal)
+                target.last_balance_ts = time.time()
+
+        def _on_installed():
+            global COLAB
+            COLAB = colab_cmd()
+
+        COLAB_AUTH = colab_auth_mod.ColabAuthManager(
+            colab_exe_fn=_resolve_exe,
+            install_fn=install_colab_noninteractive,
+            on_authenticated=_on_auth,
+            on_installed=_on_installed,
+            log_fn=lambda m: log(m, echo=False),
+        )
+    return COLAB_AUTH
 
 
 def init_console():
@@ -919,7 +954,7 @@ def cleanup_local(s):
     remove(SESSION)
 
 
-def stop_cloud(s, reason, served=0, avg_tok_per_s=None):
+def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False):
     """Kills tunnels, wipes VM secrets, stops the VM, and writes dual-track CCU settlement."""
     s = s or {'name': NAME}
     kill_rec(s.get('tunnel'))
@@ -933,6 +968,9 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None):
     if not was_allocated and not session_alive():
         _cache['stopped'] = (None, None)
         log('down (%s): cancelled before GPU allocation (0.00 CU)' % reason)
+        if clear_nbh:
+            g4_allocator.clear_persisted_nbh(os.path.join(STATE, 'allocator_nbh.json'))
+            log('cleared persisted request ID (0 cloud assignments confirmed)', echo=False)
         cleanup_local(s)
         return False
     if session_alive():
@@ -1196,6 +1234,16 @@ class Manager:
         self.on_notify = None
         self._start_source = 'manual'
         self._start_slot_label = ''
+        self._preserve_nbh_on_stop = False
+        self._last_alloc_safe_clear_nbh = False
+        self._adopt_external_endpoint = ''
+        self._adopted_external_ep = ''
+        self._last_orphan_scan = 0.0
+        self._orphan_scanning = False
+        self._cloud_scan_started = False
+        self._cloud_scan_started_at = 0.0
+        self._initial_cloud_scan_done = threading.Event()
+        self._notified_external_g4_eps = set()
 
     def _emit_notify(self, kind, title, message):
         cb = self.on_notify
@@ -1213,6 +1261,8 @@ class Manager:
             return '定时「%s」' % (self._start_slot_label or '定时抢卡')
         if self._start_source == 'api':
             return 'API 自动唤醒'
+        if self._start_source == 'adopt_external':
+            return '接管外部 G4'
         if self._start_source == 'adopt':
             return '接管云端实例'
         return '手动申请'
@@ -1304,11 +1354,37 @@ class Manager:
                 self._start_slot_label = ''
                 self._begin(False)
 
+    def is_initial_cloud_scan_pending(self, max_wait_s=25.0):
+        """True while startup `discover_cloud_async()` is still scanning active cloud sessions."""
+        if not self._cloud_scan_started or self._initial_cloud_scan_done.is_set():
+            return False
+        return (time.time() - self._cloud_scan_started_at) < float(max_wait_s)
+
+    def _notify_new_external_g4(self):
+        g4 = wd_mod.find_adoptable_g4(self.orphans)
+        if not g4:
+            self._notified_external_g4_eps.clear()
+            return
+        key = str(g4.get('endpoint') or g4.get('display') or 'G4')
+        if key in self._notified_external_g4_eps:
+            return
+        self._notified_external_g4_eps.add(key)
+        disp = str(g4.get('display') or key)
+        self._emit_notify(
+            'info',
+            '检测到云端已有活跃 G4 实例',
+            '发现未托管的 %s，已自动暂停定时抢卡避让；如需部署 DeepSeek 请点击顶部蓝色横幅「一键接管并部署 DeepSeek」。' % disp,
+        )
+
     def discover_cloud_async(self):
         """Adopt local session immediately if present and proactively scan Colab cloud sessions + balance."""
+        self._cloud_scan_started = True
+        self._cloud_scan_started_at = time.time()
+        self._initial_cloud_scan_done.clear()
         if os.path.exists(SESSION):
             self.adopt()
         if os.environ.get('LLM_COLAB') and not os.path.exists(SESSION):
+            self._initial_cloud_scan_done.set()
             return
 
         def _probe():
@@ -1316,11 +1392,15 @@ class Manager:
                 rc, out = colab(['sessions'], 45)
                 if rc == 0:
                     self.orphans = wd_mod.find_orphan_sessions(out, NAME)
+                    self._last_orphan_scan = time.time()
+                    self._notify_new_external_g4()
                     if ('[%s]' % NAME) in (out or '') and self.state == 'off':
                         log('discovered live cloud session %s on startup, adopting it' % NAME)
                         self.adopt()
             except Exception:
                 pass
+            finally:
+                self._initial_cloud_scan_done.set()
             if self.last_balance is None:
                 try:
                     bal, _ = usage()
@@ -1357,9 +1437,103 @@ class Manager:
                 return True
         return False
 
+    def refresh_orphans(self, timeout=30):
+        """Query `colab sessions` and refresh `self.orphans`."""
+        try:
+            rc, out = colab(['sessions'], timeout)
+            if rc == 0:
+                self.orphans = wd_mod.find_orphan_sessions(out, NAME)
+                self._last_orphan_scan = time.time()
+                self._notify_new_external_g4()
+        except Exception:
+            pass
+        return list(self.orphans)
+
+    def refresh_orphans_async(self):
+        if self._orphan_scanning:
+            return
+        self._orphan_scanning = True
+
+        def _scan():
+            try:
+                self.refresh_orphans(timeout=30)
+            finally:
+                self._orphan_scanning = False
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+    def clean_orphans(self, endpoint=''):
+        """Release specified unmanaged instance (or all orphans when endpoint is empty)."""
+        ep_filter = str(endpoint or '').strip()
+        cur = list(self.orphans)
+        if ep_filter:
+            targets = [o for o in cur if o.get('endpoint') == ep_filter or o.get('name') == ep_filter]
+            if not targets:
+                targets = [{'name': '?', 'endpoint': ep_filter}]
+        else:
+            targets = cur
+
+        cleaned = []
+        unnamed_eps = []
+        for o in targets:
+            oname = str(o.get('name') or '?')
+            oep = str(o.get('endpoint') or '').strip()
+            if oname != '?':
+                rc, _ = colab(['stop', '-s', oname], 60)
+                if rc == 0:
+                    cleaned.append(oep or oname)
+                elif oep:
+                    unnamed_eps.append(oep)
+            elif oep:
+                unnamed_eps.append(oep)
+
+        if unnamed_eps and not os.environ.get('LLM_COLAB'):
+            colab_exe = COLAB[0] if COLAB else None
+            colab_py = g4_allocator.find_colab_python(colab_exe)
+            if colab_py:
+                unassigned = g4_allocator.run_unassign_endpoints_subprocess(colab_py, unnamed_eps)
+                cleaned.extend(unassigned)
+
+        cleaned_set = set(cleaned)
+        if cleaned_set:
+            self.orphans = [
+                o for o in self.orphans
+                if (o.get('endpoint') not in cleaned_set) and (o.get('name') not in cleaned_set)
+            ]
+        if not os.environ.get('LLM_COLAB'):
+            self.refresh_orphans(timeout=30)
+        return cleaned
+
+    def adopt_external_async(self, endpoint=''):
+        """Adopt an active unmanaged cloud G4 runtime (e.g. from Colab Web UI) and deploy DeepSeek."""
+        ep = str(endpoint or '').strip()
+        with self.cond:
+            if self.state != 'off' or self.closing:
+                return False
+            if ep:
+                matched = next((o for o in self.orphans if o.get('endpoint') == ep), None)
+                if matched and not matched.get('adoptable') and str(matched.get('accelerator') or '').upper() != 'G4':
+                    raise ValueError('只能接管 G4 显卡实例，当前实例为 %s' % (matched.get('accelerator') or '非 G4'))
+            else:
+                g4 = wd_mod.find_adoptable_g4(self.orphans)
+                if g4:
+                    ep = str(g4.get('endpoint') or '').strip()
+            self._adopt_external_endpoint = ep
+            self._adopted_external_ep = ''
+            self._no_wait = True
+            self._backoff_profile = 'standard'
+            self._queue_timeout_override_s = None
+            self._pending_warmup_min = 0.0
+            self._start_source = 'adopt_external'
+            self._start_slot_label = '接管外部 G4'
+            self._begin(True)
+            return True
+
     def _begin(self, new):
         self.attempt += 1
         self.cancel_event.clear()
+        self._preserve_nbh_on_stop = False
+        self._last_alloc_safe_clear_nbh = False
         self.state, self.steps, self.stop_reason, self.no_tunnel, self.begun = 'starting', [], None, False, time.time()
         self.extra_idle_s = 0.0
         self.queue_status = ''
@@ -1427,6 +1601,11 @@ class Manager:
                     active_model_gen(), src_txt, idle_txt
                 )
             self._emit_notify('ready', 'G4 模型已就绪，可立即对话', ready_msg)
+            if self._start_source == 'adopt_external':
+                try:
+                    get_scheduler(self).mark_external_g4_ready(endpoint=self._adopted_external_ep)
+                except Exception as exc:
+                    log('scheduler external ready sync failed: %r' % exc, echo=False)
             return
         if push_hold[0] == 'cancelled':
             log('start cancelled (%s)' % push_hold[1])
@@ -1434,9 +1613,12 @@ class Manager:
         else:
             log('start failed: ' + push_hold[1])
             self._emit_notify('failed', 'G4 启动失败', '启动异常中止：%s（详见脱敏运行日志）。' % str(push_hold[1])[:140])
-            self._stop('start failed')
+            if self._start_source == 'adopt_external':
+                self._detach_adopted_external('adopt deploy failed')
+            else:
+                self._stop('start failed')
 
-    def request_stop(self, reason, only_idle=False):
+    def request_stop(self, reason, only_idle=False, preserve_nbh=False):
         with self.cond:
             if only_idle:
                 lim = self._effective_idle_limit_s()
@@ -1444,6 +1626,7 @@ class Manager:
                     return
             if self.state == 'starting':
                 self.stop_reason = reason
+                self._preserve_nbh_on_stop = bool(preserve_nbh)
                 self.cancel_event.set()
                 return
             if self.state == 'stopping' or (self.state == 'off' and not os.path.exists(SESSION)):
@@ -1457,10 +1640,13 @@ class Manager:
         with self.tlock:
             self.no_tunnel = True
             self._kill_tunnel()
+        was_unallocated_stop = False
         try:
             served_cnt = self.served
-            stop_cloud(load_session(), reason, served=served_cnt)
+            clear_nbh = bool(self._last_alloc_safe_clear_nbh and not self._preserve_nbh_on_stop)
+            stop_cloud(load_session(), reason, served=served_cnt, clear_nbh=clear_nbh)
             cu, ran = _cache.get('stopped', (None, None))
+            was_unallocated_stop = (cu is None and ran is None)
             self.last_stop = {'reason': reason, 'cu': cu, 'ran': ran, 'at': time.time()}
             if (cu is not None or ran is not None) and reason != 'desktop exit':
                 self._emit_notify(
@@ -1478,7 +1664,42 @@ class Manager:
             self._pending_warmup_min = 0.0
             self._backoff_profile = 'standard'
             self._queue_timeout_override_s = None
+            self._preserve_nbh_on_stop = False
+            self._last_alloc_safe_clear_nbh = False
+            self._adopt_external_endpoint = ''
+            self._adopted_external_ep = ''
             self.cond.notify_all()
+        if was_unallocated_stop and reason != 'desktop exit' and not os.environ.get('LLM_COLAB'):
+            self.refresh_orphans_async()
+
+    def _detach_adopted_external(self, reason):
+        """Detach local CLI binding after an external G4 adopt failure WITHOUT unassigning the user's cloud GPU."""
+        with self.tlock:
+            self.no_tunnel = True
+            self._kill_tunnel()
+        try:
+            s = load_session()
+            if s:
+                cleanup_local(s)
+            if not os.environ.get('LLM_COLAB'):
+                colab_exe = COLAB[0] if COLAB else None
+                colab_py = g4_allocator.find_colab_python(colab_exe)
+                if colab_py:
+                    g4_allocator.run_detach_session_subprocess(colab_py, NAME)
+            log('接管部署未完成 (%s)：已仅解绑本地会话，云端 G4 实例仍保留未释放，可修复后重试接管' % reason)
+        except Exception as exc:
+            log('detach adopted external error: %r' % exc, echo=False)
+        with self.cond:
+            self.state, self.tunnel_ok, self.sess, self.extra_idle_s = 'off', False, None, 0.0
+            self.scheduled_hold_until = 0.0
+            self.scheduled_first_req_seen = False
+            self.ready_ts = 0.0
+            self._pending_warmup_min = 0.0
+            self._adopt_external_endpoint = ''
+            self._adopted_external_ep = ''
+            self.cond.notify_all()
+        if not os.environ.get('LLM_COLAB'):
+            self.refresh_orphans_async()
 
     def _stage(self, s, key, t0):
         s['stages'][key] = round(time.time() - t0, 1)
@@ -1498,6 +1719,13 @@ class Manager:
         return ' and '.join(todo) if todo else rest[0] if rest else 'opening the endpoint'
 
     def _start(self, new):
+        if self._start_source == 'adopt_external':
+            s = load_session()
+            if s:
+                cleanup_local(s)
+            s, already_booted = self._launch_adopted_external(self._adopt_external_endpoint)
+            self._await_ready(s, adopted=already_booted)
+            return True
         s = load_session()
         if session_alive():
             log('session %s is running, adopting it' % NAME)
@@ -1522,6 +1750,134 @@ class Manager:
             s = self._launch()
             self._await_ready(s, adopted=False)
         return True
+
+    def _launch_adopted_external(self, endpoint=''):
+        envs = boot_env()
+        try:
+            missing = missing_vm_files()
+        except OSError as e:
+            raise StartError('cannot read vm/ (LLM_VM_DIR %s): %s' % (VM_DIR, e))
+        if missing:
+            raise StartError('vm/ is incomplete, missing: ' + ', '.join(missing))
+        for p in (KEY_FILE, SSH_KEY):
+            if not os.path.exists(p):
+                raise StartError('missing %s; run: python3 llm.py setup' % p)
+
+        bal, _ = usage()
+        if bal is not None:
+            self.last_balance, self.last_balance_ts = bal, time.time()
+        self._check_stop()
+
+        nbh_path = os.path.join(STATE, 'allocator_nbh.json')
+        vram_info = 'G4'
+        adopted_ep = str(endpoint or '').strip()
+        if not os.environ.get('LLM_COLAB'):
+            blocked = g4_allocator.find_inaccessible_colab_locks()
+            if blocked:
+                raise StartError('Windows lock permission error (WinError 5) on: %s' % ', '.join(blocked))
+            colab_exe = COLAB[0] if COLAB else None
+            colab_py = g4_allocator.find_colab_python(colab_exe)
+            if not colab_py:
+                raise StartError('未找到 google-colab-cli Python 运行时，无法接管外部 G4 实例')
+            self.queue_status = '正在接管云端 G4 并验真 96GB 显存...'
+            try:
+                res = g4_allocator.run_adopt_subprocess(
+                    colab_py, NAME, endpoint=adopted_ep, gpu='G4',
+                    colab_exe=colab_exe, nbh_file=nbh_path, log_fn=log,
+                )
+            except g4_allocator.AllocationError as exc:
+                self.queue_status = ''
+                raise StartError(str(exc))
+            self.queue_status = ''
+            adopted_ep = str(res.get('endpoint') or adopted_ep)
+            vram_info = str(res.get('vram_info') or 'G4')
+        else:
+            if not session_alive() and not adopted_ep:
+                raise StartError('未检测到可接管的云端 G4 实例')
+
+        self._adopted_external_ep = adopted_ep
+        if adopted_ep:
+            self.orphans = [o for o in self.orphans if o.get('endpoint') != adopted_ep]
+        self._check_stop()
+
+        # Probe whether DeepSeek boot timeline is already active on this external G4
+        rc_tl, out_tl = vm_timeline()
+        tl_lines = [l for l in (out_tl or '').splitlines() if re.match(r'^\d+s ', l)]
+        tl_bad = [l for l in tl_lines if re.search(r'FAILED|died|GUARD', l)]
+        t_vm = time.time()
+
+        if rc_tl == 0 and tl_lines and not tl_bad:
+            s = {
+                'name': NAME,
+                'started': time_utils.format_beijing(),
+                'balance_start': bal,
+                't0': t_vm,
+                'stages': {'allocated': 0.0},
+                'adopted': True,
+                'adopted_external': True,
+                'endpoint': adopted_ep,
+                'serve': me(),
+                'choice': list(choice()),
+                'model_gen': active_model_gen(),
+                'engram_mode': active_engram_mode(),
+                'draft': active_draft(),
+                'uncensor': active_uncensor(),
+            }
+            s['watchdog'] = spawn_watchdog(t_vm)
+            save_session(s)
+            self.sess = s
+            log('adopted external G4 %s (%s) with active DeepSeek boot timeline' % (adopted_ep or NAME, vram_info))
+            self.steps += [('allocated', time.time(), '已接管云端 G4'), ('uploaded', time.time(), None)]
+            return s, True
+
+        s = {
+            'name': NAME,
+            'started': time_utils.format_beijing(),
+            'balance_start': bal,
+            't0': t_vm,
+            'stages': {'allocated': 0.0},
+            'adopted_external': True,
+            'endpoint': adopted_ep,
+            'serve': me(),
+            'choice': list(choice()),
+            'model_gen': active_model_gen(),
+            'engram_mode': active_engram_mode(),
+            'draft': active_draft(),
+            'uncensor': active_uncensor(),
+        }
+        save_session(s)
+        self.sess = s
+        s['watchdog'] = spawn_watchdog(t_vm)
+        save_session(s)
+        log('adopted external G4 %s (%s), deploying DeepSeek %s' % (adopted_ep or NAME, vram_info, active_model_gen()))
+        self.steps.append(('allocated', time.time(), '已接管云端 G4'))
+        self._emit_notify(
+            'allocated',
+            '已接管云端 G4，正在部署 DeepSeek',
+            '已接管外部 G4 实例 %s（%s），正在上传启动包并加载 DeepSeek %s。' % (
+                adopted_ep or NAME, vram_info, active_model_gen()
+            ),
+        )
+        bundle = os.path.join(STATE, 'bundle.tgz')
+        try:
+            build_bundle(bundle)
+            rc, out = colab(['upload', '-s', NAME, bundle, '/content/bundle.tgz'], 120)
+        finally:
+            try:
+                os.remove(bundle)
+            except OSError:
+                pass
+        if rc != 0 or 'Upload failed' in out:
+            raise StartError('bundle upload failed: ' + out.strip()[-200:])
+        self._maybe_upload_build_cache()
+        self._check_stop()
+        rc, out = vmx(boot_cmd(envs), 60)
+        if 'BOOT_STARTED' not in out:
+            raise StartError('boot start failed: ' + out.strip()[-300:])
+        self._stage(s, 'boot_started', t_vm)
+        self.steps.append(('uploaded', time.time(), None))
+        log('boot started on adopted external G4 after %.0f s' % s['stages']['boot_started'])
+        return s, False
 
     def _allocate_g4(self, bal):
         no_wait = self._no_wait or os.environ.get('LLM_NO_WAIT') == '1'
@@ -1549,6 +1905,9 @@ class Manager:
                     return res
                 except g4_allocator.AllocationError as exc:
                     self.queue_status = ''
+                    self._last_alloc_safe_clear_nbh = bool(getattr(exc, 'safe_to_clear_nbh', False))
+                    if getattr(exc, 'code', None) in (4, 10):
+                        self.refresh_orphans_async()
                     raise StartError(str(exc))
                 except Exception as exc:
                     log('direct allocator unavailable (%r), falling back to CLI' % exc, echo=False)
@@ -1622,7 +1981,11 @@ class Manager:
                 raise StartError('missing %s; run: python3 llm.py setup' % p)
         bal, rate = usage()
         if bal is None:
-            raise StartError('the Colab CLI cannot read your balance (login expired?); run: python3 llm.py setup')
+            try:
+                get_colab_auth(self).refresh_async(force=True)
+            except Exception:
+                pass
+            raise StartError('Colab CLI 未登录或授权已过期，请在控制台点击「立即登录 Colab」或运行 python3 llm.py setup')
         self.last_balance, self.last_balance_ts = bal, time.time()
         if bal < MIN_BALANCE:
             raise StartError('Colab balance %.2f compute units is below LLM_MIN_BALANCE %.0f' % (bal, MIN_BALANCE))
@@ -1871,6 +2234,18 @@ class Manager:
             elif st == 'off' and os.path.exists(SESSION) and now - self.last_retry > 60:
                 self.last_retry = now
                 self.request_stop('retrying the stop')
+            elif st == 'off' and not os.environ.get('LLM_COLAB') and now - self._last_orphan_scan >= 45.0:
+                self._last_orphan_scan = now
+                self.refresh_orphans_async()
+            elif (
+                st == 'starting'
+                and s
+                and 'allocated' not in (s.get('stages') or {})
+                and not os.environ.get('LLM_COLAB')
+                and now - self._last_orphan_scan >= 60.0
+            ):
+                self._last_orphan_scan = now
+                self.refresh_orphans_async()
 
     def shutdown(self):
         with self.cond:
@@ -2119,7 +2494,9 @@ class Handler(BaseHTTPRequestHandler):
             'get_layout_info': layout_info,
             'get_cached_balance': _get_bal,
             'get_orphans': lambda: list(mgr.orphans),
-            'clean_orphans': lambda: [colab(['stop', '-s', o['name']], 60)[0] == 0 for o in list(mgr.orphans) if o.get('name') != '?'],
+            'clean_orphans': lambda endpoint='': mgr.clean_orphans(endpoint=endpoint),
+            'adopt_external': lambda endpoint='': mgr.adopt_external_async(endpoint=endpoint),
+            'refresh_orphans': lambda: mgr.refresh_orphans(timeout=30),
             'sync_vm_keys': sync_vm_client_keys,
             'sync_vm_keys_async': lambda: sync_vm_client_keys_async(mgr),
             'on_key_rotated': _on_key_rotated,
@@ -2130,6 +2507,8 @@ class Handler(BaseHTTPRequestHandler):
             'read_logs': _read_logs,
             'clear_logs': clear_logs,
             'get_accel_status': get_accel_status,
+            'colab_auth': get_colab_auth(mgr),
+            'get_colab_auth_status': lambda: get_colab_auth(mgr).get_cached_status(),
             'save_hf_token': lambda tok: accel_mod.save_hf_token(STATE, tok),
             'test_hf_token': lambda tok='': accel_mod.test_hf_token(tok, state_dir=STATE),
             'test_cache_url': lambda url='': accel_mod.test_cache_url(url or str(SETTINGS.get('build_cache_url') or '')),
@@ -2393,6 +2772,7 @@ def serve(detached=False):
         if hasattr(signal, sig):
             signal.signal(getattr(signal, sig), _interrupt)
     srv.mgr.discover_cloud_async()
+    get_colab_auth(srv.mgr).refresh_async(force=True)
     pg = power_guard.WindowsPowerGuard(
         on_event=lambda r: srv.mgr.request_stop(r),
         enabled=bool(SETTINGS.get('stop_on_sleep', True)),
@@ -2596,6 +2976,47 @@ def watch_event(prev, state, st):
     if state == 'ready':
         return paint('GPU ready', 'green')
     return 'GPU ' + state
+
+
+def install_colab_noninteractive():
+    """Install google-colab-cli silently without TTY confirmation prompts (for GUI onboarding)."""
+    home_bin = os.path.join(os.path.expanduser('~'), '.local', 'bin')
+    uv = shutil.which('uv') or next((p for p in (os.path.join(home_bin, 'uv.exe' if IS_WIN else 'uv'),) if os.path.exists(p)), None)
+    pipx = shutil.which('pipx')
+    tool = 'uv' if uv or not pipx else 'pipx'
+    if tool == 'uv' and not uv:
+        rc, out = run(['powershell', '-ExecutionPolicy', 'ByPass', '-c', 'irm https://astral.sh/uv/install.ps1 | iex'] if IS_WIN
+                      else ['sh', '-c', 'curl -LsSf https://astral.sh/uv/install.sh | sh'], 900)
+        if rc != 0:
+            log('install uv failed: ' + out[-500:], echo=False)
+            return False
+        uv = shutil.which('uv') or os.path.join(home_bin, 'uv.exe' if IS_WIN else 'uv')
+    rc, out = run([uv, 'tool', 'install', COLAB_CLI] if tool == 'uv' else [pipx, 'install', COLAB_CLI], 900)
+    if rc != 0:
+        log('install %s failed: %s' % (COLAB_CLI, out[-500:]), echo=False)
+        return False
+    return True
+
+
+def ensure_local_state():
+    """Create local keys, admin auth, SSH key, and opencode config without requiring Colab CLI login."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    if not os.path.exists(KEY_FILE):
+        fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(('sk-ds41-' + secrets.token_hex(24) + '\n').encode())
+    get_auth().ensure_initialized()
+    if not os.path.exists(SSH_KEY):
+        keygen = find_tool('ssh-keygen')
+        if shutil.which(keygen) or os.path.exists(keygen):
+            rc, out = run([keygen, '-q', '-t', 'ed25519', '-N', '', '-C', 'llm-ds41', '-f', SSH_KEY], 30)
+            if rc:
+                log('ssh-keygen warning: ' + out[-200:], echo=False)
+    try:
+        write_opencode()
+    except Exception:
+        pass
+    return True
 
 
 def install_colab():

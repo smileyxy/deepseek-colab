@@ -58,9 +58,20 @@
     </div>
   </header>
 
+  <div id="colab-auth-banner" class="banner banner-warn" hidden>
+    <span id="colab-auth-banner-text">Google Colab CLI 未登录或授权已过期，当前无法申请 G4 显卡。</span>
+    <button type="button" class="btn btn-primary btn-xs" id="btn-colab-banner-open">立即登录 Colab</button>
+  </div>
+
   <div id="orphan-banner" class="banner banner-warn" hidden>
-    <span>检测到账号下存在未托管的活跃 Colab 实例：<strong id="orphan-list" class="mono"></strong></span>
-    <button type="button" class="btn btn-danger" id="btn-clean-orphans">清理孤儿实例</button>
+    <div class="banner-body">
+      <span id="orphan-prefix">检测到账号下存在未托管的活跃 Colab 实例：</span><strong id="orphan-list" class="mono"></strong><span id="orphan-hint" class="banner-sub"></span>
+    </div>
+    <div class="banner-actions">
+      <button type="button" class="btn btn-xs btn-primary" id="btn-adopt-orphan" hidden>一键接管并部署 DeepSeek</button>
+      <button type="button" class="btn btn-xs" id="btn-refresh-orphans">刷新检测</button>
+      <button type="button" class="btn btn-xs btn-danger" id="btn-clean-orphans">释放实例</button>
+    </div>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
@@ -276,8 +287,8 @@
 
       <!-- Tab: Schedule -->
       <div class="tab-panel" id="tab-schedule">
-        <div class="stack">
-          <div class="tray">
+        <div class="stack sch-stack">
+          <div class="tray sch-policy-tray">
             <div class="tray-head">
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                 <h2 class="tray-title">多时段定时抢 G4（单请求 ID 防重复开卡）</h2>
@@ -311,15 +322,26 @@
                 </div>
               </div>
             </div>
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);flex-wrap:wrap;">
-              <span class="muted">温和防风控节奏：前 2 次 35–55s，之后退避至 90–150s 随机抖动；全程复用同一持久化 request ID</span>
+            <div class="sch-policy-foot">
+              <div class="sch-cadence-bar">
+                <span class="sch-cadence-label">重试节奏</span>
+                <div class="seg-group cols-3 sch-cadence-seg" role="group" aria-label="抢卡重试节奏">
+                  <button type="button" class="seg-opt selected" data-sch-backoff="gentle" title="温和防风控：前 2 次 35–55s，后续 90–150s">温和 90–150s</button>
+                  <button type="button" class="seg-opt" data-sch-backoff="balanced" title="均衡节奏：每次 20–35s 随机抖动，遇 429 自动降速">均衡 20–35s</button>
+                  <button type="button" class="seg-opt" data-sch-backoff="fast" title="极速抢卡：每次 8–15s 随机抖动，遇 429 自动降速">极速 8–15s</button>
+                </div>
+                <span class="muted sch-cadence-hint">429 自动降速 · 单 ID 幂等对账</span>
+              </div>
               <button type="button" class="btn btn-primary" id="btn-sch-save-policy">保存定时策略</button>
             </div>
           </div>
 
-          <div class="tray">
+          <div class="tray sch-slots-tray" id="sch-slots-tray">
             <div class="tray-head">
-              <h2 class="tray-title" id="sch-form-title">新增抢卡时段</h2>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <h2 class="tray-title" id="sch-form-title">新增抢卡时段</h2>
+                <span class="chip mono" id="sch-slot-count">0 个时段</span>
+              </div>
               <button type="button" class="btn btn-xs" id="btn-sch-cancel-edit" hidden>取消编辑</button>
             </div>
             <div class="sch-form-row">
@@ -346,7 +368,7 @@
                 </select>
               </div>
             </div>
-            <div id="sch-days-wrap" class="preset-chips" style="margin-top:8px;" hidden role="group" aria-label="自定义星期">
+            <div id="sch-days-wrap" class="preset-chips sch-days-wrap" hidden role="group" aria-label="自定义星期">
               <button type="button" class="mini-chip active" data-sch-day="1">周一</button>
               <button type="button" class="mini-chip active" data-sch-day="2">周二</button>
               <button type="button" class="mini-chip active" data-sch-day="3">周三</button>
@@ -355,12 +377,12 @@
               <button type="button" class="mini-chip" data-sch-day="6">周六</button>
               <button type="button" class="mini-chip" data-sch-day="7">周日</button>
             </div>
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap;">
+            <div class="sch-form-actions">
               <label class="inline-check"><input type="checkbox" id="sch-stop-end" />到时段结束点若无请求自动退租</label>
               <button type="button" class="btn btn-primary" id="btn-sch-add">添加时段</button>
             </div>
 
-            <div class="table-wrap" style="margin-top:12px;">
+            <div class="table-wrap sch-table-wrap" id="sch-table-wrap">
               <table>
                 <thead><tr><th>备注</th><th>抢卡窗口</th><th>周期</th><th>结束退租</th><th>当前状态</th><th>开关</th><th>操作</th></tr></thead>
                 <tbody id="sch-tbody"><tr><td colspan="7" class="muted">暂无定时时段，请在上方添加</td></tr></tbody>
@@ -368,9 +390,12 @@
             </div>
           </div>
 
-          <div class="tray">
-            <div class="tray-head"><h2 class="tray-title">最近定时执行记录</h2></div>
-            <pre class="log-pre mono" id="sch-history" style="max-height:180px;">暂无定时执行记录</pre>
+          <div class="tray sch-history-tray" aria-label="最近定时执行记录">
+            <h2 class="tray-title sch-hist-title">最近定时执行记录</h2>
+            <div class="sch-hist-latest" id="sch-history-latest">
+              <span class="muted">暂无定时执行记录</span>
+            </div>
+            <button type="button" class="btn btn-xs" id="btn-sch-history-all">查看全部 (0)</button>
           </div>
         </div>
       </div>
@@ -438,6 +463,39 @@
               <tbody id="keys-tbody"></tbody>
             </table>
           </div>
+        </div>
+
+        <div class="tray" style="margin-top:12px;">
+          <div class="tray-head" style="padding-bottom:8px;margin-bottom:10px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h2 class="tray-title">Google Colab CLI 账号授权</h2>
+              <span class="chip" id="colab-card-chip">检测中</span>
+            </div>
+            <div class="inline-actions">
+              <button type="button" class="btn btn-xs" id="btn-colab-card-refresh">刷新状态</button>
+              <button type="button" class="btn btn-xs btn-primary" id="btn-colab-card-login">登录 / 切换账号</button>
+              <button type="button" class="btn btn-xs btn-danger" id="btn-colab-card-logout" disabled>退出登录</button>
+            </div>
+          </div>
+          <div class="colab-meta-grid">
+            <div class="colab-meta-item">
+              <span class="colab-meta-label">授权账号</span>
+              <span class="colab-meta-val mono" id="colab-card-account">读取中…</span>
+            </div>
+            <div class="colab-meta-item">
+              <span class="colab-meta-label">账面余额</span>
+              <span class="colab-meta-val mono" id="colab-card-balance">--</span>
+            </div>
+            <div class="colab-meta-item">
+              <span class="colab-meta-label">可用显卡</span>
+              <span class="colab-meta-val mono" id="colab-card-gpus">--</span>
+            </div>
+            <div class="colab-meta-item">
+              <span class="colab-meta-label">本机 CLI 路径</span>
+              <span class="colab-meta-val mono muted" id="colab-card-cli">--</span>
+            </div>
+          </div>
+          <div id="colab-card-feedback" class="accel-feedback" hidden></div>
         </div>
 
         <div class="two-col" style="margin-top:12px;">
@@ -611,6 +669,81 @@
     <div style="display:flex;justify-content:flex-end;margin-top:8px;">
       <button type="button" class="btn btn-primary" id="btn-copy-snippet">复制当前配置片段</button>
     </div>
+  </div>
+</div>
+
+<!-- Schedule Full Execution History Modal -->
+<div id="sch-history-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sch-hist-modal-title" hidden>
+  <div class="modal-card modal-wide">
+    <div class="tray-head" style="margin-bottom:10px;">
+      <div>
+        <h2 id="sch-hist-modal-title" style="margin:0;font-size:15px;">定时执行记录</h2>
+        <div class="muted mono" id="sch-hist-modal-sub" style="margin-top:2px;">共 0 条记录（最新在前）</div>
+      </div>
+      <button type="button" class="btn btn-xs" id="btn-sch-hist-close" aria-label="关闭定时执行记录窗口">关闭</button>
+    </div>
+    <div class="sch-hist-toolbar">
+      <div class="preset-chips" role="tablist" aria-label="执行记录筛选" id="sch-hist-filters">
+        <button type="button" class="mini-chip active" data-hist-filter="all" role="tab" aria-selected="true">全部</button>
+        <button type="button" class="mini-chip" data-hist-filter="start" role="tab" aria-selected="false">开始与续排</button>
+        <button type="button" class="mini-chip" data-hist-filter="ready" role="tab" aria-selected="false">抢卡就绪</button>
+        <button type="button" class="mini-chip" data-hist-filter="stop" role="tab" aria-selected="false">中止与超时</button>
+        <button type="button" class="mini-chip" data-hist-filter="config" role="tab" aria-selected="false">调整与重置</button>
+      </div>
+      <button type="button" class="btn btn-xs" id="btn-sch-hist-copy">一键复制</button>
+    </div>
+    <div class="table-wrap sch-hist-table-wrap">
+      <table>
+        <thead><tr><th>时间</th><th>状态</th><th>时段</th><th>执行详情</th></tr></thead>
+        <tbody id="sch-hist-modal-tbody"><tr><td colspan="4" class="muted">暂无定时执行记录</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Colab CLI Onboarding & OAuth2 Login Modal -->
+<div id="colab-auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="colab-modal-title" hidden>
+  <div class="modal-card modal-close">
+    <div class="tray-head" style="margin-bottom:10px;">
+      <div>
+        <h2 id="colab-modal-title" style="margin:0;font-size:15px;">连接 Google Colab 账号</h2>
+        <div class="muted" id="colab-modal-sub" style="margin-top:2px;">用于官方 OAuth2 鉴权与 G4 显卡调度（凭证仅存于本机系统凭据库）</div>
+      </div>
+      <button type="button" class="btn btn-xs" id="btn-colab-modal-close" aria-label="关闭 Colab 登录窗口">关闭</button>
+    </div>
+
+    <div id="colab-step-install" hidden>
+      <p class="muted" style="margin:0 0 10px;">本机尚未检测到 <code>google-colab-cli</code>。可点击下方按钮自动安装（通过 <code>uv</code> 或 <code>pipx</code>），安装完成后将直接进入 Google 登录步骤。</p>
+      <div class="inline-actions" style="margin-bottom:10px;">
+        <button type="button" class="btn btn-primary" id="btn-colab-install">一键安装 google-colab-cli</button>
+        <button type="button" class="btn" id="btn-colab-copy-install-cmd">复制终端安装命令</button>
+      </div>
+    </div>
+
+    <div id="colab-step-oauth">
+      <div class="colab-oauth-step">
+        <div class="field-label"><span>步骤 1：在浏览器完成 Google 账号授权</span></div>
+        <div class="inline-actions">
+          <button type="button" class="btn btn-primary" id="btn-colab-start-oauth">打开 Google 授权页</button>
+          <button type="button" class="btn" id="btn-colab-copy-url" hidden>复制授权链接</button>
+        </div>
+        <div id="colab-url-box" class="colab-url-box" hidden>
+          <a id="colab-auth-link" href="#" target="_blank" rel="noopener noreferrer" class="mono"></a>
+        </div>
+      </div>
+
+      <div class="colab-oauth-step" style="margin-top:12px;">
+        <label class="field-label" for="colab-auth-code">步骤 2：粘贴 Google 页面显示的授权码</label>
+        <input id="colab-auth-code" type="text" class="input mono" placeholder="粘贴 4/0A... 授权码后点击下方完成登录" autocomplete="off" />
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;flex-wrap:wrap;">
+        <button type="button" class="btn" id="btn-colab-modal-cancel">稍后再说</button>
+        <button type="button" class="btn btn-primary" id="btn-colab-submit-code">提交授权码并登录</button>
+      </div>
+    </div>
+
+    <div id="colab-modal-feedback" class="accel-feedback" hidden></div>
   </div>
 </div>
 

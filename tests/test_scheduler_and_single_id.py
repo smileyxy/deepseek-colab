@@ -107,7 +107,7 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
             rng=lambda a, b: 0.0,
         )
 
-    def test_persisted_nbh_reused_across_412_503_and_calls(self):
+    def test_persisted_nbh_reused_across_412_503_timeouts_and_calls_until_cleared_or_expired(self):
         with tempfile.TemporaryDirectory() as td:
             nbh_file = os.path.join(td, 'allocator_nbh.json')
             seen_nbhs = []
@@ -126,26 +126,32 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
 
             now = [0.0]
 
-            def _fake_sleep(_s):
-                now[0] += 5.0
+            def _fake_sleep(s):
+                now[0] += s
 
             with self.assertRaises(allocator.AllocationError):
                 allocator.grab_with_client(
-                    'llm-ds41', FakeState(Client1()), queue_timeout_s=4.0, no_wait=False,
+                    'llm-ds41', FakeState(Client1()), queue_timeout_s=30.0, no_wait=False,
                     clock_fn=lambda: now[0], sleep_fn=_fake_sleep,
                     nbh_file=nbh_file, **{k: v for k, v in self._alloc_kwargs().items() if k != 'sleep_fn'}
                 )
             self.assertEqual(len(seen_nbhs), 2)
-            self.assertEqual(len(set(seen_nbhs)), 1)
+            self.assertEqual(len(set(seen_nbhs)), 1, 'same grab round must keep identical nbh across 412 and 503')
 
-            # Second separate call reuses the exact same persisted notebook_hash
+            # Second separate call starts with the exact same persisted notebook_hash,
+            # and keeps it across timeout + 503 + final success!
+            seq2 = [FakeTimeout('drop1'), FakeReqErr(503), FakeAssign('ep-g4-ok', FakeAcc.G4)]
+
             class Client2:
                 def get_consumption_user_info(self):
                     return type('I', (), {'paid_compute_units_balance': 500.0})()
 
                 def assign(self, nbh, **kw):
                     seen_nbhs.append(str(nbh))
-                    return FakeAssign('ep-g4-ok', FakeAcc.G4)
+                    it = seq2.pop(0)
+                    if isinstance(it, Exception):
+                        raise it
+                    return it
 
                 def list_assignments(self):
                     return []
@@ -155,8 +161,12 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
                 verify_vram_fn=lambda _: (True, 'RTX PRO 6000 (97887 MiB)'), **self._alloc_kwargs()
             )
             self.assertTrue(res['ok'])
-            self.assertEqual(len(seen_nbhs), 3)
-            self.assertEqual(len(set(seen_nbhs)), 1, 'persisted nbh must stay identical across 412, 503, and retries')
+            self.assertEqual(len(seen_nbhs), 5)
+            self.assertEqual(len(set(seen_nbhs)), 1, 'persisted nbh must stay identical across 412, 503, timeout, and retries')
+
+            # Stale nbh from >2 hours ago mints a fresh UUID for a new day/session
+            fresh_nbh = allocator.load_or_create_nbh(nbh_file, 'llm-ds41', max_age_s=7200.0, clock_fn=lambda: time.time() + 8000.0)
+            self.assertNotEqual(str(fresh_nbh), seen_nbhs[0])
 
             # Clearing persisted nbh mints a new UUID for the next session lifecycle
             allocator.clear_persisted_nbh(nbh_file)
@@ -555,6 +565,633 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
             sm.update_policy({'enabled': False})
             self.assertEqual(mgr.state, 'off')
             self.assertEqual(mgr.stops[-1], '定时总开关已关闭')
+
+    def test_three_tier_backoff_and_429_rate_limit_escalation(self):
+        # Fast: 8-15s normal, >=60s on HTTP 429
+        self.assertEqual(allocator.jitter_delay(1, rng=lambda a, b: a, backoff_profile='fast'), 8.0)
+        self.assertEqual(allocator.jitter_delay(4, rng=lambda a, b: b, backoff_profile='fast'), 15.0)
+        self.assertGreaterEqual(allocator.jitter_delay(1, rng=lambda a, b: a, backoff_profile='fast', is_rate_limited=True), 60.0)
+        self.assertGreaterEqual(allocator.jitter_delay(1, retry_after=120, rng=lambda a, b: a, backoff_profile='fast', is_rate_limited=True), 120.0)
+
+        # Balanced: 20-35s normal, >=60s on HTTP 429
+        self.assertEqual(allocator.jitter_delay(1, rng=lambda a, b: a, backoff_profile='balanced'), 20.0)
+        self.assertEqual(allocator.jitter_delay(5, rng=lambda a, b: b, backoff_profile='balanced'), 35.0)
+        self.assertGreaterEqual(allocator.jitter_delay(2, rng=lambda a, b: a, backoff_profile='balanced', is_rate_limited=True), 60.0)
+
+        # Gentle: 35-55s first 2, 90-150s after, >=90s on HTTP 429
+        self.assertGreaterEqual(allocator.jitter_delay(1, rng=lambda a, b: a, backoff_profile='gentle', is_rate_limited=True), 90.0)
+
+        # Bounded progressive 503 relaxation (steps up on long streaks, stays capped, resets when consecutive_503=0)
+        self.assertEqual(allocator.jitter_delay(5, rng=lambda a, b: 0.0, backoff_profile='gentle', consecutive_503=5), 120.0)
+        self.assertEqual(allocator.jitter_delay(6, rng=lambda a, b: 0.0, backoff_profile='gentle', consecutive_503=6), 150.0)
+        self.assertEqual(allocator.jitter_delay(12, rng=lambda a, b: 0.0, backoff_profile='gentle', consecutive_503=12), 210.0)
+        self.assertEqual(allocator.jitter_delay(7, rng=lambda a, b: 0.0, backoff_profile='balanced', consecutive_503=7), 47.5)
+        self.assertEqual(allocator.jitter_delay(16, rng=lambda a, b: 0.0, backoff_profile='balanced', consecutive_503=16), 75.0)
+        self.assertEqual(allocator.jitter_delay(11, rng=lambda a, b: 0.0, backoff_profile='fast', consecutive_503=11), 22.5)
+        self.assertEqual(allocator.jitter_delay(25, rng=lambda a, b: 0.0, backoff_profile='fast', consecutive_503=25), 37.5)
+        # Reset back to 0 restores base cadence immediately
+        self.assertEqual(allocator.jitter_delay(26, rng=lambda a, b: 0.0, backoff_profile='fast', consecutive_503=0), 11.5)
+
+    def test_safe_to_clear_nbh_rules_across_error_types(self):
+        import threading
+
+        # 1. Explicit 412 stockout -> safe_to_clear_nbh=True
+        class Client412:
+            def get_consumption_user_info(self):
+                return type('I', (), {'paid_compute_units_balance': 500.0})()
+            def assign(self, nbh, **kw):
+                raise FakeTooMany('412')
+            def list_assignments(self):
+                return []
+
+        with self.assertRaises(allocator.AllocationError) as c412:
+            allocator.grab_with_client('llm-ds41', FakeState(Client412()), no_wait=True, **self._alloc_kwargs())
+        self.assertEqual(c412.exception.code, 5)
+        self.assertTrue(c412.exception.safe_to_clear_nbh)
+
+        # 2. Uncertain HTTP 503 until timeout -> safe_to_clear_nbh=False (preserve nbh for GET reconciliation)
+        class Client503:
+            def get_consumption_user_info(self):
+                return type('I', (), {'paid_compute_units_balance': 500.0})()
+            def assign(self, nbh, **kw):
+                raise FakeReqErr(503)
+            def list_assignments(self):
+                return []
+
+        now = [0.0]
+        with self.assertRaises(allocator.AllocationError) as c503:
+            allocator.grab_with_client(
+                'llm-ds41', FakeState(Client503()), queue_timeout_s=2.0, no_wait=False,
+                clock_fn=lambda: now[0], sleep_fn=lambda _s: now.__setitem__(0, now[0] + 5.0),
+                **{k: v for k, v in self._alloc_kwargs().items() if k != 'sleep_fn'}
+            )
+        self.assertEqual(c503.exception.code, 7)
+        self.assertFalse(c503.exception.safe_to_clear_nbh)
+
+        # 2b. Explicit HTTP 429 rate-limit until timeout with empty cloud -> safe_to_clear_nbh=True
+        class Client429:
+            def get_consumption_user_info(self):
+                return type('I', (), {'paid_compute_units_balance': 500.0})()
+            def assign(self, nbh, **kw):
+                raise FakeReqErr(429)
+            def list_assignments(self):
+                return []
+
+        now429 = [0.0]
+        with self.assertRaises(allocator.AllocationError) as c429:
+            allocator.grab_with_client(
+                'llm-ds41', FakeState(Client429()), queue_timeout_s=2.0, no_wait=False,
+                clock_fn=lambda: now429[0], sleep_fn=lambda _s: now429.__setitem__(0, now429[0] + 5.0),
+                **{k: v for k, v in self._alloc_kwargs().items() if k != 'sleep_fn'}
+            )
+        self.assertEqual(c429.exception.code, 7)
+        self.assertTrue(c429.exception.safe_to_clear_nbh)
+
+        # 3. Uncertain network timeout -> safe_to_clear_nbh=False (must keep nbh)
+        class ClientNetTimeout:
+            def get_consumption_user_info(self):
+                return type('I', (), {'paid_compute_units_balance': 500.0})()
+            def assign(self, nbh, **kw):
+                raise FakeTimeout('read timeout')
+            def list_assignments(self):
+                return []
+
+        now2 = [0.0]
+        with self.assertRaises(allocator.AllocationError) as cnet:
+            allocator.grab_with_client(
+                'llm-ds41', FakeState(ClientNetTimeout()), queue_timeout_s=2.0, no_wait=False,
+                clock_fn=lambda: now2[0], sleep_fn=lambda _s: now2.__setitem__(0, now2[0] + 5.0),
+                **{k: v for k, v in self._alloc_kwargs().items() if k != 'sleep_fn'}
+            )
+        self.assertEqual(cnet.exception.code, 8)
+        self.assertFalse(cnet.exception.safe_to_clear_nbh)
+
+        # 4. Cancelled with clean sweep -> safe_to_clear_nbh=True; sweep failure -> False
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(allocator.AllocationError) as ccan_ok:
+            allocator.grab_with_client('llm-ds41', FakeState(Client503()), cancel_event=ev, **self._alloc_kwargs())
+        self.assertEqual(ccan_ok.exception.code, 130)
+        self.assertTrue(ccan_ok.exception.safe_to_clear_nbh)
+
+        class ClientSweepFail(Client503):
+            def list_assignments(self):
+                raise RuntimeError('network down')
+
+        with self.assertRaises(allocator.AllocationError) as ccan_fail:
+            allocator.grab_with_client('llm-ds41', FakeState(ClientSweepFail()), cancel_event=ev, **self._alloc_kwargs())
+        self.assertEqual(ccan_fail.exception.code, 130)
+        self.assertFalse(ccan_fail.exception.safe_to_clear_nbh)
+
+    def test_stop_cloud_respects_clear_nbh_flag(self):
+        import llm
+        with tempfile.TemporaryDirectory() as td:
+            old_state, old_sess, old_log = llm.STATE, llm.SESSION, llm.LOG
+            old_alive = llm.session_alive
+            try:
+                llm.STATE = td
+                llm.SESSION = os.path.join(td, 'session.json')
+                llm.LOG = os.path.join(td, 'llm.log')
+                llm.session_alive = lambda: False
+                nbh_path = os.path.join(td, 'allocator_nbh.json')
+                with open(nbh_path, 'w', encoding='utf-8') as f:
+                    f.write('{"nbh":"11111111-1111-1111-1111-111111111111","session":"llm-ds41"}')
+
+                # Unallocated stop with clear_nbh=False preserves nbh
+                llm.stop_cloud({'name': 'llm-ds41', 't0': None, 'stages': {}}, 'hot reload', clear_nbh=False)
+                self.assertTrue(os.path.exists(nbh_path))
+
+                # Unallocated stop with clear_nbh=True removes nbh after confirming session_alive() is False
+                llm.stop_cloud({'name': 'llm-ds41', 't0': None, 'stages': {}}, 'window end', clear_nbh=True)
+                self.assertFalse(os.path.exists(nbh_path))
+            finally:
+                llm.STATE, llm.SESSION, llm.LOG = old_state, old_sess, old_log
+                llm.session_alive = old_alive
+
+    def test_scheduler_restart_recovery_clears_stale_status_and_auto_resumes(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            # Simulate schedules.json left behind after desktop app restarted mid-grab
+            raw_cfg = {
+                'enabled': True,
+                'skip_remaining_today': True,
+                'warmup_hold_min': 30,
+                'auto_start_tunnel': False,
+                'prevent_system_sleep': False,
+                'backoff_profile': 'balanced',
+                'daily_grabbed_date': '',
+                'daily_grabbed_slot_id': '',
+                'slots': [{
+                    'id': 'sch_work',
+                    'label': '工作日',
+                    'start_time': '05:00',
+                    'end_time': '15:00',
+                    'repeat': 'workdays',
+                    'days': [1, 2, 3, 4, 5],
+                    'stop_at_end': False,
+                    'enabled': True,
+                    'last_grabbed_window_key': '',
+                    'last_attempt_window_key': '2026-12-24_sch_work_05:00_15:00',
+                    'last_status': '正在排队抢卡',
+                }],
+                'history': [],
+            }
+            with open(os.path.join(td, 'schedules.json'), 'w', encoding='utf-8') as f:
+                json.dump(raw_cfg, f, ensure_ascii=False)
+
+            class _FakeMgr:
+                def __init__(self):
+                    self.state = 'off'
+                    self.fail_until = 0.0
+                    self.calls = []
+                def status(self):
+                    return {'state': self.state, 'allocated': False, 'stages': {}, 'active': 0, 'last_error': '', 'last_stop': None}
+                def start_scheduled(self, queue_timeout_s, backoff_profile='gentle', warmup_hold_min=30, slot_label=''):
+                    self.calls.append((queue_timeout_s, backoff_profile, warmup_hold_min, slot_label))
+                    self.state = 'starting'
+                    return True
+                def request_stop(self, reason, preserve_nbh=False):
+                    self.state = 'off'
+
+            mgr = _FakeMgr()
+            sm = scheduler.ScheduleManager(td, mgr=mgr)
+
+            # Before first tick: must NEVER claim '正在排队抢卡' or active_now=True while mgr_state=='off'
+            pub_before = sm.get_public_state(dt.datetime(2026, 12, 24, 8, 40), mgr_state='off')
+            slot_before = pub_before['slots'][0]
+            self.assertNotIn('正在', slot_before['computed_status'])
+            self.assertEqual(slot_before['computed_status'], '重启待续抢')
+            self.assertEqual(pub_before['active_slot_id'], '')
+            self.assertFalse(pub_before['next_window']['active_now'])
+
+            # Outside the old window (16:00), stale status must show '等待时段'
+            pub_after_win = sm.get_public_state(dt.datetime(2026, 12, 24, 16, 0), mgr_state='off')
+            self.assertEqual(pub_after_win['slots'][0]['computed_status'], '等待时段')
+
+            # Inside the active window: first tick auto-resumes with persisted backoff_profile and logs 'resume'
+            sm.tick(dt.datetime(2026, 12, 24, 8, 40))
+            self.assertEqual(len(mgr.calls), 1)
+            self.assertEqual(mgr.calls[0][1], 'balanced')
+            pub_live = sm.get_public_state(dt.datetime(2026, 12, 24, 8, 41), mgr_state='starting')
+            self.assertEqual(pub_live['slots'][0]['computed_status'], '正在抢卡')
+            self.assertTrue(pub_live['next_window']['active_now'])
+            self.assertEqual(pub_live['history'][0]['kind'], 'resume')
+            self.assertIn('重启', pub_live['history'][0]['message'])
+
+    def test_manual_cancel_pauses_window_exposes_retry_and_hot_switches_cadence(self):
+        with tempfile.TemporaryDirectory() as td:
+            class _FakeMgr:
+                def __init__(self):
+                    self.state = 'off'
+                    self.allocated = False
+                    self.stages = {}
+                    self.last_error = ''
+                    self.last_stop = None
+                    self.fail_until = 0.0
+                    self.calls = []
+                    self.stops = []
+
+                def status(self):
+                    return {
+                        'state': self.state,
+                        'allocated': self.allocated,
+                        'stages': dict(self.stages),
+                        'active': 0,
+                        'last_error': self.last_error,
+                        'last_stop': self.last_stop,
+                    }
+
+                def start_scheduled(self, queue_timeout_s, backoff_profile='gentle', warmup_hold_min=30, slot_label=''):
+                    self.calls.append((queue_timeout_s, backoff_profile, slot_label))
+                    self.state = 'starting'
+                    self.allocated = False
+                    self.stages = {}
+                    self.last_error = ''
+                    return True
+
+                def request_stop(self, reason, preserve_nbh=False):
+                    self.stops.append((reason, preserve_nbh))
+                    self.state = 'off'
+                    self.last_stop = {'reason': reason}
+
+            mgr = _FakeMgr()
+            sm = scheduler.ScheduleManager(td, mgr=mgr)
+            sm.update_policy({'enabled': True, 'prevent_system_sleep': False, 'backoff_profile': 'gentle'})
+            with self.assertRaises(ValueError):
+                sm.update_policy({'backoff_profile': 'turbo'})
+            slot = sm.upsert_slot({
+                'label': '工作日', 'start_time': '05:00', 'end_time': '15:00', 'repeat': 'workdays', 'enabled': True,
+            }, now_dt=dt.datetime(2026, 12, 24, 8, 0))
+
+            # 1. Start queueing with gentle cadence
+            sm.tick(dt.datetime(2026, 12, 24, 8, 5))
+            self.assertEqual(len(mgr.calls), 1)
+            self.assertEqual(mgr.calls[0][1], 'gentle')
+
+            # 2. Hot-switch cadence to fast while queueing -> cancels with preserve_nbh=True and resumes with fast
+            sm.update_policy({'backoff_profile': 'fast'})
+            self.assertEqual(mgr.stops[-1], ('切换抢卡重试节奏', True))
+            sm.tick(dt.datetime(2026, 12, 24, 8, 6))
+            self.assertEqual(len(mgr.calls), 2)
+            self.assertEqual(mgr.calls[1][1], 'fast')
+
+            # 3. User clicks top-right cancel -> pauses window with '已手动取消', does NOT auto-restart on next tick
+            mgr.state = 'off'
+            mgr.last_error = ''
+            mgr.last_stop = {'reason': 'console manual stop'}
+            sm.tick(dt.datetime(2026, 12, 24, 8, 10))
+            sm.tick(dt.datetime(2026, 12, 24, 8, 11))
+            self.assertEqual(len(mgr.calls), 2, 'manual cancel must not auto-restart on subsequent ticks')
+            pub_cancelled = sm.get_public_state(dt.datetime(2026, 12, 24, 8, 12), mgr_state='off')
+            s_row = pub_cancelled['slots'][0]
+            self.assertEqual(s_row['computed_status'], '已手动取消')
+            self.assertTrue(s_row['can_retry_now'])
+            self.assertEqual(pub_cancelled['active_slot_id'], '')
+            self.assertFalse(pub_cancelled['next_window']['active_now'])
+
+            # 4. User clicks inline '立即重抢' -> clears fail cooldown and resumes immediately
+            mgr.fail_until = time.time() + 120.0
+            pub_retried = sm.retry_slot(slot['id'], now_dt=dt.datetime(2026, 12, 24, 8, 15))
+            self.assertEqual(len(mgr.calls), 3)
+            self.assertEqual(mgr.calls[2][1], 'fast')
+            self.assertEqual(pub_retried['slots'][0]['computed_status'], '正在抢卡')
+            self.assertFalse(pub_retried['slots'][0]['can_retry_now'])
+            self.assertEqual(pub_retried['history'][0]['kind'], 'resume')
+
+    def test_gateway_schedule_retry_route(self):
+        import io
+        import json
+        from core import auth, gateway, ledger
+
+        class _BufHandler:
+            def __init__(self, command, headers):
+                self.command = command
+                self.headers = headers
+                self.code = None
+                self.resp_headers = {}
+                self.wfile = io.BytesIO()
+                self.close_connection = False
+
+            def send_response(self, code):
+                self.code = code
+
+            def send_header(self, k, v):
+                self.resp_headers[k] = v
+
+            def end_headers(self):
+                pass
+
+            def json_body(self):
+                return json.loads(self.wfile.getvalue().decode('utf-8'))
+
+        with tempfile.TemporaryDirectory() as td:
+            auth_mgr = auth.AuthManager(td)
+            adm = auth_mgr.ensure_initialized()
+            led = ledger.BillingLedger(td)
+
+            class _FakeMgr:
+                def __init__(self):
+                    self.state = 'off'
+                    self.fail_until = 0.0
+                    self.calls = 0
+
+                def status(self):
+                    return {'state': self.state, 'allocated': False, 'stages': {}, 'steps': [], 'active': 0, 'last_error': '', 'last_stop': {'reason': 'console manual stop'}}
+
+                def start_scheduled(self, queue_timeout_s, backoff_profile='gentle', warmup_hold_min=30, slot_label=''):
+                    self.calls += 1
+                    self.state = 'starting'
+                    return True
+
+                def request_stop(self, reason, preserve_nbh=False):
+                    self.state = 'off'
+
+            mgr = _FakeMgr()
+            sm = scheduler.ScheduleManager(td, mgr=mgr)
+            sm.update_policy({'enabled': True, 'prevent_system_sleep': False})
+            # 00:00-23:59 slot guarantees always inside current Beijing time window
+            slot = sm.upsert_slot({'label': '全天', 'start_time': '00:00', 'end_time': '23:59', 'repeat': 'daily', 'enabled': True})
+            sm.tick()
+            mgr.state = 'off'
+            sm.tick()  # marks manual cancel
+
+            ctx = {
+                'auth': auth_mgr,
+                'mgr': mgr,
+                'ledger': led,
+                'scheduler': sm,
+                'get_settings': lambda: {'model_gen': '1214', 'engram_mode': 'full', 'context': 262144},
+                'get_layout_info': lambda mg, img, ctx_v: {'name': '262K-vision', 'SPEED': 105.4},
+                'get_cached_balance': lambda: 100.0,
+                'get_orphans': lambda: [],
+                'tunnel': type('T', (), {'status': lambda self: {'running': False, 'url': ''}})(),
+                'host': '127.0.0.1',
+                'port': 18080,
+            }
+            hdrs = {'Authorization': 'Bearer ' + adm}
+
+            # Valid retry -> 200 and resumes grabbing
+            h1 = _BufHandler('POST', hdrs)
+            gateway.handle_admin_request(h1, '/api/admin/schedules/slot/' + slot['id'] + '/retry', '', b'{}', '127.0.0.1', ctx)
+            self.assertEqual(h1.code, 200)
+            self.assertTrue(h1.json_body()['ok'])
+            self.assertEqual(mgr.calls, 2)
+
+            # Retry while already running -> 400
+            h2 = _BufHandler('POST', hdrs)
+            gateway.handle_admin_request(h2, '/api/admin/schedules/slot/' + slot['id'] + '/retry', '', b'{}', '127.0.0.1', ctx)
+            self.assertEqual(h2.code, 400)
+
+            # Unknown slot when off -> 404
+            mgr.state = 'off'
+            h3 = _BufHandler('POST', hdrs)
+            gateway.handle_admin_request(h3, '/api/admin/schedules/slot/sch_missing/retry', '', b'{}', '127.0.0.1', ctx)
+            self.assertEqual(h3.code, 404)
+
+    def test_external_g4_auto_yield_and_adopt_ready_daily_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            class _FakeMgr:
+                def __init__(self):
+                    self.state = 'off'
+                    self.fail_until = 0.0
+                    self.orphans = []
+                    self.calls = []
+                    self.stops = []
+
+                def status(self):
+                    return {'state': self.state, 'allocated': False, 'stages': {}, 'active': 0, 'last_error': '', 'last_stop': None}
+
+                def start_scheduled(self, queue_timeout_s, backoff_profile='gentle', warmup_hold_min=30, slot_label=''):
+                    self.calls.append((queue_timeout_s, backoff_profile, slot_label))
+                    self.state = 'starting'
+                    return True
+
+                def request_stop(self, reason, preserve_nbh=False):
+                    self.stops.append(reason)
+                    self.state = 'off'
+
+            tunnels = []
+            mgr = _FakeMgr()
+            ext_g4 = {
+                'name': '?',
+                'endpoint': 'gpu-g4-s-ext-100',
+                'accelerator': 'G4',
+                'adoptable': True,
+                'display': 'G4 (gpu-g4-s-ext-100)',
+            }
+            mgr.orphans = [ext_g4]
+            sm = scheduler.ScheduleManager(td, mgr=mgr, on_auto_tunnel=lambda: tunnels.append(1))
+            sm.update_policy({'enabled': True, 'skip_remaining_today': True, 'auto_start_tunnel': True, 'prevent_system_sleep': False})
+            s_morn = sm.upsert_slot({'label': '上午', 'start_time': '08:00', 'end_time': '12:00', 'repeat': 'daily', 'enabled': True})
+            sm.upsert_slot({'label': '下午', 'start_time': '14:00', 'end_time': '18:00', 'repeat': 'daily', 'enabled': True})
+
+            # 1. External G4 present -> scheduler auto-yields (0 start calls) and deduplicates history
+            sm.tick(dt.datetime(2026, 12, 24, 9, 0))
+            sm.tick(dt.datetime(2026, 12, 24, 9, 1))
+            self.assertEqual(len(mgr.calls), 0, 'must auto-yield when external cloud G4 exists')
+            pub = sm.get_public_state(dt.datetime(2026, 12, 24, 9, 2), mgr_state='off')
+            self.assertTrue(pub['external_g4_yield'])
+            self.assertEqual(pub['slots'][0]['computed_status'], '外部 G4 避让中')
+            self.assertFalse(pub['slots'][0]['can_retry_now'])
+            yield_hist = [h for h in pub['history'] if '外部 G4' in h['message']]
+            self.assertEqual(len(yield_hist), 1, 'yield history must be deduplicated per endpoint')
+            with self.assertRaises(ValueError):
+                sm.retry_slot(s_morn['id'], now_dt=dt.datetime(2026, 12, 24, 9, 2))
+
+            # 2. External G4 released -> scheduler automatically resumes grabbing on next tick
+            mgr.orphans = []
+            sm.tick(dt.datetime(2026, 12, 24, 9, 5))
+            self.assertEqual(len(mgr.calls), 1)
+            self.assertEqual(mgr.state, 'starting')
+
+            # 3. External G4 appears while queueing unallocated -> cancels queue cleanly to yield
+            mgr.orphans = [ext_g4]
+            sm.tick(dt.datetime(2026, 12, 24, 9, 6))
+            self.assertEqual(mgr.state, 'off')
+            self.assertEqual(len(mgr.stops), 1)
+            self.assertIn('外部', mgr.stops[0])
+
+            # 4. External G4 adopted and reaches READY -> sets daily lock, triggers auto tunnel, skips afternoon slot
+            mgr.orphans = []
+            mgr.state = 'ready'
+            sm.mark_external_g4_ready(endpoint='gpu-g4-s-ext-100', now_dt=dt.datetime(2026, 12, 24, 9, 15))
+            deadline = time.time() + 1.0
+            while not tunnels and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(tunnels), 1)
+            pub_ready = sm.get_public_state(dt.datetime(2026, 12, 24, 9, 20), mgr_state='ready')
+            self.assertTrue(pub_ready['daily_locked_today'])
+            self.assertEqual(pub_ready['history'][0]['kind'], 'ready')
+            self.assertIn('gpu-g4-s-ext-100', pub_ready['history'][0]['message'])
+
+            # Afternoon slot is skipped on same day after external G4 is stopped
+            mgr.state = 'off'
+            sm.tick(dt.datetime(2026, 12, 24, 15, 0))
+            self.assertEqual(len(mgr.calls), 1, 'daily lock from adopted external G4 must skip remaining slots today')
+
+    def test_gateway_orphan_adopt_refresh_and_clean_routes(self):
+        import io
+        import json
+        from core import auth, gateway, ledger
+
+        class _BufHandler:
+            def __init__(self, command, headers):
+                self.command = command
+                self.headers = headers
+                self.code = None
+                self.resp_headers = {}
+                self.wfile = io.BytesIO()
+                self.close_connection = False
+
+            def send_response(self, code):
+                self.code = code
+
+            def send_header(self, k, v):
+                self.resp_headers[k] = v
+
+            def end_headers(self):
+                pass
+
+            def json_body(self):
+                return json.loads(self.wfile.getvalue().decode('utf-8'))
+
+        with tempfile.TemporaryDirectory() as td:
+            auth_mgr = auth.AuthManager(td)
+            adm = auth_mgr.ensure_initialized()
+            led = ledger.BillingLedger(td)
+            adopted = []
+            cleaned = []
+            saved = []
+            orphans_box = [{'name': '?', 'endpoint': 'gpu-g4-s-demo-1', 'accelerator': 'G4', 'adoptable': True, 'display': 'G4 (gpu-g4-s-demo-1)'}]
+
+            class _FakeMgr:
+                def __init__(self):
+                    self.state = 'off'
+
+                def status(self):
+                    return {'state': self.state, 'allocated': False, 'stages': {}, 'steps': [], 'active': 0}
+
+            mgr = _FakeMgr()
+
+            def _adopt(ep=''):
+                if ep == 'gpu-t4-bad':
+                    raise ValueError('只能接管 G4 显卡实例')
+                adopted.append(ep)
+                mgr.state = 'starting'
+                orphans_box.clear()
+                return True
+
+            ctx = {
+                'auth': auth_mgr,
+                'mgr': mgr,
+                'ledger': led,
+                'scheduler': None,
+                'get_settings': lambda: {'model_gen': '1214', 'engram_mode': 'full', 'context': 262144},
+                'save_settings': lambda d: (saved.append(dict(d)), dict(d))[1],
+                'get_layout_info': lambda mg, img, ctx_v: {'name': '262K-vision', 'SPEED': 105.4},
+                'get_cached_balance': lambda: 100.0,
+                'get_orphans': lambda: list(orphans_box),
+                'refresh_orphans': lambda: list(orphans_box),
+                'adopt_external': _adopt,
+                'clean_orphans': lambda ep='': (cleaned.append(ep), [ep or 'all'])[1],
+                'tunnel': type('T', (), {'status': lambda self: {'running': False, 'url': ''}})(),
+                'host': '127.0.0.1',
+                'port': 18080,
+            }
+            hdrs = {'Authorization': 'Bearer ' + adm}
+
+            # Refresh
+            h_ref = _BufHandler('POST', hdrs)
+            gateway.handle_admin_request(h_ref, '/api/admin/orphans/refresh', '', b'{}', '127.0.0.1', ctx)
+            self.assertEqual(h_ref.code, 200)
+            self.assertEqual(len(h_ref.json_body()['orphans']), 1)
+
+            # Reject non-G4 with 400
+            h_bad = _BufHandler('POST', hdrs)
+            gateway.handle_admin_request(h_bad, '/api/admin/orphans/adopt', '', b'{"endpoint":"gpu-t4-bad"}', '127.0.0.1', ctx)
+            self.assertEqual(h_bad.code, 400)
+
+            # Adopt G4 with settings patch -> 202
+            h_ok = _BufHandler('POST', hdrs)
+            body_ok = json.dumps({'endpoint': 'gpu-g4-s-demo-1', 'settings': {'context': 131072}}).encode('utf-8')
+            gateway.handle_admin_request(h_ok, '/api/admin/orphans/adopt', '', body_ok, '127.0.0.1', ctx)
+            self.assertEqual(h_ok.code, 202)
+            self.assertEqual(adopted, ['gpu-g4-s-demo-1'])
+            self.assertEqual(saved, [{'context': 131072}])
+
+            # Adopt while busy -> 409
+            h_busy = _BufHandler('POST', hdrs)
+            gateway.handle_admin_request(h_busy, '/api/admin/orphans/adopt', '', b'{}', '127.0.0.1', ctx)
+            self.assertEqual(h_busy.code, 409)
+
+            # Clean endpoint -> 200
+            h_cln = _BufHandler('POST', hdrs)
+            gateway.handle_admin_request(h_cln, '/api/admin/orphans/clean', '', b'{"endpoint":"gpu-g4-s-demo-1"}', '127.0.0.1', ctx)
+            self.assertEqual(h_cln.code, 200)
+            self.assertEqual(cleaned, ['gpu-g4-s-demo-1'])
+
+    def test_scheduler_waits_for_initial_cloud_scan_before_starting(self):
+        import llm
+        with tempfile.TemporaryDirectory() as td:
+            class _FakeMgr:
+                def __init__(self):
+                    self.state = 'off'
+                    self.fail_until = 0.0
+                    self.orphans = []
+                    self.scan_pending = True
+                    self.calls = []
+
+                def is_initial_cloud_scan_pending(self):
+                    return self.scan_pending
+
+                def status(self):
+                    return {'state': self.state, 'allocated': False, 'stages': {}, 'active': 0, 'last_error': '', 'last_stop': None}
+
+                def start_scheduled(self, *a, **kw):
+                    self.calls.append(a)
+                    self.state = 'starting'
+                    return True
+
+                def request_stop(self, reason, preserve_nbh=False):
+                    self.state = 'off'
+
+            mgr = _FakeMgr()
+            sm = scheduler.ScheduleManager(td, mgr=mgr)
+            sm.update_policy({'enabled': True, 'prevent_system_sleep': False})
+            sm.upsert_slot({'label': '工作日', 'start_time': '05:00', 'end_time': '15:00', 'repeat': 'daily', 'enabled': True})
+
+            # While startup cloud scan is still running -> MUST NOT start grabbing!
+            sm.tick(dt.datetime(2026, 12, 24, 9, 22))
+            self.assertEqual(mgr.calls, [], 'scheduler must wait for startup cloud scan before starting')
+            pub_wait = sm.get_public_state(dt.datetime(2026, 12, 24, 9, 22), mgr_state='off')
+            self.assertEqual(pub_wait['slots'][0]['computed_status'], '启动扫描云端中')
+
+            # Startup scan completes and finds user's web-grabbed G4 -> yields directly with ZERO starts!
+            mgr.orphans = [{'name': '?', 'endpoint': 'gpu-g4-s-web-1', 'accelerator': 'G4', 'adoptable': True, 'display': 'G4 (gpu-g4-s-web-1)'}]
+            mgr.scan_pending = False
+            sm.tick(dt.datetime(2026, 12, 24, 9, 22, 10))
+            self.assertEqual(mgr.calls, [], 'must transition straight to external G4 yield with 0 grab starts')
+            pub_yield = sm.get_public_state(dt.datetime(2026, 12, 24, 9, 22, 10), mgr_state='off')
+            self.assertEqual(pub_yield['slots'][0]['computed_status'], '外部 G4 避让中')
+
+            # Verify real Manager's scan barrier and deduplicated external G4 notification
+            real_mgr = llm.Manager()
+            notes = []
+            real_mgr.on_notify = lambda k, t, m: notes.append((k, t, m))
+            self.assertFalse(real_mgr.is_initial_cloud_scan_pending())
+            real_mgr._cloud_scan_started = True
+            real_mgr._cloud_scan_started_at = time.time()
+            self.assertTrue(real_mgr.is_initial_cloud_scan_pending())
+            real_mgr._initial_cloud_scan_done.set()
+            self.assertFalse(real_mgr.is_initial_cloud_scan_pending())
+            real_mgr.orphans = [{'name': '?', 'endpoint': 'gpu-g4-s-web-1', 'accelerator': 'G4', 'adoptable': True, 'display': 'G4 (gpu-g4-s-web-1)'}]
+            real_mgr._notify_new_external_g4()
+            real_mgr._notify_new_external_g4()  # deduplicated
+            deadline = time.time() + 1.0
+            while not notes and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(notes), 1)
+            self.assertIn('gpu-g4-s-web-1', notes[0][2])
 
 
 if __name__ == '__main__':

@@ -195,6 +195,7 @@ def build_admin_state(ctx):
         },
         'schedule': ctx['scheduler'].get_public_state(mgr_state=st['state']) if ctx.get('scheduler') else None,
         'accel': ctx['get_accel_status']() if ctx.get('get_accel_status') else None,
+        'colab_auth': ctx['get_colab_auth_status']() if ctx.get('get_colab_auth_status') else None,
         'desktop_mode': bool(ctx.get('desktop_mode', False)),
         'last_notification': ctx['notifier'].last_notification() if ctx.get('notifier') else None,
         'desktop_embedded': bool(ctx.get('desktop_mode')),
@@ -304,8 +305,54 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         return _send_json(handler, 200, {'ok': True, 'settings': saved})
 
     if path == '/api/admin/orphans/clean' and handler.command == 'POST':
-        cleaned = ctx['clean_orphans']()
-        return _send_json(handler, 200, {'ok': True, 'cleaned': cleaned})
+        payload = _read_json(body)
+        ep = str(payload.get('endpoint') or '').strip()
+        fn = ctx['clean_orphans']
+        try:
+            cleaned = fn(ep)
+        except TypeError:
+            cleaned = fn()
+        return _send_json(handler, 200, {'ok': True, 'cleaned': cleaned, 'orphans': ctx['get_orphans']()})
+
+    if path == '/api/admin/orphans/refresh' and handler.command == 'POST':
+        fn = ctx.get('refresh_orphans')
+        orphans = fn() if fn else ctx['get_orphans']()
+        return _send_json(handler, 200, {'ok': True, 'orphans': orphans})
+
+    if path == '/api/admin/orphans/adopt' and handler.command == 'POST':
+        payload = _read_json(body)
+        ep = str(payload.get('endpoint') or '').strip()
+        settings_patch = payload.get('settings') if isinstance(payload.get('settings'), dict) else None
+        if settings_patch is None:
+            runtime_keys = ('model_gen', 'engram_mode', 'context', 'images', 'draft', 'uncensor', 'build_cache', 'idle_enabled', 'idle_min', 'max_hours')
+            patch = {k: payload[k] for k in runtime_keys if k in payload}
+            if patch:
+                settings_patch = patch
+        if mgr.state != 'off':
+            return _send_json(
+                handler,
+                409,
+                {'error': {'code': 409, 'message': '当前已有 G4 正在运行或排队中，请先取消排队或退租后再接管外部实例'}},
+            )
+        if settings_patch:
+            try:
+                ctx['save_settings'](settings_patch)
+            except ValueError as exc:
+                return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        adopt_fn = ctx.get('adopt_external')
+        if not adopt_fn:
+            return _send_json(handler, 501, {'error': {'code': 501, 'message': 'adopt_external unavailable'}})
+        try:
+            started = adopt_fn(ep)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        if not started:
+            return _send_json(
+                handler,
+                409,
+                {'error': {'code': 409, 'message': '当前状态无法接管外部实例，请稍后重试'}},
+            )
+        return _send_json(handler, 202, {'ok': True, 'state': mgr.status(), 'orphans': ctx['get_orphans']()})
 
     if path == '/api/admin/keys' and handler.command == 'GET':
         return _send_json(handler, 200, {'keys': auth_mgr.list_client_keys(include_raw=True)})
@@ -496,6 +543,19 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
         return _send_json(handler, 200, {'ok': True, 'slot': slot, 'schedule': sch.get_public_state(mgr_state=mgr.status().get('state', 'off'))})
 
+    if path.startswith('/api/admin/schedules/slot/') and path.endswith('/retry') and handler.command == 'POST':
+        sch = ctx.get('scheduler')
+        sid = path[len('/api/admin/schedules/slot/'):-len('/retry')].strip('/')
+        if not sid or '/' in sid:
+            return _send_json(handler, 404, {'error': {'code': 404, 'message': 'schedule slot not found'}})
+        try:
+            st_out = sch.retry_slot(sid)
+        except KeyError as exc:
+            return _send_json(handler, 404, {'error': {'code': 404, 'message': str(exc).strip("'")}})
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'schedule': st_out})
+
     if path.startswith('/api/admin/schedules/slot/') and handler.command == 'DELETE':
         sch = ctx.get('scheduler')
         sid = path.rsplit('/', 1)[-1]
@@ -579,6 +639,64 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         test_fn = ctx.get('test_cache_url') or (lambda url='': accel_mod.test_cache_url(url))
         res = test_fn(cand)
         return _send_json(handler, 200, res)
+
+    if path == '/api/admin/colab/status' and handler.command == 'GET':
+        ca = ctx.get('colab_auth')
+        if not ca:
+            return _send_json(handler, 503, {'error': {'code': 503, 'message': 'colab auth manager unavailable'}})
+        force = str((qs.get('refresh') or ['0'])[0]).lower() in ('1', 'true', 'yes')
+        st_out = ca.check_status(force=force, verify_remote=True) if force else ca.get_cached_status()
+        if not force and st_out.get('state') == 'checking':
+            st_out = ca.check_status(force=True, verify_remote=True)
+        return _send_json(handler, 200, {'ok': True, 'colab_auth': st_out})
+
+    if path == '/api/admin/colab/install' and handler.command == 'POST':
+        ca = ctx.get('colab_auth')
+        if not ca:
+            return _send_json(handler, 503, {'error': {'code': 503, 'message': 'colab auth manager unavailable'}})
+        try:
+            res = ca.start_install_async()
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 202, res)
+
+    if path == '/api/admin/colab/login/start' and handler.command == 'POST':
+        ca = ctx.get('colab_auth')
+        if not ca:
+            return _send_json(handler, 503, {'error': {'code': 503, 'message': 'colab auth manager unavailable'}})
+        payload = _read_json(body)
+        want_open = bool(payload.get('open_browser', False)) and bool(
+            ctx.get('desktop_mode') or real_ip in ('127.0.0.1', '::1')
+        )
+        try:
+            res = ca.start_login(open_browser=want_open)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        except Exception as exc:
+            return _send_json(handler, 500, {'error': {'code': 500, 'message': str(exc)}})
+        return _send_json(handler, 200, res)
+
+    if path == '/api/admin/colab/login/complete' and handler.command == 'POST':
+        ca = ctx.get('colab_auth')
+        if not ca:
+            return _send_json(handler, 503, {'error': {'code': 503, 'message': 'colab auth manager unavailable'}})
+        payload = _read_json(body)
+        code = str(payload.get('code') or '').strip()
+        flow_id = str(payload.get('flow_id') or '').strip()
+        try:
+            res = ca.complete_login(code, flow_id=flow_id)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        except Exception as exc:
+            return _send_json(handler, 500, {'error': {'code': 500, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'colab_auth': res.get('status')})
+
+    if path == '/api/admin/colab/logout' and handler.command == 'POST':
+        ca = ctx.get('colab_auth')
+        if not ca:
+            return _send_json(handler, 503, {'error': {'code': 503, 'message': 'colab auth manager unavailable'}})
+        res = ca.logout()
+        return _send_json(handler, 200, {'ok': True, 'colab_auth': res.get('status')})
 
     if path == '/api/admin/security' and handler.command == 'GET':
         return _send_json(handler, 200, auth_mgr.security_summary())

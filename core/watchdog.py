@@ -4,8 +4,17 @@ import re
 import time
 
 
+_KNOWN_ACCELS = {'G4', 'H100', 'A100', 'L4', 'V100', 'T4', 'TPU', 'V2-8', 'V5E-1', 'V6E-1', 'CPU'}
+
+
 def parse_colab_sessions_output(out_text):
-    """Parse `colab sessions` output into list of {'name': str, 'raw': str, 'orphan': bool}."""
+    """Parse `colab sessions` output into structured session dicts.
+
+    Supports both modern colab-cli output:
+      `[?] gpu-g4-s-use5a0-abc123 | Hardware: G4 | Shape: Standard | Variant: GPU`
+    and compact/legacy lines:
+      `[?] T4`, `[old-job] A100`.
+    """
     sessions = []
     for line in (out_text or '').splitlines():
         s = line.strip()
@@ -17,7 +26,70 @@ def parse_colab_sessions_output(out_text):
         name = m.group(1).strip()
         if name.lower() in ('info', 'warn', 'error', 'colab'):
             continue
-        sessions.append({'name': name, 'raw': s, 'orphan': name == '?'})
+        rest = s[m.end():].strip()
+        parts = [p.strip() for p in rest.split('|') if p.strip()]
+        endpoint = ''
+        accelerator = ''
+        shape = ''
+        variant = ''
+        for idx, part in enumerate(parts):
+            if ':' in part:
+                k, _, v = part.partition(':')
+                kl = k.strip().lower()
+                val = v.strip()
+                if kl in ('hardware', 'accelerator', 'gpu'):
+                    up = val.upper()
+                    if up not in ('', 'NONE', '-', 'N/A', 'UNKNOWN'):
+                        accelerator = up
+                elif kl == 'shape':
+                    shape = val
+                elif kl == 'variant':
+                    variant = val
+                elif kl == 'endpoint':
+                    endpoint = val
+            elif idx == 0:
+                tok = part.split()[0].strip()
+                tok_up = tok.upper()
+                if tok_up in _KNOWN_ACCELS:
+                    accelerator = tok_up
+                elif '-' in tok and len(tok) >= 6:
+                    endpoint = tok
+                elif not accelerator and tok:
+                    accelerator = tok_up
+        if not accelerator and endpoint:
+            em = re.match(r'^gpu-([a-z0-9]+)-', endpoint, re.IGNORECASE)
+            if em:
+                accelerator = em.group(1).upper()
+            elif endpoint.lower().startswith('tpu-'):
+                accelerator = 'TPU'
+            elif endpoint.lower().startswith('m-s-'):
+                accelerator = 'CPU'
+        if not accelerator and variant.upper() in ('DEFAULT', 'CPU'):
+            accelerator = 'CPU'
+
+        hw_label = accelerator or '未知硬件'
+        adoptable = (accelerator == 'G4')
+        if name == '?':
+            display = ('%s (%s)' % (hw_label, endpoint)) if endpoint else hw_label
+        else:
+            if endpoint:
+                display = '%s · %s (%s)' % (name, hw_label, endpoint)
+            elif hw_label != '未知硬件':
+                display = '%s (%s)' % (name, hw_label)
+            else:
+                display = name
+
+        sessions.append({
+            'name': name,
+            'endpoint': endpoint,
+            'accelerator': accelerator,
+            'shape': shape,
+            'variant': variant,
+            'adoptable': adoptable,
+            'display': display,
+            'raw': s,
+            'orphan': name == '?',
+        })
     return sessions
 
 
@@ -25,6 +97,14 @@ def find_orphan_sessions(sessions_output, managed_session_name):
     """Return active Colab sessions that do not match the managed session name."""
     found = parse_colab_sessions_output(sessions_output)
     return [item for item in found if item['name'] != managed_session_name]
+
+
+def find_adoptable_g4(orphans):
+    """Return the first unmanaged active G4 session dict, or None."""
+    for item in (orphans or []):
+        if isinstance(item, dict) and (item.get('adoptable') or str(item.get('accelerator') or '').upper() == 'G4'):
+            return item
+    return None
 
 
 def parse_vm_activity(raw_text):

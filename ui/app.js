@@ -33,14 +33,21 @@
   var pendingImageUrl = null;
   var toastTimer = null;
   var lastKeysList = [];
+  var lastOrphans = [];
   var revealedKeys = {};
   var latestCreatedKeyId = null;
   var pendingConfirmAction = null;
   var agentModalCtx = { keyId: null, epMode: 'local', snipTab: 'cursor', snippets: {} };
   var lastInputWasKeyboard = false;
-  var schPolicyDraft = { enabled: true, skip_remaining_today: true, prevent_system_sleep: true, auto_start_tunnel: false, warmup_hold_min: 30 };
+  var schPolicyDraft = { enabled: true, skip_remaining_today: true, prevent_system_sleep: true, auto_start_tunnel: false, warmup_hold_min: 30, backoff_profile: 'gentle' };
   var editingSlotId = null;
   var lastScheduleState = null;
+  var schHistFilter = 'all';
+  var lastColabAuth = null;
+  var colabModalAutoPrompted = false;
+  var colabPendingFlowId = '';
+  var colabPendingAuthUrl = '';
+  var colabInstallPollTimer = null;
 
   document.addEventListener('keydown', function (ev) { if (ev.key === 'Tab') lastInputWasKeyboard = true; }, true);
   document.addEventListener('pointerdown', function () { lastInputWasKeyboard = false; }, true);
@@ -284,11 +291,41 @@
       $('cf-domain').value = tun.config.domain || '';
     }
 
-    // Orphans warning
+    // Orphans / unmanaged cloud instances banner
     var orphans = st.orphans || [];
-    $('orphan-banner').hidden = orphans.length === 0;
+    lastOrphans = orphans;
+    var obEl = $('orphan-banner');
+    obEl.hidden = orphans.length === 0;
     if (orphans.length) {
-      $('orphan-list').textContent = orphans.map(function (o) { return o.name; }).join(', ');
+      var adoptableG4 = orphans.find(function (o) {
+        return o && (o.adoptable || String(o.accelerator || '').toUpperCase() === 'G4');
+      });
+      var dispList = orphans.map(function (o) {
+        if (o && o.display) return o.display;
+        if (o && o.endpoint) return (o.accelerator || o.name || '?') + ' (' + o.endpoint + ')';
+        return (o && o.name) || '?';
+      }).join(' 、 ');
+      $('orphan-list').textContent = dispList;
+      var adoptBtn = $('btn-adopt-orphan');
+      var cleanBtn = $('btn-clean-orphans');
+      if (adoptableG4) {
+        obEl.className = 'banner banner-adopt';
+        $('orphan-prefix').textContent = '检测到云端已有活跃 G4 实例：';
+        $('orphan-hint').textContent = (gState === 'off')
+          ? '（定时抢卡已自动避让，可直接接管部署 DeepSeek）'
+          : '（当前实例忙碌中，待释放后可接管）';
+        if (adoptBtn) {
+          adoptBtn.hidden = false;
+          adoptBtn.disabled = (gState !== 'off');
+        }
+        if (cleanBtn) cleanBtn.textContent = '释放实例';
+      } else {
+        obEl.className = 'banner banner-warn';
+        $('orphan-prefix').textContent = '检测到账号下存在未托管的 Colab 实例：';
+        $('orphan-hint').textContent = '（非 G4 硬件，无法部署 DeepSeek，建议释放以免占配额）';
+        if (adoptBtn) adoptBtn.hidden = true;
+        if (cleanBtn) cleanBtn.textContent = '释放孤儿实例';
+      }
     }
 
     // Schedule summary & live state
@@ -299,6 +336,11 @@
     // Cold-start acceleration status (HF token + llama.cpp build cache)
     if (st.accel) {
       renderAccelState(st.accel);
+    }
+
+    // Colab CLI authentication state
+    if (st.colab_auth !== undefined) {
+      renderColabAuthState(st.colab_auth);
     }
 
     // Mirror new desktop notifications into an in-app toast
@@ -314,22 +356,106 @@
 
   var REPEAT_LABELS = { daily: '每天', workdays: '工作日', weekends: '周末', custom: '自定义', once: '仅单次' };
   var DAY_SHORT = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' };
+  var SCH_HIST_KIND_META = {
+    start: { label: '开始', cls: 'accent', group: 'start' },
+    resume: { label: '续排', cls: 'accent', group: 'start' },
+    ready: { label: '就绪', cls: 'ok', group: 'ready' },
+    timeout: { label: '超时', cls: 'warn', group: 'stop' },
+    stopped: { label: '中止', cls: 'danger', group: 'stop' },
+    stop: { label: '退租', cls: '', group: 'stop' },
+    updated: { label: '调整', cls: '', group: 'config' },
+    reset: { label: '重置', cls: '', group: 'config' }
+  };
+
+  function getHistKindMeta(kind) {
+    return SCH_HIST_KIND_META[String(kind || '').toLowerCase()] || { label: '事件', cls: '', group: 'config' };
+  }
+
+  function shortHistTime(raw) {
+    var full = fmtTime(raw);
+    return full.length >= 19 ? full.slice(5, 19) : full;
+  }
+
+  function syncSchCustomDaysLayout() {
+    var tray = $('sch-slots-tray');
+    var wrap = $('sch-days-wrap');
+    if (tray && wrap) {
+      tray.classList.toggle('has-custom-days', !wrap.hidden);
+    }
+  }
+
+  function filteredSchHistory() {
+    var hist = (lastScheduleState && lastScheduleState.history) || [];
+    if (schHistFilter === 'all') return hist;
+    return hist.filter(function (h) { return getHistKindMeta(h.kind).group === schHistFilter; });
+  }
+
+  function renderScheduleHistoryModal() {
+    var all = (lastScheduleState && lastScheduleState.history) || [];
+    var rows = filteredSchHistory();
+    var sub = $('sch-hist-modal-sub');
+    if (sub) {
+      sub.textContent = schHistFilter === 'all'
+        ? ('共 ' + all.length + ' 条记录（最新在前）')
+        : ('筛选出 ' + rows.length + ' / ' + all.length + ' 条记录（最新在前）');
+    }
+    document.querySelectorAll('[data-hist-filter]').forEach(function (b) {
+      var active = b.getAttribute('data-hist-filter') === schHistFilter;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', String(active));
+    });
+    var tb = $('sch-hist-modal-tbody');
+    if (!tb) return;
+    if (!rows.length) {
+      tb.innerHTML = '<tr><td colspan="4" class="muted">' + (all.length ? '当前筛选条件下无记录' : '暂无定时执行记录') + '</td></tr>';
+      return;
+    }
+    tb.innerHTML = rows.map(function (h) {
+      var km = getHistKindMeta(h.kind);
+      return '<tr>' +
+        '<td class="mono">' + esc(fmtTime(h.at)) + '</td>' +
+        '<td><span class="chip ' + km.cls + '">' + esc(km.label) + '</span></td>' +
+        '<td><strong>' + esc(h.label || '系统') + '</strong></td>' +
+        '<td class="sch-hist-detail-cell">' + esc(h.message || '') + '</td>' +
+        '</tr>';
+    }).join('');
+  }
 
   function syncSchPolicyUI() {
     $('sw-sch-master').setAttribute('aria-checked', String(!!schPolicyDraft.enabled));
     $('sw-sch-skip-today').setAttribute('aria-checked', String(!!schPolicyDraft.skip_remaining_today));
     $('sw-sch-wake').setAttribute('aria-checked', String(!!schPolicyDraft.prevent_system_sleep));
     $('sw-sch-tunnel').setAttribute('aria-checked', String(!!schPolicyDraft.auto_start_tunnel));
+    setActiveSeg('data-sch-backoff', schPolicyDraft.backoff_profile || 'gentle');
     var wInp = $('inp-sch-warmup');
     if (wInp && document.activeElement !== wInp) wInp.value = String(schPolicyDraft.warmup_hold_min || 30);
   }
 
   function renderScheduleState(sch) {
     lastScheduleState = sch;
+    var slots = sch.slots || [];
     var nextW = sch.next_window;
+    var gpuLive = !!(appState && appState.gpu && (appState.gpu.state === 'starting' || String(appState.gpu.state || '').indexOf('ready') === 0));
+    if (!nextW && sch.enabled && gpuLive) {
+      var liveSlot = slots.find(function (s) {
+        var cs = String(s.computed_status || '');
+        return s.enabled && (s.id === sch.active_slot_id || cs.indexOf('正在') >= 0 || cs.indexOf('运行中') >= 0);
+      });
+      if (liveSlot) {
+        nextW = {
+          active_now: true,
+          display_text: '进行中 · ' + (liveSlot.label || '定时抢卡') + ' (' + liveSlot.start_time + '–' + liveSlot.end_time + ')'
+        };
+      }
+    }
     var wdDot = $('wd-sch-dot');
     var wdTxt = $('wd-sch-txt');
-    if (sch.armed && nextW) {
+    if (sch.external_g4_yield && !gpuLive && !sch.daily_locked_today) {
+      wdDot.className = 'dot ready';
+      wdTxt.textContent = '外部 G4 避让中';
+      $('sch-next-badge').textContent = '外部 G4 避让中 · 可一键接管';
+      $('sch-next-badge').className = 'chip accent mono';
+    } else if (sch.armed && nextW) {
       wdDot.className = 'dot ' + (nextW.active_now ? 'starting' : 'ready');
       wdTxt.textContent = nextW.display_text;
       $('sch-next-badge').textContent = nextW.display_text;
@@ -346,8 +472,11 @@
       $('sch-next-badge').className = 'chip mono';
     }
     $('btn-sch-reset').hidden = !sch.daily_locked_today;
+    var countEl = $('sch-slot-count');
+    if (countEl) {
+      countEl.textContent = slots.length + ' 个时段' + (slots.length > 3 ? ' · 滚动查看' : '');
+    }
 
-    var slots = sch.slots || [];
     var tb = $('sch-tbody');
     if (!slots.length) {
       tb.innerHTML = '<tr><td colspan="7" class="muted">暂无定时时段，请在上方添加</td></tr>';
@@ -358,18 +487,43 @@
           rep = '周' + s.days.map(function (d) { return DAY_SHORT[d] || d; }).join('/');
         }
         var cs = s.computed_status || '等待时段';
-        var chipCls = cs.indexOf('正在') >= 0 ? 'warn' : (cs.indexOf('已抢到') >= 0 ? 'ok' : '');
-        return '<tr><td><strong>' + esc(s.label) + '</strong></td>' +
+        var chipCls = cs.indexOf('正在') >= 0 ? 'warn'
+          : (cs.indexOf('已抢到') >= 0 ? 'ok'
+          : ((cs.indexOf('中止') >= 0 || cs.indexOf('取消') >= 0) ? 'danger'
+          : ((cs.indexOf('续') >= 0 || cs.indexOf('待触发') >= 0 || cs.indexOf('避让') >= 0) ? 'accent' : '')));
+        var retryBtn = s.can_retry_now
+          ? '<button type="button" class="btn btn-xs btn-primary" data-sch-retry="' + esc(s.id) + '" data-label="' + esc(s.label) + '">立即重抢</button>'
+          : '';
+        return '<tr><td><strong class="sch-slot-name" title="' + esc(s.label) + '">' + esc(s.label) + '</strong></td>' +
           '<td class="mono">' + esc(s.start_time + ' – ' + s.end_time) + '</td>' +
           '<td>' + esc(rep) + '</td>' +
           '<td>' + (s.stop_at_end ? '自动退租' : '保留预热') + '</td>' +
           '<td><span class="chip ' + chipCls + '">' + esc(cs) + '</span></td>' +
           '<td><button type="button" class="switch" role="switch" aria-checked="' + (s.enabled ? 'true' : 'false') + '" aria-label="切换时段 ' + esc(s.label) + '" data-sch-tog="' + esc(s.id) + '"></button></td>' +
           '<td><div class="row-actions">' +
+            retryBtn +
             '<button type="button" class="btn btn-xs" data-sch-edit="' + esc(s.id) + '">编辑</button>' +
             '<button type="button" class="btn btn-xs btn-danger" data-sch-del="' + esc(s.id) + '" data-label="' + esc(s.label) + '">删除</button>' +
           '</div></td></tr>';
       }).join('');
+
+      document.querySelectorAll('[data-sch-retry]').forEach(function (el) {
+        el.addEventListener('click', async function () {
+          var sid = el.getAttribute('data-sch-retry');
+          var lbl = el.getAttribute('data-label') || '定时抢卡';
+          var oldTxt = el.textContent;
+          el.disabled = true; el.textContent = '启动中…';
+          try {
+            var res = await api('/api/admin/schedules/slot/' + encodeURIComponent(sid) + '/retry', { method: 'POST', body: '{}' });
+            if (res && res.schedule) renderScheduleState(res.schedule);
+            showToast('已恢复「' + lbl + '」继续排队抢 G4');
+            syncStateNow(false);
+          } catch (err) {
+            el.disabled = false; el.textContent = oldTxt;
+            showToast('重抢失败：' + err.message);
+          }
+        });
+      });
 
       document.querySelectorAll('[data-sch-tog]').forEach(function (el) {
         el.addEventListener('click', async function () {
@@ -406,6 +560,7 @@
           $('sch-repeat').value = found.repeat || 'daily';
           $('sch-stop-end').checked = !!found.stop_at_end;
           $('sch-days-wrap').hidden = found.repeat !== 'custom';
+          syncSchCustomDaysLayout();
           var dSet = {};
           (found.days || []).forEach(function (d) { dSet[String(d)] = true; });
           document.querySelectorAll('[data-sch-day]').forEach(function (db) {
@@ -434,9 +589,39 @@
     }
 
     var hist = sch.history || [];
-    $('sch-history').textContent = hist.length
-      ? hist.map(function (h) { return fmtTime(h.at) + ' [' + h.label + '] ' + h.message; }).join('\n')
-      : '暂无定时执行记录';
+    var latestEl = $('sch-history-latest');
+    var allBtn = $('btn-sch-history-all');
+    if (allBtn) {
+      allBtn.textContent = '查看全部 (' + hist.length + ')';
+    }
+    if (latestEl) {
+      if (!hist.length) {
+        latestEl.innerHTML = '<span class="muted">暂无定时执行记录</span>';
+      } else {
+        var h0 = hist[0];
+        var km0 = getHistKindMeta(h0.kind);
+        var fullLine = fmtTime(h0.at) + ' [' + (h0.label || '系统') + '] ' + (h0.message || '');
+        latestEl.innerHTML =
+          '<span class="chip ' + km0.cls + '">' + esc(km0.label) + '</span>' +
+          '<span class="mono muted sch-hist-time" title="' + esc(fmtTime(h0.at)) + '">' + esc(shortHistTime(h0.at)) + '</span>' +
+          '<strong class="sch-hist-slot" title="' + esc(h0.label || '系统') + '">[' + esc(h0.label || '系统') + ']</strong>' +
+          '<span class="sch-hist-msg" title="' + esc(fullLine) + '">' + esc(h0.message || '') + '</span>';
+      }
+    }
+    if ($('sch-history-modal') && !$('sch-history-modal').hidden) {
+      renderScheduleHistoryModal();
+    }
+  }
+
+  function clearSchEditForm() {
+    editingSlotId = null;
+    $('sch-form-title').textContent = '新增抢卡时段';
+    $('btn-sch-add').textContent = '添加时段';
+    $('btn-sch-cancel-edit').hidden = true;
+    $('sch-label').value = '';
+    $('sch-repeat').value = 'daily';
+    $('sch-days-wrap').hidden = true;
+    syncSchCustomDaysLayout();
   }
 
   async function loadSchedules() {
@@ -447,19 +632,229 @@
         skip_remaining_today: sch.skip_remaining_today !== false,
         prevent_system_sleep: sch.prevent_system_sleep !== false,
         auto_start_tunnel: !!sch.auto_start_tunnel,
-        warmup_hold_min: Number(sch.warmup_hold_min || 30)
+        warmup_hold_min: Number(sch.warmup_hold_min || 30),
+        backoff_profile: sch.backoff_profile || 'gentle'
       };
       syncSchPolicyUI();
       renderScheduleState(sch);
     } catch (_) {}
   }
 
-  function clearSchEditForm() {
-    editingSlotId = null;
-    $('sch-form-title').textContent = '新增抢卡时段';
-    $('btn-sch-add').textContent = '添加时段';
-    $('btn-sch-cancel-edit').hidden = true;
-    $('sch-label').value = '';
+  function setColabFeedback(elId, ok, text) {
+    setAccelFeedback(elId, ok, text);
+  }
+
+  function closeColabAuthModal() {
+    var modal = $('colab-auth-modal');
+    if (modal) modal.hidden = true;
+    stopColabInstallPoll();
+  }
+
+  function openColabAuthModal() {
+    var modal = $('colab-auth-modal');
+    if (!modal) return;
+    var ca = lastColabAuth || {};
+    var missing = ca.state === 'missing_cli' || (ca.cli_installed === false && ca.state !== 'checking');
+    $('colab-step-install').hidden = !missing;
+    $('colab-step-oauth').hidden = missing;
+    var instBtn = $('btn-colab-install');
+    if (instBtn) {
+      instBtn.disabled = !!ca.installing;
+      instBtn.textContent = ca.installing ? '正在后台安装…' : '一键安装 google-colab-cli';
+    }
+    if ($('colab-url-box')) $('colab-url-box').hidden = !colabPendingAuthUrl;
+    if ($('btn-colab-copy-url')) $('btn-colab-copy-url').hidden = !colabPendingAuthUrl;
+    if (missing) {
+      $('colab-modal-title').textContent = '安装并连接 Google Colab CLI';
+      $('colab-modal-sub').textContent = '首次使用需先安装 google-colab-cli，完成后即可在弹窗内完成 Google 账号授权';
+    } else {
+      $('colab-modal-title').textContent = ca.logged_in ? '切换 / 重新授权 Google Colab 账号' : '登录 Google Colab 账号';
+      $('colab-modal-sub').textContent = '点击生成授权链接并在浏览器同意后，将授权码粘贴回来即可写入本机系统凭据库';
+    }
+    if (ca.installing) {
+      setColabFeedback('colab-modal-feedback', true, '正在后台安装 google-colab-cli（可能需要 30–90 秒），安装完成后自动切到登录步骤…');
+    } else if (ca.install_error) {
+      setColabFeedback('colab-modal-feedback', false, ca.install_error);
+    } else if (ca.error && !ca.logged_in) {
+      setColabFeedback('colab-modal-feedback', false, ca.error);
+    } else {
+      setColabFeedback('colab-modal-feedback', true, '');
+    }
+    modal.hidden = false;
+  }
+
+  function stopColabInstallPoll() {
+    if (colabInstallPollTimer) {
+      clearInterval(colabInstallPollTimer);
+      colabInstallPollTimer = null;
+    }
+  }
+
+  function renderColabAuthState(ca) {
+    lastColabAuth = ca || null;
+    var banner = $('colab-auth-banner');
+    var bannerText = $('colab-auth-banner-text');
+    var bannerBtn = $('btn-colab-banner-open');
+    var chip = $('colab-card-chip');
+    var accEl = $('colab-card-account');
+    var balEl = $('colab-card-balance');
+    var gpuEl = $('colab-card-gpus');
+    var cliEl = $('colab-card-cli');
+    var loginBtn = $('btn-colab-card-login');
+    var logoutBtn = $('btn-colab-card-logout');
+
+    if (!ca) {
+      if (banner) banner.hidden = true;
+      if (chip) { chip.textContent = '待重启启用'; chip.className = 'chip'; }
+      if (accEl) { accEl.textContent = '待重启启用'; accEl.title = ''; accEl.className = 'colab-meta-val muted'; }
+      if (balEl) { balEl.textContent = '--'; balEl.title = ''; }
+      if (gpuEl) { gpuEl.textContent = '--'; gpuEl.title = ''; }
+      if (cliEl) { cliEl.textContent = '--'; cliEl.title = ''; }
+      setColabFeedback('colab-card-feedback', true, '当前后端运行旧版进程，重启控制台后自动启用可视化 Colab 登录管理');
+      if (logoutBtn) logoutBtn.disabled = true;
+      return;
+    }
+
+    var state = String(ca.state || 'checking');
+    var missing = state === 'missing_cli';
+    var loggedIn = !!ca.logged_in;
+    var needAction = missing || state === 'logged_out' || state === 'expired';
+
+    if (banner) {
+      banner.hidden = !needAction;
+      if (needAction && bannerText && bannerBtn) {
+        if (missing) {
+          bannerText.textContent = '未检测到 google-colab-cli，首次使用需先一键安装并登录 Google Colab 账号。';
+          bannerBtn.textContent = '安装并登录 Colab';
+        } else if (state === 'expired') {
+          bannerText.textContent = ca.error || 'Google Colab CLI 授权已过期或被撤销，请重新登录以恢复抢卡。';
+          bannerBtn.textContent = '重新登录 Colab';
+        } else {
+          bannerText.textContent = 'Google Colab CLI 当前为登出状态，请登录后再申请或定时抢 G4 显卡。';
+          bannerBtn.textContent = '立即登录 Colab';
+        }
+      }
+    }
+
+    if (chip) {
+      if (ca.installing) {
+        chip.textContent = '正在安装 CLI…'; chip.className = 'chip accent';
+      } else if (state === 'checking') {
+        chip.textContent = '检测中'; chip.className = 'chip';
+      } else if (missing) {
+        chip.textContent = '未安装 CLI'; chip.className = 'chip danger';
+      } else if (loggedIn) {
+        chip.textContent = ca.has_g4 ? '已授权 · 支持 G4' : '已授权 · 无 G4 资格';
+        chip.className = 'chip ' + (ca.has_g4 ? 'ok' : 'warn');
+      } else if (state === 'expired') {
+        chip.textContent = '授权已过期'; chip.className = 'chip danger';
+      } else if (state === 'error') {
+        chip.textContent = '检测异常'; chip.className = 'chip warn';
+      } else {
+        chip.textContent = '未登录'; chip.className = 'chip warn';
+      }
+    }
+
+    if (accEl) {
+      if (loggedIn) {
+        var accTxt = ca.email || '已登录 Google Colab';
+        accEl.textContent = accTxt;
+        accEl.title = accTxt;
+        accEl.className = 'colab-meta-val mono';
+      } else if (missing) {
+        accEl.textContent = '未安装 CLI';
+        accEl.title = '尚未安装 google-colab-cli';
+        accEl.className = 'colab-meta-val muted';
+      } else if (state === 'checking') {
+        accEl.textContent = '检测中…';
+        accEl.title = '';
+        accEl.className = 'colab-meta-val muted';
+      } else if (state === 'expired') {
+        accEl.textContent = ca.email ? (ca.email + '（已过期）') : '授权已过期';
+        accEl.title = ca.error || '请重新授权登录';
+        accEl.className = 'colab-meta-val muted';
+      } else {
+        accEl.textContent = '未登录';
+        accEl.title = '点击右侧按钮完成 Google 授权';
+        accEl.className = 'colab-meta-val muted';
+      }
+    }
+
+    if (balEl) {
+      var balTxt = (loggedIn && ca.balance != null) ? (Number(ca.balance).toFixed(2) + ' CU') : '--';
+      balEl.textContent = balTxt;
+      balEl.title = balTxt;
+    }
+
+    if (gpuEl) {
+      var gpuTxt = (loggedIn && ca.eligible_gpus && ca.eligible_gpus.length) ? ca.eligible_gpus.join(' / ') : '--';
+      gpuEl.textContent = gpuTxt;
+      gpuEl.title = gpuTxt;
+    }
+
+    if (cliEl) {
+      var cliTxt = ca.colab_exe || (missing ? '未检测到' : '已就绪');
+      cliEl.textContent = cliTxt;
+      cliEl.title = ca.colab_exe || '';
+    }
+    if (loginBtn) {
+      loginBtn.textContent = missing ? '安装并登录 CLI' : (loggedIn ? '切换 / 重新授权' : '立即登录 Colab');
+    }
+    if (logoutBtn) {
+      logoutBtn.disabled = !loggedIn;
+    }
+
+    if (ca.install_error) {
+      setColabFeedback('colab-card-feedback', false, ca.install_error);
+      setColabFeedback('colab-modal-feedback', false, ca.install_error);
+    } else if (!loggedIn && ca.error && state !== 'checking') {
+      setColabFeedback('colab-card-feedback', false, ca.error);
+    } else if (loggedIn && !ca.error) {
+      var fb = $('colab-card-feedback');
+      if (fb && fb.classList.contains('err')) setColabFeedback('colab-card-feedback', true, '');
+    }
+
+    // Keep open modal synchronized when install completes
+    var modal = $('colab-auth-modal');
+    if (modal && !modal.hidden) {
+      $('colab-step-install').hidden = !missing;
+      $('colab-step-oauth').hidden = missing;
+      var instBtn = $('btn-colab-install');
+      if (instBtn) {
+        instBtn.disabled = !!ca.installing;
+        instBtn.textContent = ca.installing ? '正在后台安装…' : '一键安装 google-colab-cli';
+      }
+      if (ca.installing) {
+        setColabFeedback('colab-modal-feedback', true, '正在后台安装 google-colab-cli（可能需要 30–90 秒），安装完成后自动切到登录步骤…');
+      } else if (ca.install_error && colabInstallPollTimer) {
+        stopColabInstallPoll();
+        setColabFeedback('colab-modal-feedback', false, ca.install_error);
+      } else if (!missing && colabInstallPollTimer) {
+        stopColabInstallPoll();
+        $('colab-modal-title').textContent = '登录 Google Colab 账号';
+        $('colab-modal-sub').textContent = '点击生成授权链接并在浏览器同意后，将授权码粘贴回来即可写入本机系统凭据库';
+        setColabFeedback('colab-modal-feedback', true, 'google-colab-cli 已安装就绪，请点击下方「打开 Google 授权页」完成登录');
+      }
+    }
+
+    // Auto-open onboarding modal once per session if logged out / missing CLI
+    if (needAction && !colabModalAutoPrompted && !ca.installing) {
+      colabModalAutoPrompted = true;
+      openColabAuthModal();
+    }
+  }
+
+  async function refreshColabAuth(force) {
+    try {
+      var res = await api('/api/admin/colab/status' + (force ? '?refresh=1' : ''));
+      if (res && res.colab_auth) renderColabAuthState(res.colab_auth);
+      return res.colab_auth;
+    } catch (err) {
+      if (err && err.status === 404) {
+        renderColabAuthState(null);
+      }
+      return null;
+    }
   }
 
   async function loadInitialData() {
@@ -483,6 +878,9 @@
     }
     updateDraftPreview();
     renderState(st);
+    if (st.colab_auth === undefined) {
+      refreshColabAuth(false);
+    }
     startEvents();
     startStateWatchdog();
     loadKeys();
@@ -493,6 +891,7 @@
 
   function stopLiveSync() {
     isUnlocked = false;
+    stopColabInstallPoll();
     if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
     if (stateWatchdogTimer) { clearInterval(stateWatchdogTimer); stateWatchdogTimer = null; }
     if (evtSource) { try { evtSource.close(); } catch (_) {} evtSource = null; }
@@ -934,7 +1333,7 @@
       btn.classList.add('active');
       $('tab-' + tab).classList.add('active');
       syncStateNow(true);
-      if (tab === 'keys') loadKeys();
+      if (tab === 'keys') { loadKeys(); refreshColabAuth(false); }
       if (tab === 'schedule') loadSchedules();
       if (tab === 'ledger') loadLedger();
       if (tab === 'logs') loadLogs();
@@ -944,6 +1343,12 @@
   // Schedule tab events
   [['sw-sch-master', 'enabled'], ['sw-sch-skip-today', 'skip_remaining_today'], ['sw-sch-wake', 'prevent_system_sleep'], ['sw-sch-tunnel', 'auto_start_tunnel']].forEach(function (pair) {
     $(pair[0]).addEventListener('click', function () { schPolicyDraft[pair[1]] = !schPolicyDraft[pair[1]]; syncSchPolicyUI(); });
+  });
+  document.querySelectorAll('[data-sch-backoff]').forEach(function (el) {
+    el.addEventListener('click', function () {
+      schPolicyDraft.backoff_profile = el.getAttribute('data-sch-backoff') || 'gentle';
+      syncSchPolicyUI();
+    });
   });
   $('inp-sch-warmup').addEventListener('change', function () {
     var v = Math.max(5, Math.min(240, Math.round(Number(this.value || 30))));
@@ -956,6 +1361,7 @@
     try {
       var res = await api('/api/admin/schedules/policy', { method: 'POST', body: JSON.stringify(schPolicyDraft) });
       renderScheduleState(res.schedule);
+      syncStateNow(false);
       showToast('定时策略已保存');
     } catch (err) {
       showToast('保存失败：' + err.message);
@@ -972,6 +1378,202 @@
   });
   $('sch-repeat').addEventListener('change', function () {
     $('sch-days-wrap').hidden = this.value !== 'custom';
+    syncSchCustomDaysLayout();
+  });
+  $('btn-sch-history-all').addEventListener('click', function () {
+    renderScheduleHistoryModal();
+    $('sch-history-modal').hidden = false;
+  });
+  $('btn-sch-hist-close').addEventListener('click', function () {
+    $('sch-history-modal').hidden = true;
+  });
+  $('sch-history-modal').addEventListener('click', function (ev) {
+    if (ev.target === this) this.hidden = true;
+  });
+  document.querySelectorAll('[data-hist-filter]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      schHistFilter = btn.getAttribute('data-hist-filter') || 'all';
+      renderScheduleHistoryModal();
+    });
+  });
+  $('btn-sch-hist-copy').addEventListener('click', function () {
+    var rows = filteredSchHistory();
+    if (!rows.length) {
+      showToast('当前无可复制记录');
+      return;
+    }
+    var txt = rows.map(function (h) {
+      return fmtTime(h.at) + ' [' + (h.label || '系统') + '] ' + (h.message || '');
+    }).join('\n');
+    copyText(txt, '已复制 ' + rows.length + ' 条定时执行记录');
+  });
+
+  // Google Colab CLI onboarding & OAuth2 modal events
+  $('btn-colab-banner-open').addEventListener('click', function () {
+    openColabAuthModal();
+  });
+  $('btn-colab-card-login').addEventListener('click', async function () {
+    if (!lastColabAuth) {
+      await refreshColabAuth(false);
+    }
+    if (!lastColabAuth) {
+      showToast('当前后端为旧版进程，重启控制台后自动启用可视化 Colab 登录');
+      return;
+    }
+    openColabAuthModal();
+  });
+  $('btn-colab-card-refresh').addEventListener('click', async function () {
+    var btn = this;
+    var oldTxt = btn.textContent;
+    btn.disabled = true; btn.textContent = '刷新中…';
+    setColabFeedback('colab-card-feedback', true, '');
+    try {
+      var st = await refreshColabAuth(true);
+      if (st) {
+        setColabFeedback('colab-card-feedback', !!st.logged_in, st.logged_in ? '状态已刷新：Google Colab 授权有效' : (st.error || '当前未登录 Google Colab'));
+        showToast('已刷新 Google Colab 状态');
+      } else {
+        showToast('当前后端为旧版进程，请重启控制台后刷新');
+      }
+    } catch (err) {
+      setColabFeedback('colab-card-feedback', false, '刷新失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
+  });
+  $('btn-colab-card-logout').addEventListener('click', function () {
+    openConfirmDialog(
+      '退出 Google Colab 登录',
+      '确定清除本机保存的 Google Colab CLI OAuth 凭证吗？退出后无法申请或定时抢 G4，直到重新登录（不影响已运行的云端实例）。',
+      '确认退出登录',
+      async function (okBtn) {
+        okBtn.disabled = true; okBtn.textContent = '退出中…';
+        try {
+          var res = await api('/api/admin/colab/logout', { method: 'POST', body: '{}' });
+          $('confirm-modal').hidden = true;
+          colabPendingFlowId = '';
+          colabPendingAuthUrl = '';
+          if (res && res.colab_auth) renderColabAuthState(res.colab_auth);
+          setColabFeedback('colab-card-feedback', true, '已退出 Google Colab 登录，可随时点击「立即登录 Colab」重新连接');
+          showToast('已退出 Google Colab 登录');
+          syncStateNow(false);
+        } catch (err) {
+          okBtn.disabled = false; okBtn.textContent = '确认退出登录';
+          showToast('退出失败：' + err.message);
+        }
+      }
+    );
+  });
+  $('btn-colab-modal-close').addEventListener('click', closeColabAuthModal);
+  $('btn-colab-modal-cancel').addEventListener('click', closeColabAuthModal);
+  $('colab-auth-modal').addEventListener('click', function (ev) {
+    if (ev.target === this) closeColabAuthModal();
+  });
+  $('btn-colab-copy-install-cmd').addEventListener('click', function () {
+    copyText('uv tool install google-colab-cli==0.7.5', '已复制安装命令');
+  });
+  $('btn-colab-install').addEventListener('click', async function () {
+    var btn = this;
+    btn.disabled = true; btn.textContent = '正在启动安装…';
+    setColabFeedback('colab-modal-feedback', true, '正在后台安装 google-colab-cli（约 30–90 秒），请稍候…');
+    try {
+      var res = await api('/api/admin/colab/install', { method: 'POST', body: '{}' });
+      if (res && res.status) renderColabAuthState(res.status);
+      btn.textContent = '正在后台安装…';
+      stopColabInstallPoll();
+      colabInstallPollTimer = setInterval(function () {
+        refreshColabAuth(true);
+      }, 3000);
+    } catch (err) {
+      btn.disabled = false; btn.textContent = '一键安装 google-colab-cli';
+      setColabFeedback('colab-modal-feedback', false, '启动安装失败：' + err.message);
+    }
+  });
+  $('btn-colab-start-oauth').addEventListener('click', async function () {
+    var btn = this;
+    var oldTxt = btn.textContent;
+    btn.disabled = true; btn.textContent = '正在生成授权页…';
+    setColabFeedback('colab-modal-feedback', true, '');
+    try {
+      var res = await api('/api/admin/colab/login/start', { method: 'POST', body: JSON.stringify({ open_browser: true }) });
+      colabPendingFlowId = res.flow_id || '';
+      colabPendingAuthUrl = res.auth_url || '';
+      var linkEl = $('colab-auth-link');
+      if (linkEl) {
+        linkEl.href = colabPendingAuthUrl;
+        linkEl.textContent = colabPendingAuthUrl;
+      }
+      if ($('colab-url-box')) $('colab-url-box').hidden = !colabPendingAuthUrl;
+      if ($('btn-colab-copy-url')) $('btn-colab-copy-url').hidden = !colabPendingAuthUrl;
+      setColabFeedback(
+        'colab-modal-feedback',
+        true,
+        res.browser_opened
+          ? '已在系统默认浏览器打开 Google 授权页；同意后请将授权码粘贴到下方输入框'
+          : '请点击下方链接（或复制后在浏览器打开）完成 Google 授权，再将授权码粘贴到下方'
+      );
+      if ($('colab-auth-code')) $('colab-auth-code').focus();
+    } catch (err) {
+      setColabFeedback('colab-modal-feedback', false, '生成授权链接失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
+  });
+  $('btn-colab-copy-url').addEventListener('click', function () {
+    if (colabPendingAuthUrl) copyText(colabPendingAuthUrl, '已复制 Google 授权链接');
+  });
+  async function submitColabAuthCode() {
+    var codeInp = $('colab-auth-code');
+    var code = (codeInp && codeInp.value || '').trim();
+    if (!code) {
+      setColabFeedback('colab-modal-feedback', false, '请先粘贴 Google 授权页面显示的授权码');
+      if (codeInp) codeInp.focus();
+      return;
+    }
+    var btn = $('btn-colab-submit-code');
+    var oldTxt = btn.textContent;
+    btn.disabled = true; btn.textContent = '正在验证并保存凭据…';
+    setColabFeedback('colab-modal-feedback', true, '');
+    try {
+      var res = await api('/api/admin/colab/login/complete', {
+        method: 'POST',
+        body: JSON.stringify({ code: code, flow_id: colabPendingFlowId })
+      });
+      colabPendingFlowId = '';
+      colabPendingAuthUrl = '';
+      if (codeInp) codeInp.value = '';
+      if ($('colab-url-box')) $('colab-url-box').hidden = true;
+      if ($('btn-colab-copy-url')) $('btn-colab-copy-url').hidden = true;
+      if (res && res.colab_auth) renderColabAuthState(res.colab_auth);
+      closeColabAuthModal();
+      setColabFeedback('colab-card-feedback', true, '已完成 Google Colab OAuth2 授权并保存至本机凭据库');
+      showToast('Google Colab 登录成功');
+      syncStateNow(false);
+    } catch (err) {
+      setColabFeedback('colab-modal-feedback', false, err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
+  }
+  $('btn-colab-submit-code').addEventListener('click', submitColabAuthCode);
+  $('colab-auth-code').addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      submitColabAuthCode();
+    }
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Escape') return;
+    if ($('sch-history-modal') && !$('sch-history-modal').hidden) {
+      $('sch-history-modal').hidden = true;
+    } else if ($('colab-auth-modal') && !$('colab-auth-modal').hidden) {
+      closeColabAuthModal();
+    } else if ($('agent-modal') && !$('agent-modal').hidden) {
+      $('agent-modal').hidden = true;
+    } else if ($('confirm-modal') && !$('confirm-modal').hidden) {
+      pendingConfirmAction = null;
+      $('confirm-modal').hidden = true;
+    }
   });
   document.querySelectorAll('[data-sch-day]').forEach(function (btn) {
     btn.addEventListener('click', function () { btn.classList.toggle('active'); });
@@ -1096,11 +1698,69 @@
     } catch (err) { showToast('操作失败：' + err.message); }
   });
 
-  $('btn-clean-orphans').addEventListener('click', async function () {
+  $('btn-adopt-orphan').addEventListener('click', async function () {
+    var btn = this;
+    var oldTxt = btn.textContent;
+    var adoptableG4 = (lastOrphans || []).find(function (o) {
+      return o && (o.adoptable || String(o.accelerator || '').toUpperCase() === 'G4');
+    });
+    btn.disabled = true; btn.textContent = '正在接管部署…';
     try {
-      await api('/api/admin/orphans/clean', { method: 'POST', body: '{}' });
-      showToast('已发出孤儿实例清理指令');
-    } catch (err) { showToast('清理失败：' + err.message); }
+      await api('/api/admin/orphans/adopt', {
+        method: 'POST',
+        body: JSON.stringify({
+          endpoint: adoptableG4 ? (adoptableG4.endpoint || '') : '',
+          settings: draftCfg
+        })
+      });
+      showToast('已接管云端 G4，正在验真显存并部署 DeepSeek');
+      var ovBtn = document.querySelector('.nav-btn[data-tab="overview"]');
+      if (ovBtn) ovBtn.click();
+      renderState(await api('/api/admin/state'));
+    } catch (err) {
+      showToast('接管失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
+  });
+
+  $('btn-refresh-orphans').addEventListener('click', async function () {
+    var btn = this;
+    var oldTxt = btn.textContent;
+    btn.disabled = true; btn.textContent = '检测中…';
+    try {
+      var res = await api('/api/admin/orphans/refresh', { method: 'POST', body: '{}' });
+      var cnt = (res && res.orphans) ? res.orphans.length : 0;
+      showToast(cnt ? ('检测到 ' + cnt + ' 个未托管云端实例') : '云端已无未托管实例');
+      renderState(await api('/api/admin/state'));
+    } catch (err) {
+      showToast('检测失败：' + err.message);
+    } finally {
+      btn.disabled = false; btn.textContent = oldTxt;
+    }
+  });
+
+  $('btn-clean-orphans').addEventListener('click', function () {
+    var listText = ($('orphan-list') && $('orphan-list').textContent) || '未托管实例';
+    var hasG4 = (lastOrphans || []).some(function (o) {
+      return o && (o.adoptable || String(o.accelerator || '').toUpperCase() === 'G4');
+    });
+    var title = hasG4 ? '释放云端 G4 实例' : '释放未托管 Colab 实例';
+    var body = hasG4
+      ? ('确定立即释放云端实例「' + listText + '」吗？释放后该 G4 将立即关机销毁并停止计费。如果你希望直接用它部署 DeepSeek，请点取消并改用「一键接管并部署 DeepSeek」。')
+      : ('确定释放云端未托管实例「' + listText + '」吗？释放后该实例将立即终止。');
+    openConfirmDialog(title, body, '确认释放', async function (okBtn) {
+      okBtn.disabled = true; okBtn.textContent = '释放中…';
+      try {
+        await api('/api/admin/orphans/clean', { method: 'POST', body: '{}' });
+        $('confirm-modal').hidden = true;
+        showToast('已发出云端实例释放指令');
+        renderState(await api('/api/admin/state'));
+      } catch (err) {
+        okBtn.disabled = false; okBtn.textContent = '确认释放';
+        showToast('释放失败：' + err.message);
+      }
+    });
   });
 
   $('btn-tun-save').addEventListener('click', async function () {

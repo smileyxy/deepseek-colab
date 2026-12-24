@@ -322,9 +322,7 @@ def main():
     _set_windows_app_id()
     icon_file = _ensure_icon_file(ICON_PATH)
 
-    llm.get_auth().ensure_initialized()
-    if not os.path.exists(llm.KEY_FILE):
-        llm.setup()
+    llm.ensure_local_state()
     port = llm.PORT
     admin_key = llm.get_auth().get_admin_key_value()
 
@@ -428,6 +426,7 @@ def main():
     threading.Thread(target=srv.mgr.monitor, daemon=True).start()
     threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
     srv.mgr.discover_cloud_async()
+    llm.get_colab_auth(srv.mgr).refresh_async(force=True)
 
     # Pre-mint a local Admin session cookie for the embedded WebView2 owner window
     sid, csrf = llm.get_auth().create_session('127.0.0.1')
