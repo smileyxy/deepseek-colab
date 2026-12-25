@@ -224,6 +224,25 @@ class TestInferenceQueue(unittest.TestCase):
         self.assertTrue(tr2.saw_first_token)
         self.assertFalse(tr2.completed_cleanly)
 
+        # 3. Error event strictly overrides [DONE] and finish_reason
+        tr3 = iq_mod.SseStreamTracker()
+        tr3.feed(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
+        tr3.feed(b'data: {"error":{"type":"server_error","message":"boom"}}\n\n')
+        tr3.feed(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+        tr3.feed(b'data: [DONE]\n\n')
+        tr3.flush()
+        self.assertTrue(tr3.saw_error)
+        self.assertEqual(tr3.error_reason, 'sse_error:server_error')
+        self.assertFalse(tr3.completed_cleanly)
+
+        # 4. Named `event: error` frame also overrides [DONE]
+        tr4 = iq_mod.SseStreamTracker()
+        tr4.feed(b'event: error\ndata: {"message":"overloaded"}\n\n')
+        tr4.feed(b'data: [DONE]\n\n')
+        tr4.flush()
+        self.assertTrue(tr4.saw_error)
+        self.assertFalse(tr4.completed_cleanly)
+
 
 class TestThreeStateProbeAndRepair(unittest.TestCase):
     def setUp(self):
@@ -478,6 +497,35 @@ def _make_fake_upstream(state):
                 self.wfile.flush()
                 return
 
+            if mode == 'truncated_sse_midline':
+                # Clean HTTP EOF mid-SSE line without trailing \n\n
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                fr = b'data: {"id":"c3m","choices":[{"delta":{"content":"cut-midline'
+                self.wfile.write(b'%x\r\n%s\r\n' % (len(fr), fr))
+                self.wfile.write(b'0\r\n\r\n')
+                self.wfile.flush()
+                return
+
+            if mode == 'error_then_done':
+                # SSE stream carrying an error payload followed by [DONE] must STILL be classified as upstream_error
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                for fr in (
+                    b'data: {"id":"c4","choices":[{"delta":{"content":"started"}}]}\n\n',
+                    b'data: {"error":{"type":"server_error","message":"upstream boom"}}\n\n',
+                    b'data: [DONE]\n\n',
+                ):
+                    self.wfile.write(b'%x\r\n%s\r\n' % (len(fr), fr))
+                    self.wfile.flush()
+                self.wfile.write(b'0\r\n\r\n')
+                self.wfile.flush()
+                return
+
             # Default ok JSON
             body = json.dumps({
                 'id': 'cmpl-ok',
@@ -660,29 +708,67 @@ class TestLocalGatewayEndToEnd(unittest.TestCase):
 
     def test_ttft_ignores_sse_heartbeat_and_eof_without_done_marks_truncated(self):
         # 1. Heartbeat + empty role delta followed by 280ms pause -> TTFT must reflect real first token (>=220ms)
+        #    and normal stream must NOT inject any synthetic SSE error frame!
         self.up_state.mode = 'heartbeat_then_token'
-        code1, _, _ = self._post(
+        code1, _, body1 = self._post(
             {'model': 'ds41', 'stream': True, 'messages': [{'role': 'user', 'content': 'ping'}]},
             headers={'X-Request-Id': 'req-ttft-real'},
         )
         self.assertEqual(code1, 200)
+        self.assertNotIn(b'eof_without_done', body1)
         reqs1 = self._wait_ledger(min_count=1)
         r_ttft = next(r for r in reqs1 if r.get('request_id') == 'req-ttft-real')
         self.assertEqual(r_ttft['outcome'], 'ok')
         self.assertGreaterEqual(r_ttft['ttft_ms'], 220.0)
 
-        # 2. Clean HTTP EOF without [DONE] or finish_reason -> marked stream_truncated, tok_per_s excluded
+        # 2. Clean HTTP EOF without [DONE] or finish_reason -> emits standard sanitized SSE error frame
+        #    before chunked terminator (never silently pretends stream completed!), marks stream_truncated, excludes tok_per_s
         self.up_state.mode = 'truncated_sse'
-        code2, _, _ = self._post(
+        code2, _, body2 = self._post(
             {'model': 'ds41', 'stream': True, 'messages': [{'role': 'user', 'content': 'cut'}]},
             headers={'X-Request-Id': 'req-trunc-eof'},
         )
         self.assertEqual(code2, 200)
+        text2 = body2.decode('utf-8')
+        self.assertNotIn('[DONE]', text2)
+        self.assertNotIn(self.master_key, text2)
+        data_lines2 = [ln[6:] for ln in text2.splitlines() if ln.startswith('data: ')]
+        self.assertGreaterEqual(len(data_lines2), 2)
+        err_frame2 = json.loads(data_lines2[-1])
+        self.assertEqual(err_frame2['error']['type'], 'upstream_error')
+        self.assertEqual(err_frame2['error']['code'], 502)
+        self.assertIn('eof_without_done', err_frame2['error']['message'])
+        self.assertIn('req-trunc-eof', err_frame2['error']['message'])
         reqs2 = self._wait_ledger(min_count=2)
         r_trunc = next(r for r in reqs2 if r.get('request_id') == 'req-trunc-eof')
         self.assertEqual(r_trunc['outcome'], 'stream_truncated')
         self.assertEqual(r_trunc['cancel_reason'], 'eof_without_done')
         self.assertIsNone(r_trunc['tok_per_s'])
+
+        # 2b. Mid-line truncated SSE -> newline separator ensures injected SSE error frame is still valid JSON on its own line!
+        self.up_state.mode = 'truncated_sse_midline'
+        code2b, _, body2b = self._post(
+            {'model': 'ds41', 'stream': True, 'messages': [{'role': 'user', 'content': 'cut-mid'}]},
+            headers={'X-Request-Id': 'req-trunc-mid'},
+        )
+        self.assertEqual(code2b, 200)
+        data_lines2b = [ln[6:] for ln in body2b.decode('utf-8').splitlines() if ln.startswith('data: ')]
+        err_frame2b = json.loads(data_lines2b[-1])
+        self.assertEqual(err_frame2b['error']['type'], 'upstream_error')
+        self.assertIn('req-trunc-mid', err_frame2b['error']['message'])
+
+        # 3. SSE error event followed by [DONE] -> MUST record upstream_error & exclude tok_per_s
+        self.up_state.mode = 'error_then_done'
+        code3, _, _ = self._post(
+            {'model': 'ds41', 'stream': True, 'messages': [{'role': 'user', 'content': 'boom'}]},
+            headers={'X-Request-Id': 'req-sse-err-done'},
+        )
+        self.assertEqual(code3, 200)
+        reqs3 = self._wait_ledger(min_count=4)
+        r_err = next(r for r in reqs3 if r.get('request_id') == 'req-sse-err-done')
+        self.assertEqual(r_err['outcome'], 'upstream_error')
+        self.assertEqual(r_err['cancel_reason'], 'sse_error:server_error')
+        self.assertIsNone(r_err['tok_per_s'])
 
     def test_client_disconnect_mid_prefill_cancels_upstream_and_frees_slot(self):
         self.mgr.queue.configure(max_concurrency=1, max_queue=2, queue_timeout_s=5)

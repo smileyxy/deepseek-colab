@@ -230,7 +230,10 @@ class PublicProxyInfo:
     def __init__(self, url, token, token_expires_in_seconds=3600):
         self.url = str(url or '')
         self.token = str(token or '')
-        self.token_expires_in_seconds = int(token_expires_in_seconds or 3600)
+        if token_expires_in_seconds is None or token_expires_in_seconds == '':
+            self.token_expires_in_seconds = 3600
+        else:
+            self.token_expires_in_seconds = max(0, int(token_expires_in_seconds))
 
     def expires_at(self):
         return dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=self.token_expires_in_seconds)
@@ -277,15 +280,94 @@ def _build_scoped_session(base_session, quota_project):
     return base_session
 
 
+_QUOTA_OR_PERMISSION_REASONS = frozenset({
+    'QUOTA_EXCEEDED',
+    'RATE_LIMIT_EXCEEDED',
+    'PERMISSION_DENIED',
+    'ACCESS_TOKEN_SCOPE_INSUFFICIENT',
+    'SERVICE_DISABLED',
+    'BILLING_DISABLED',
+    'BILLING_NOT_ENABLED',
+    'CONSUMER_INVALID',
+    'CONSUMER_SUSPENDED',
+    'USER_PROJECT_DENIED',
+    'API_KEY_INVALID',
+    'INSUFFICIENT_BALANCE',
+    'INSUFFICIENT_COMPUTE_UNITS',
+    'NOT_ENTITLED',
+    'ENTITLEMENT_REQUIRED',
+    'ACCOUNT_SUSPENDED',
+    'TOS_NOT_ACCEPTED',
+})
+
+
+def _extract_google_error_info(err_obj):
+    """Extract structured (reason, domain, metadata, status, message) from a Google RPC error dict."""
+    if not isinstance(err_obj, dict):
+        return '', '', {}, '', ''
+    status = str(err_obj.get('status') or '').strip()
+    message = str(err_obj.get('message') or '').strip()
+    reason = ''
+    domain = ''
+    metadata = {}
+    details = err_obj.get('details')
+    if isinstance(details, list):
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            atype = str(item.get('@type') or '')
+            if atype.endswith('google.rpc.ErrorInfo') or ('reason' in item and isinstance(item.get('reason'), str)):
+                cand_reason = str(item.get('reason') or '').strip().upper()
+                if cand_reason:
+                    reason = cand_reason
+                    domain = str(item.get('domain') or '').strip()
+                    md = item.get('metadata')
+                    metadata = dict(md) if isinstance(md, dict) else {}
+                    break
+    return reason, domain, metadata, status, message
+
+
+def is_quota_or_permission_reason(reason):
+    """Return True when a structured ErrorInfo.reason indicates quota/billing/permission denial rather than stockout."""
+    r = str(reason or '').strip().upper()
+    if not r:
+        return False
+    if r in _QUOTA_OR_PERMISSION_REASONS:
+        return True
+    if any(k in r for k in ('STOCKOUT', 'TOO_MANY_ASSIGNMENTS', 'ASSIGNMENT_LIMIT', 'CAPACITY', 'GPU_UNAVAILABLE')):
+        return False
+    return any(k in r for k in (
+        'QUOTA', 'BILLING', 'PERMISSION', 'ENTITLEMENT',
+        'SERVICE_DISABLED', 'CONSUMER_INVALID', 'USER_PROJECT', 'BALANCE', 'SUSPENDED',
+    ))
+
+
 class PublicApiError(Exception):
     """HTTP/gRPC error raised by PublicApiClient, duck-compatible with ColabRequestError."""
 
-    def __init__(self, message, status_code=500, grpc_code=None, response=None, response_body=''):
+    def __init__(
+        self,
+        message,
+        status_code=500,
+        grpc_code=None,
+        response=None,
+        response_body='',
+        api_phase='',
+        lro_terminal=False,
+        error_reason='',
+        error_domain='',
+        error_status='',
+    ):
         super().__init__(message)
         self.status_code = int(status_code or 500)
         self.grpc_code = grpc_code
         self.response = response
         self.response_body = str(response_body or '')
+        self.api_phase = str(api_phase or '')
+        self.lro_terminal = bool(lro_terminal)
+        self.error_reason = str(error_reason or '')
+        self.error_domain = str(error_domain or '')
+        self.error_status = str(error_status or '')
 
 
 class PublicApiClient:
@@ -324,16 +406,49 @@ class PublicApiClient:
             and getattr(legacy_client, 'quota_project', None)
         )
 
-    def _raise_too_many(self, msg):
+    def _raise_too_many(
+        self,
+        msg,
+        api_phase='',
+        lro_terminal=False,
+        error_reason='',
+        error_domain='',
+        error_status='',
+        response=None,
+        response_body='',
+    ):
         if self._too_many_exc_cls is not None:
-            raise self._too_many_exc_cls(msg)
-        try:
-            from colab_cli.client import TooManyAssignmentsError
-            raise TooManyAssignmentsError(msg)
-        except ImportError:
-            raise PublicApiError(msg, status_code=412, grpc_code=9)
+            err = self._too_many_exc_cls(msg)
+        else:
+            try:
+                from colab_cli.client import TooManyAssignmentsError
+                err = TooManyAssignmentsError(msg)
+            except ImportError:
+                err = PublicApiError(msg, status_code=412, grpc_code=9)
+        err.api_phase = str(api_phase or '')
+        err.lro_terminal = bool(lro_terminal)
+        err.error_reason = str(error_reason or '')
+        err.error_domain = str(error_domain or '')
+        err.error_status = str(error_status or '')
+        if response is not None and not hasattr(err, 'response'):
+            err.response = response
+        if response_body and not hasattr(err, 'response_body'):
+            err.response_body = str(response_body)
+        raise err
 
-    def _raise_request_error(self, msg, status_code, response=None, response_body='', grpc_code=None):
+    def _raise_request_error(
+        self,
+        msg,
+        status_code,
+        response=None,
+        response_body='',
+        grpc_code=None,
+        lro_terminal=False,
+        api_phase='',
+        error_reason='',
+        error_domain='',
+        error_status='',
+    ):
         if response is None:
             try:
                 import requests
@@ -350,17 +465,21 @@ class PublicApiClient:
                 err.response = response
                 err.status_code = int(status_code or 500)
                 err.response_body = response_body
-            err.grpc_code = grpc_code
-            raise err
-        try:
-            from colab_cli.client import ColabRequestError
-            err = ColabRequestError(msg, request=None, response=response, response_body=response_body)
-            err.grpc_code = grpc_code
-            raise err
-        except ImportError:
-            raise PublicApiError(msg, status_code=status_code, grpc_code=grpc_code, response=response, response_body=response_body)
+        else:
+            try:
+                from colab_cli.client import ColabRequestError
+                err = ColabRequestError(msg, request=None, response=response, response_body=response_body)
+            except ImportError:
+                err = PublicApiError(msg, status_code=status_code, grpc_code=grpc_code, response=response, response_body=response_body)
+        err.grpc_code = grpc_code
+        err.lro_terminal = bool(lro_terminal)
+        err.api_phase = str(api_phase or '')
+        err.error_reason = str(error_reason or '')
+        err.error_domain = str(error_domain or '')
+        err.error_status = str(error_status or '')
+        raise err
 
-    def _request_json(self, method, path, params=None, json_body=None, timeout=60.0):
+    def _request_json(self, method, path, params=None, json_body=None, timeout=60.0, api_phase=''):
         url = urljoin(self.base_url + '/', path.lstrip('/'))
         headers = {
             'Accept': 'application/json',
@@ -381,19 +500,38 @@ class PublicApiClient:
         if not ok:
             reason = getattr(resp, 'reason', '') or ('HTTP %d' % status_code)
             detail = reason
+            err_reason = ''
+            err_domain = ''
+            err_status = ''
             try:
                 err_obj = json.loads(text).get('error') if text else None
-                if isinstance(err_obj, dict) and err_obj.get('message'):
-                    detail = '%s: %s' % (err_obj.get('status') or reason, err_obj['message'])
+                if isinstance(err_obj, dict):
+                    err_reason, err_domain, _md, err_status, err_msg = _extract_google_error_info(err_obj)
+                    if err_msg:
+                        detail = '%s: %s' % (err_status or reason, err_msg)
+                    if err_reason:
+                        detail = '[%s] %s' % (err_reason, detail)
             except Exception:
                 pass
-            if status_code == 412:
-                self._raise_too_many(detail)
+            if status_code == 412 and not is_quota_or_permission_reason(err_reason):
+                self._raise_too_many(
+                    detail,
+                    api_phase=api_phase,
+                    error_reason=err_reason,
+                    error_domain=err_domain,
+                    error_status=err_status,
+                    response=resp,
+                    response_body=text,
+                )
             self._raise_request_error(
                 'Public API %s %s failed (%s): %s' % (method.upper(), path, status_code, detail),
                 status_code=status_code,
                 response=resp,
                 response_body=text,
+                api_phase=api_phase,
+                error_reason=err_reason,
+                error_domain=err_domain,
+                error_status=err_status,
             )
         if not text.strip():
             return {}
@@ -430,7 +568,7 @@ class PublicApiClient:
             out.append(PublicListedAssignment(name, ep, acc, variant_name, shape_name, proxy))
         return out
 
-    def get_runtime(self, runtime_name):
+    def get_runtime(self, runtime_name, api_phase='precheck'):
         """Fetch a single Runtime by resource name (`runtimes/r-...` or `r-...`)."""
         target = str(runtime_name or '').strip()
         if not target:
@@ -439,7 +577,7 @@ class PublicApiClient:
             target = 'runtimes/' + target
         if self._native_v1 and hasattr(self.legacy_client, 'get_runtime'):
             return self.legacy_client.get_runtime(target)
-        data = self._request_json('GET', '/v1beta/' + target, timeout=30.0)
+        data = self._request_json('GET', '/v1beta/' + target, timeout=30.0, api_phase=api_phase)
         name, ep, acc, variant_name, shape_name, proxy = self._parse_runtime(data)
         return PublicAssignResult(name, ep, acc, variant_name, proxy)
 
@@ -447,25 +585,23 @@ class PublicApiClient:
         """Ownership reconciliation probe matching allocator's GET /tun/m/assign?nbh=... contract."""
         runtime_id = 'r-%s' % notebook_hash
         try:
-            return self.get_runtime('runtimes/' + runtime_id)
+            return self.get_runtime('runtimes/' + runtime_id, api_phase='precheck')
         except Exception as exc:
             code = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
             if code == 404:
                 return None
             raise
 
-    def get_operation(self, op_name):
-        """Fetch an asynchronous LRO operation status (`GET /v1/{op_name}`), or None on 404."""
+    def get_operation(self, op_name, api_phase='precheck'):
+        """Fetch an asynchronous LRO operation status (`GET /v1/{op_name}`).
+
+        Fail-closed: propagates HTTP 404 and all transport/auth/quota errors so callers never
+        mistake an uncertain operation lookup for confirmed non-existence.
+        """
         target = str(op_name or '').strip().lstrip('/')
         if not target:
             return None
-        try:
-            return self._request_json('GET', '/v1/' + target, timeout=20.0)
-        except Exception as exc:
-            code = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
-            if code == 404:
-                return None
-            raise
+        return self._request_json('GET', '/v1/' + target, timeout=20.0, api_phase=api_phase)
 
     def cancel_operation(self, op_name):
         """Best-effort Google LRO cancel (`POST /v1/{op_name}:cancel`); returns True only if accepted."""
@@ -473,7 +609,7 @@ class PublicApiClient:
         if not target:
             return False
         try:
-            self._request_json('POST', '/v1/%s:cancel' % target, json_body={}, timeout=15.0)
+            self._request_json('POST', '/v1/%s:cancel' % target, json_body={}, timeout=15.0, api_phase='cancel')
             return True
         except Exception:
             return False
@@ -488,6 +624,9 @@ class PublicApiClient:
         lro_timeout_s=180.0,
         on_operation=None,
         resume_op_name='',
+        request_id='',
+        on_request_id=None,
+        on_lro_terminal=None,
     ):
         """Allocate a runtime via Colab Public API asynchronous LRO (`POST /v1beta/runtimes`)."""
         if self._native_v1:
@@ -496,7 +635,7 @@ class PublicApiClient:
             )
 
         runtime_id = 'r-%s' % notebook_hash
-        request_id = str(uuid.uuid4())
+        req_id = str(request_id or '').strip() or str(uuid.uuid4())
         v_str = str(getattr(variant, 'value', variant) or 'DEFAULT').upper()
         if 'GPU' in v_str:
             pub_variant = 'VARIANT_GPU'
@@ -513,22 +652,62 @@ class PublicApiClient:
         resumed = str(resume_op_name or '').strip().lstrip('/')
         if resumed:
             try:
-                prev_op = self.get_operation(resumed)
-                if isinstance(prev_op, dict) and prev_op:
-                    # Only reuse if still running or succeeded; if previous LRO failed terminally, submit fresh
-                    if not prev_op.get('done') or not prev_op.get('error'):
-                        op = prev_op
-                        if not op.get('name'):
-                            op['name'] = resumed
-                        self._log('public-api: reconciling persisted LRO %s (done=%s)' % (resumed, bool(op.get('done'))))
+                prev_op = self.get_operation(resumed, api_phase='precheck')
             except Exception as exc:
-                self._log('public-api warn: failed to inspect persisted LRO %s (%r)' % (resumed, exc))
+                # Fail-closed on ANY LRO lookup error (400/401/403/404/412/429/5xx/network):
+                # On 404, try a read-only runtime lookup in case the runtime already settled;
+                # otherwise NEVER clear pending state and NEVER fall through to minting a new requestId/POST!
+                pcode = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+                if pcode == 404:
+                    try:
+                        existing_rt = self.get_runtime('runtimes/' + runtime_id, api_phase='precheck')
+                        if existing_rt is not None:
+                            return existing_rt
+                    except Exception:
+                        pass
+                if not getattr(exc, 'api_phase', ''):
+                    try:
+                        exc.api_phase = 'precheck'
+                    except Exception:
+                        pass
+                raise
+
+            if not isinstance(prev_op, dict) or not prev_op:
+                self._raise_request_error(
+                    'Invalid Public API LRO status payload for %s' % resumed,
+                    status_code=502,
+                    api_phase='precheck',
+                )
+            prev_err = prev_op.get('error')
+            if prev_op.get('done') and isinstance(prev_err, dict) and prev_err:
+                gcode = int(prev_err.get('code') or 13)
+                if gcode == 6:
+                    # ALREADY_EXISTS -> read-only recovery of our exact runtimeId
+                    rt_res = self.get_runtime('runtimes/' + runtime_id, api_phase='poll')
+                    if rt_res is not None:
+                        return rt_res
+                # Confirmed terminal LRO error -> notify allocator to transition to idle before fresh POST
+                if callable(on_lro_terminal):
+                    on_lro_terminal(resumed, prev_err)
+                req_id = str(uuid.uuid4())
+                resumed = ''
+            else:
+                op = prev_op
+                if not op.get('name'):
+                    op['name'] = resumed
+                self._log('public-api: reconciling persisted LRO %s (done=%s)' % (resumed, bool(op.get('done'))))
 
         if op is None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError('Public API allocation cancelled before POST')
+            # MUST persist idempotency requestId BEFORE dispatching POST /v1beta/runtimes.
+            # Any persistence failure (e.g. OSError / disk full) MUST propagate and abort POST!
+            if callable(on_request_id):
+                on_request_id(req_id, 'runtimes/' + runtime_id)
             op = self._request_json(
                 'POST',
                 '/v1beta/runtimes',
-                params={'runtimeId': runtime_id, 'requestId': request_id},
+                params={'runtimeId': runtime_id, 'requestId': req_id},
                 json_body={
                     'runtimeSpec': {
                         'variant': pub_variant,
@@ -537,15 +716,18 @@ class PublicApiClient:
                     }
                 },
                 timeout=45.0,
+                api_phase='create',
             )
 
-        # Persist operation name IMMEDIATELY so cancel/crash never loses track of an in-flight cloud LRO
+        # Persist operation name immediately; if saving op_name fails on disk, keep op_name in memory
+        # and rely on the pre-persisted request_id on disk (NEVER treat as clean/clearable!).
         op_name = str(op.get('name') or resumed or '').lstrip('/')
         if op_name and callable(on_operation):
             try:
                 on_operation(op_name, 'runtimes/' + runtime_id)
-            except Exception:
-                pass
+            except Exception as persist_exc:
+                self._log('public-api warn: failed to persist LRO %s (%r); keeping pre-persisted requestId and in-memory op' % (op_name, persist_exc))
+
         poll_deadline = self._clock() + max(30.0, float(lro_timeout_s))
         use_wait_suffix = True
         while not op.get('done'):
@@ -563,6 +745,8 @@ class PublicApiClient:
                     status_code=504,
                     grpc_code=4,
                     response_body=json.dumps(op, ensure_ascii=False),
+                    api_phase='poll',
+                    lro_terminal=False,
                 )
             wait_sec = max(5, min(30, int(rem)))
             try:
@@ -572,26 +756,55 @@ class PublicApiClient:
                         '/v1/%s:wait' % op_name,
                         params={'timeout': '%ds' % wait_sec},
                         timeout=wait_sec + 15.0,
+                        api_phase='poll',
                     )
                 else:
                     self._sleep(min(3.0, max(0.5, rem)))
-                    op = self._request_json('GET', '/v1/%s' % op_name, timeout=30.0)
+                    op = self._request_json('GET', '/v1/%s' % op_name, timeout=30.0, api_phase='poll')
             except Exception as poll_exc:
                 pcode = getattr(poll_exc, 'status_code', None) or getattr(getattr(poll_exc, 'response', None), 'status_code', None)
                 if use_wait_suffix and pcode in (404, 405, 501):
                     use_wait_suffix = False
                     continue
+                if not getattr(poll_exc, 'api_phase', ''):
+                    try:
+                        poll_exc.api_phase = 'poll'
+                    except Exception:
+                        pass
                 raise
 
         err = op.get('error')
         if isinstance(err, dict) and err:
             gcode = int(err.get('code') or 13)
-            gmsg = str(err.get('message') or 'Public API runtime creation failed')
+            err_reason, err_domain, _md, err_status, err_msg = _extract_google_error_info(err)
+            gmsg = err_msg or 'Public API runtime creation failed'
+            if err_reason:
+                gmsg = '[%s] %s' % (err_reason, gmsg)
             if gcode == 9:
-                self._raise_too_many(gmsg)
+                if is_quota_or_permission_reason(err_reason):
+                    self._raise_request_error(
+                        'Public API LRO rejected (gRPC 9 / HTTP 412): %s' % gmsg,
+                        status_code=412,
+                        grpc_code=9,
+                        response_body=json.dumps(op, ensure_ascii=False),
+                        lro_terminal=True,
+                        api_phase='lro_result',
+                        error_reason=err_reason,
+                        error_domain=err_domain,
+                        error_status=err_status,
+                    )
+                self._raise_too_many(
+                    gmsg,
+                    api_phase='lro_result',
+                    lro_terminal=True,
+                    error_reason=err_reason,
+                    error_domain=err_domain,
+                    error_status=err_status,
+                    response_body=json.dumps(op, ensure_ascii=False),
+                )
             if gcode == 6:
                 # ALREADY_EXISTS -> idempotent recovery of our exact runtimeId!
-                rt_res = self.get_runtime('runtimes/' + runtime_id)
+                rt_res = self.get_runtime('runtimes/' + runtime_id, api_phase='poll')
                 if rt_res is not None:
                     return rt_res
             http_code = GRPC_TO_HTTP_STATUS.get(gcode, 503)
@@ -600,18 +813,25 @@ class PublicApiClient:
                 status_code=http_code,
                 grpc_code=gcode,
                 response_body=json.dumps(op, ensure_ascii=False),
+                lro_terminal=True,
+                api_phase='lro_result',
+                error_reason=err_reason,
+                error_domain=err_domain,
+                error_status=err_status,
             )
 
         rt_dict = op.get('response') if isinstance(op.get('response'), dict) else {}
         if not rt_dict:
             # Defensive fallback: fetch by runtimeId if LRO finished with empty response envelope
-            rt_res = self.get_runtime('runtimes/' + runtime_id)
+            rt_res = self.get_runtime('runtimes/' + runtime_id, api_phase='poll')
             if rt_res is not None:
                 return rt_res
             self._raise_request_error(
                 'Public API LRO completed without runtime payload',
                 status_code=503,
                 response_body=json.dumps(op, ensure_ascii=False),
+                api_phase='poll',
+                lro_terminal=False,
             )
 
         name, ep, acc, variant_name, _shape, proxy = self._parse_runtime(rt_dict)

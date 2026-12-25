@@ -6,6 +6,7 @@ this module can run its allocation core inside that interpreter via JSON stdout,
 back cleanly to CLI subprocess calls (`colab --auth oauth2 new -s ... --gpu G4`).
 """
 import datetime as dt
+import inspect
 import json
 import os
 import random
@@ -31,6 +32,11 @@ class AllocationError(Exception):
         super().__init__(message)
         self.code = code
         self.safe_to_clear_nbh = bool(safe_to_clear_nbh)
+
+
+class PersistenceError(OSError):
+    """Raised when persisting pre-POST idempotency metadata fails; must abort POST fail-closed."""
+    pass
 
 
 def find_colab_python(colab_exe=None):
@@ -109,65 +115,221 @@ def _safe_unassign(client, endpoints, log_fn, runtime_names=None):
             log_fn('allocator warn: unassign %s failed: %r' % (ep, exc))
 
 
-def _write_nbh_file(nbh_file, session, u, op_name='', runtime_id=''):
+def _normalize_spec(variant='GPU', accelerator='G4', shape='STANDARD'):
+    v = str(variant or 'GPU').strip().upper()
+    if 'GPU' in v or v == '1':
+        v = 'GPU'
+    elif 'TPU' in v or v == '2':
+        v = 'TPU'
+    else:
+        v = 'DEFAULT'
+    acc = str(accelerator or 'G4').strip().upper() or 'NONE'
+    sh = str(shape or 'STANDARD').strip().upper()
+    sh = 'HIGH_RAM' if ('HIGH' in sh or sh == '1') else 'STANDARD'
+    return {'variant': v, 'accelerator': acc, 'shape': sh}
+
+
+def _canonical_runtime_id(rt_id):
+    s = str(rt_id or '').strip().lstrip('/')
+    if not s:
+        return ''
+    return s if s.startswith('runtimes/') else ('runtimes/' + s)
+
+
+def is_nbh_record_pending(data):
+    """Return True if a persisted nbh record represents an unsettled create/LRO allocation."""
+    if not isinstance(data, dict):
+        return False
+    if str(data.get('op_name') or '').strip():
+        return True
+    if str(data.get('request_id') or '').strip():
+        return True
+    return str(data.get('state') or '').strip().lower() in ('pending_create', 'pending_lro')
+
+
+def _write_nbh_file(nbh_file, session, u, op_name='', runtime_id='', request_id='', spec=None, state=None):
+    u_uuid = uuid.UUID(str(u))
+    op_str = str(op_name or '').strip()
+    req_str = str(request_id or '').strip()
+    rt_str = _canonical_runtime_id(runtime_id) if runtime_id else ''
+    expected_rt = 'runtimes/r-%s' % u_uuid
+    if rt_str and rt_str != expected_rt:
+        raise PersistenceError('runtime_id %s inconsistent with nbh %s' % (rt_str, u_uuid))
+    if req_str:
+        try:
+            req_str = str(uuid.UUID(req_str))
+        except ValueError as exc:
+            raise PersistenceError('invalid request_id UUID: %r' % (req_str,)) from exc
+    if state is None:
+        if op_str:
+            state = 'pending_lro'
+        elif req_str:
+            state = 'pending_create'
+        else:
+            state = 'idle'
     parent = os.path.dirname(os.path.abspath(nbh_file))
-    os.makedirs(parent, exist_ok=True)
     tmp = '%s.%d.tmp' % (nbh_file, os.getpid())
-    payload = {'session': session, 'nbh': str(u), 'updated_at': time.time()}
-    if op_name:
-        payload['op_name'] = str(op_name)
-    if runtime_id:
-        payload['runtime_id'] = str(runtime_id)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)
-    fd = os.open(tmp, flags, 0o600)
-    with os.fdopen(fd, 'wb') as f:
-        f.write(json.dumps(payload).encode('utf-8'))
+    payload = {
+        'session': session,
+        'nbh': str(u_uuid),
+        'state': state,
+        'updated_at': time.time(),
+    }
+    if op_str:
+        payload['op_name'] = op_str
+    if rt_str or op_str or req_str:
+        payload['runtime_id'] = rt_str or expected_rt
+    if req_str:
+        payload['request_id'] = req_str
+    if isinstance(spec, dict) and spec:
+        payload['spec'] = _normalize_spec(
+            spec.get('variant', 'GPU'),
+            spec.get('accelerator', 'G4'),
+            spec.get('shape', 'STANDARD'),
+        )
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, nbh_file)
+        os.makedirs(parent, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, nbh_file)
+    except OSError as exc:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise PersistenceError('failed to persist nbh record to %s: %s' % (nbh_file, exc)) from exc
 
 
-def load_nbh_record(nbh_file, session, max_age_s=7200.0, clock_fn=time.time):
-    """Load persisted (nbh_uuid, pending_op_name) for `session`, minting fresh UUID if expired."""
+def _validate_existing_nbh_record(data, session, expected_spec=None):
+    """Validate an on-disk allocator_nbh.json dict fail-closed.
+
+    Returns None ONLY if the file is an idle record belonging to another session;
+    raises AllocationError(code=12, safe_to_clear_nbh=False) on any corruption or pending conflict.
+    """
+    if not isinstance(data, dict):
+        raise AllocationError('持久化申请记录格式损坏（非 JSON 对象），已停止申请以防重复开卡', code=12, safe_to_clear_nbh=False)
+    pending = is_nbh_record_pending(data)
+    rec_session = str(data.get('session') or '').strip()
+    if rec_session != session:
+        if pending:
+            raise AllocationError(
+                '持久化文件中存在会话 [%s] 的待定申请记录，拒绝覆盖（已停止申请）' % (rec_session or '?'),
+                code=12,
+                safe_to_clear_nbh=False,
+            )
+        return None
+    raw_nbh = str(data.get('nbh') or '').strip()
+    try:
+        u = uuid.UUID(raw_nbh)
+    except (ValueError, TypeError):
+        raise AllocationError('持久化申请记录 nbh UUID 无效，已停止申请以防重复开卡', code=12, safe_to_clear_nbh=False)
+
+    op_name = str(data.get('op_name') or '').strip()
+    rt_id = _canonical_runtime_id(data.get('runtime_id') or '')
+    req_id = str(data.get('request_id') or '').strip()
+    rec_state = str(data.get('state') or '').strip().lower()
+    expected_rt = 'runtimes/r-%s' % u
+    if rt_id and rt_id != expected_rt:
+        raise AllocationError(
+            '持久化申请记录 runtimeId (%s) 与 nbh (%s) 不一致，已停止申请' % (rt_id, u),
+            code=12,
+            safe_to_clear_nbh=False,
+        )
+    if req_id:
+        try:
+            req_id = str(uuid.UUID(req_id))
+        except (ValueError, TypeError):
+            raise AllocationError('持久化申请记录 requestId UUID 无效，已停止申请', code=12, safe_to_clear_nbh=False)
+    if rec_state == 'pending_lro' and not op_name:
+        raise AllocationError('持久化申请记录标记 pending_lro 但缺少 op_name，已停止申请', code=12, safe_to_clear_nbh=False)
+    if rec_state == 'pending_create' and not req_id:
+        raise AllocationError('持久化申请记录标记 pending_create 但缺少 request_id，已停止申请', code=12, safe_to_clear_nbh=False)
+    rec_spec = data.get('spec')
+    if pending and isinstance(expected_spec, dict) and expected_spec and isinstance(rec_spec, dict) and rec_spec:
+        norm_exp = _normalize_spec(expected_spec.get('variant'), expected_spec.get('accelerator'), expected_spec.get('shape'))
+        norm_rec = _normalize_spec(rec_spec.get('variant'), rec_spec.get('accelerator'), rec_spec.get('shape'))
+        if norm_rec != norm_exp:
+            raise AllocationError(
+                '待定申请记录规格 (%s/%s/%s) 与当前请求 (%s/%s/%s) 不一致，已停止申请' % (
+                    norm_rec['variant'], norm_rec['accelerator'], norm_rec['shape'],
+                    norm_exp['variant'], norm_exp['accelerator'], norm_exp['shape'],
+                ),
+                code=12,
+                safe_to_clear_nbh=False,
+            )
+    return u, op_name, req_id, pending, data
+
+
+def load_nbh_record(nbh_file, session, max_age_s=7200.0, clock_fn=time.time, expected_spec=None):
+    """Load persisted (nbh_uuid, pending_op_name, pending_request_id) for `session`.
+
+    Invariants:
+    - Pending records (`op_name` or `request_id` non-empty, or `state` pending_*) NEVER expire by `max_age_s` TTL.
+    - Corrupt/unreadable files or inconsistent `runtime_id` / UUID / `spec` fail closed (never silently overwritten).
+    - Ordinary `idle` records expire after `max_age_s` and rotate cleanly.
+    """
     if nbh_file and os.path.isfile(nbh_file):
         try:
             with open(nbh_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-            if isinstance(data, dict) and data.get('session') == session and data.get('nbh'):
-                upd = data.get('updated_at')
+        except (OSError, ValueError, TypeError) as exc:
+            raise AllocationError(
+                '无法读取或解析持久化申请记录（已停止以防重复开卡）: %s' % exc,
+                code=12,
+                safe_to_clear_nbh=False,
+            ) from exc
+
+        validated = _validate_existing_nbh_record(data, session, expected_spec=expected_spec)
+        if validated is not None:
+            u, op_name, req_id, pending, raw_data = validated
+            if pending:
+                # Pending records NEVER expire via ordinary TTL and are returned verbatim without risky rewrite
+                return u, op_name, req_id
+            upd = raw_data.get('updated_at')
+            try:
                 expired = (
                     max_age_s is not None
                     and upd is not None
                     and (float(clock_fn()) - float(upd)) > float(max_age_s)
                 )
-                if not expired:
-                    u = uuid.UUID(str(data['nbh']))
-                    op_name = str(data.get('op_name') or '').strip()
-                    rt_id = str(data.get('runtime_id') or '').strip()
-                    try:
-                        _write_nbh_file(nbh_file, session, u, op_name=op_name, runtime_id=rt_id)
-                    except OSError:
-                        pass
-                    return u, op_name
-        except (OSError, ValueError, TypeError):
-            pass
+            except (TypeError, ValueError):
+                expired = False
+            if not expired:
+                try:
+                    _write_nbh_file(nbh_file, session, u, spec=expected_spec, state='idle')
+                except OSError:
+                    pass
+                return u, '', ''
+
     u = uuid.uuid4()
     if nbh_file:
         try:
-            _write_nbh_file(nbh_file, session, u)
-        except OSError:
-            pass
-    return u, ''
+            _write_nbh_file(nbh_file, session, u, spec=expected_spec, state='idle')
+        except OSError as exc:
+            raise AllocationError(
+                '无法写入持久化申请记录（已中止申请）: %s' % exc,
+                code=12,
+                safe_to_clear_nbh=False,
+            ) from exc
+    return u, '', ''
 
 
 def load_or_create_nbh(nbh_file, session, max_age_s=7200.0, clock_fn=time.time):
     """Return persisted notebook_hash UUID for `session` so retries in the same round reuse one ID.
 
-    Automatically mints a fresh UUID if the previous round ended and sat idle longer than `max_age_s`.
+    Automatically mints a fresh UUID if an idle record sat longer than `max_age_s`.
+    Pending records (`op_name`/`request_id` present) never expire by TTL.
     """
-    u, _ = load_nbh_record(nbh_file, session, max_age_s=max_age_s, clock_fn=clock_fn)
+    u, _, _ = load_nbh_record(nbh_file, session, max_age_s=max_age_s, clock_fn=clock_fn)
     return u
 
 
@@ -176,21 +338,248 @@ def rotate_nbh(nbh_file, session):
     u = uuid.uuid4()
     if nbh_file:
         try:
-            _write_nbh_file(nbh_file, session, u)
+            _write_nbh_file(nbh_file, session, u, state='idle')
         except OSError:
             pass
     return u
 
 
-def clear_persisted_nbh(nbh_file_or_dir):
-    """Remove persisted notebook_hash once a real allocated VM is confirmed stopped."""
+def _nbh_record_matches_runtime(data, runtime_name='', endpoint=''):
+    """Return True ONLY when a persisted nbh record provably matches `runtime_name` or `endpoint`."""
+    if not isinstance(data, dict):
+        return False
+    rec_rt = _canonical_runtime_id(data.get('runtime_id') or '')
+    if not rec_rt:
+        raw_nbh = str(data.get('nbh') or '').strip()
+        if raw_nbh:
+            rec_rt = 'runtimes/r-%s' % raw_nbh
+    if not rec_rt:
+        return False
+    rec_short = rec_rt.replace('runtimes/', '', 1)
+    cand_rt = _canonical_runtime_id(runtime_name) if runtime_name else ''
+    cand_ep = str(endpoint or '').strip()
+    cand_ep_rt = _canonical_runtime_id(cand_ep) if cand_ep else ''
+    if cand_rt and cand_rt == rec_rt:
+        return True
+    if cand_ep and (cand_ep == rec_short or cand_ep_rt == rec_rt):
+        return True
+    return False
+
+
+def clear_persisted_nbh(nbh_file_or_dir, allow_pending=False, matched_runtime_name='', matched_endpoint=''):
+    """Remove persisted notebook_hash once a VM is confirmed stopped/adopted or terminal.
+
+    When `allow_pending=False`:
+      - Deletes `idle` records cleanly.
+      - For `pending` records (`op_name`/`request_id` present), ONLY deletes when
+        `_nbh_record_matches_runtime(data, matched_runtime_name, matched_endpoint)` proves
+        the stopped/adopted runtime is that exact pending record; unrelated pending records
+        and unreadable files are preserved fail-closed (returns False).
+    """
     if not nbh_file_or_dir:
-        return
+        return False
     path = os.path.join(nbh_file_or_dir, 'allocator_nbh.json') if os.path.isdir(nbh_file_or_dir) else nbh_file_or_dir
+    if not os.path.isfile(path):
+        return False
+    if not allow_pending:
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return False
+            if is_nbh_record_pending(data):
+                if not _nbh_record_matches_runtime(data, runtime_name=matched_runtime_name, endpoint=matched_endpoint):
+                    return False
+        except (OSError, ValueError, TypeError):
+            return False
     try:
         os.remove(path)
+        return True
     except OSError:
-        pass
+        return False
+
+
+def _build_public_assign_kwargs(assign_fn, base_kw, extra_kw):
+    """Select compatible optional kwargs via signature inspection BEFORE calling assign().
+
+    Never catches/retries runtime TypeError from inside assign() so an internal TypeError
+    occurring after POST cannot trigger a duplicate POST or drop idempotency callbacks.
+    """
+    try:
+        sig = inspect.signature(assign_fn)
+    except (TypeError, ValueError):
+        return dict(base_kw, **extra_kw)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(base_kw, **extra_kw)
+    out = dict(base_kw)
+    for k, v in extra_kw.items():
+        if k in params:
+            out[k] = v
+    return out
+
+
+def _is_confirmed_non_pending_failure(
+    exc,
+    active_op_name='',
+    active_request_id='',
+    had_prior_pending=False,
+    use_public_api=False,
+    status_code=None,
+    is_too_many=False,
+):
+    """Single source of truth for whether an allocation error proves NO cloud create/LRO is pending.
+
+    Returns True ONLY when:
+      1) Public API LRO explicitly reached terminal error (`api_phase == 'lro_result'` and `lro_terminal == True`), OR
+      2) Direct synchronous create rejection (`api_phase == 'create'`) with HTTP 400/401/403/404/412/429 (or 412 too-many)
+         when there was NO prior pending record (`not had_prior_pending`) and NO `active_op_name`, OR
+      3) Legacy non-Public-API path with no pending op/request and confirmed non-5xx rejection.
+
+    All precheck/poll/replay/404/403/429/timeout/network/persistence failures return False (fail-closed!).
+    """
+    api_phase = str(getattr(exc, 'api_phase', '') or '')
+    lro_terminal = bool(getattr(exc, 'lro_terminal', False))
+    if api_phase == 'lro_result' and lro_terminal:
+        return True
+    if use_public_api:
+        if active_op_name:
+            return False
+        if had_prior_pending:
+            return False
+        if api_phase == 'create' and (is_too_many or status_code in (400, 401, 403, 404, 412, 429)):
+            return True
+        return False
+    if active_op_name or active_request_id:
+        return False
+    if is_too_many or status_code in (400, 401, 403, 429):
+        return True
+    return False
+
+
+def inspect_cancel_state(
+    state_obj,
+    nbh_file='',
+    baseline_endpoints=None,
+    had_baseline=True,
+    active_op_name='',
+    active_request_id='',
+    gpu='G4',
+    using_public_api=None,
+    log_fn=None,
+):
+    """Unified fail-closed, read-only post-cancel reconciliation for both in-process and Windows fallback paths.
+
+    NEVER calls client.unassign(). Inspects persisted nbh_file REGARDLESS of whether Public API config
+    is currently loaded; any unreadable record, unavailable Public API config while pending, uncertain
+    GET operation, ALREADY_EXISTS (gRPC 6), pending request_id, or failed list_assignments fails closed
+    (`safe_clear = False`).
+    """
+    log = log_fn or (lambda msg: None)
+    tags = []
+    file_op = ''
+    file_req = ''
+    file_pending = False
+    nbh_unreadable = False
+
+    if nbh_file and os.path.isfile(nbh_file):
+        try:
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                rec = json.load(f)
+            if not isinstance(rec, dict):
+                nbh_unreadable = True
+            else:
+                file_op = str(rec.get('op_name') or '').strip()
+                file_req = str(rec.get('request_id') or '').strip()
+                file_pending = is_nbh_record_pending(rec)
+        except Exception as exc:
+            nbh_unreadable = True
+            log('allocator warn: post-cancel nbh record unreadable (%r); failing closed' % exc)
+
+    eff_op = str(active_op_name or '').strip() or file_op
+    eff_req = str(active_request_id or '').strip() or file_req
+    has_pending = bool(eff_op or eff_req or file_pending or nbh_unreadable)
+    is_pub = (
+        bool(getattr(state_obj.client, 'use_public_api', False))
+        if using_public_api is None
+        else bool(using_public_api)
+    )
+
+    lro_pending = False
+    lro_confirmed_terminal = False
+    if nbh_unreadable:
+        lro_pending = True
+        tags.append('INSPECT_NBH_UNREADABLE=1')
+    elif has_pending:
+        if not is_pub:
+            lro_pending = True
+            tags.append('INSPECT_PUB_UNAVAILABLE=1')
+            log('allocator: pending Public API record exists but Public API client unavailable; preserving nbh')
+        elif eff_op:
+            cancel_fn = getattr(state_obj.client, 'cancel_operation', None)
+            get_op_fn = getattr(state_obj.client, 'get_operation', None)
+            if callable(cancel_fn):
+                try:
+                    cancel_fn(eff_op)
+                except Exception:
+                    pass
+            if not callable(get_op_fn):
+                lro_pending = True
+                tags.append('INSPECT_LRO_PENDING=' + eff_op)
+            else:
+                try:
+                    op_chk = get_op_fn(eff_op)
+                    err_obj = op_chk.get('error') if isinstance(op_chk, dict) else None
+                    if not isinstance(op_chk, dict) or not op_chk.get('done'):
+                        lro_pending = True
+                        tags.append('INSPECT_LRO_PENDING=' + eff_op)
+                        log('allocator: Public API LRO %s still running after cancel; preserving nbh/requestId/op' % eff_op)
+                    elif not isinstance(err_obj, dict) or not err_obj:
+                        lro_pending = True
+                        tags.append('INSPECT_LRO_PENDING=' + eff_op)
+                        log('allocator: Public API LRO %s completed cleanly during cancel; preserving runtime for adoption' % eff_op)
+                    elif int(err_obj.get('code') or 0) == 6:
+                        lro_pending = True
+                        tags.append('INSPECT_LRO_PENDING=' + eff_op)
+                        log('allocator: Public API LRO %s reported ALREADY_EXISTS; preserving nbh' % eff_op)
+                    else:
+                        lro_confirmed_terminal = True
+                except Exception as exc:
+                    lro_pending = True
+                    tags.append('INSPECT_LRO_PENDING=' + eff_op)
+                    log('allocator warn: post-cancel LRO check failed (%r); preserving nbh/op' % exc)
+        else:
+            lro_pending = True
+            tags.append('INSPECT_REQ_PENDING=' + (eff_req[:8] if eff_req else 'pending'))
+            log('allocator: Public API POST requestId=%s was dispatched before op_name arrived; preserving nbh/requestId' % (eff_req[:8] or 'pending'))
+
+    baseline_set = set(baseline_endpoints or ())
+    try:
+        cur_list = list(state_obj.client.list_assignments())
+        found = [{'endpoint': getattr(a, 'endpoint', ''), 'accelerator': _acc_value(a)} for a in cur_list]
+        new_eps = [x for x in found if (not had_baseline) or (x['endpoint'] not in baseline_set)]
+        for x in new_eps:
+            if x['accelerator'] == gpu:
+                log('allocator: cancel preserved cloud %s (%s) without unassigning' % (gpu, x['endpoint']))
+        safe_clear = (len(new_eps) == 0) and (not lro_pending)
+        return {
+            'safe_clear': safe_clear,
+            'lro_pending': lro_pending,
+            'lro_confirmed_terminal': lro_confirmed_terminal,
+            'found': found,
+            'new_eps': new_eps,
+            'tags': tags,
+        }
+    except Exception as exc:
+        log('allocator warn: post-cancel cloud check failed: %r' % exc)
+        return {
+            'safe_clear': False,
+            'lro_pending': True,
+            'lro_confirmed_terminal': lro_confirmed_terminal,
+            'found': [],
+            'new_eps': [],
+            'tags': tags,
+        }
 
 
 def _parse_vram_result(raw):
@@ -465,25 +854,77 @@ def grab_with_client(
             )
 
     shape = resolve_shape_fn(target_acc, high_mem=False)
+    expected_spec = _normalize_spec(
+        variant=getattr(variant_enum.GPU, 'name', getattr(variant_enum.GPU, 'value', 'GPU')),
+        accelerator=gpu,
+        shape=getattr(shape, 'name', getattr(shape, 'value', 'STANDARD')),
+    )
     start_t = clock_fn()
     deadline = start_t + (0.0 if no_wait else max(0.0, float(queue_timeout_s)))
     attempt = 0
     consecutive_503 = 0
     if nbh_file:
-        nbh, active_op_name = load_nbh_record(nbh_file, session)
+        nbh, active_op_name, active_request_id = load_nbh_record(nbh_file, session, expected_spec=expected_spec)
     else:
-        nbh, active_op_name = uuid.uuid4(), ''
+        nbh, active_op_name, active_request_id = uuid.uuid4(), '', ''
+    active_runtime_id = 'runtimes/r-%s' % nbh
+    op_persist_failed = False
     nbh_history = []
     last_timeout_err = None
 
-    def _persist_op(op_name, rt_name=''):
-        nonlocal active_op_name
-        active_op_name = str(op_name or '').strip()
+    def _persist_request_id(req_id, rt_name=''):
+        """Persist requestId BEFORE POST; MUST propagate PersistenceError to abort POST."""
+        nonlocal active_request_id, active_runtime_id
+        cand_req = str(req_id or '').strip()
+        cand_rt = str(rt_name or active_runtime_id)
         if nbh_file:
             try:
-                _write_nbh_file(nbh_file, session, nbh, op_name=active_op_name, runtime_id=rt_name)
-            except OSError:
-                pass
+                _write_nbh_file(
+                    nbh_file, session, nbh,
+                    op_name=active_op_name,
+                    runtime_id=cand_rt,
+                    request_id=cand_req,
+                    spec=expected_spec,
+                    state=('pending_lro' if active_op_name else 'pending_create'),
+                )
+            except PersistenceError:
+                raise
+            except OSError as exc:
+                raise PersistenceError('failed to persist requestId before POST: %s' % exc) from exc
+        active_request_id = cand_req
+        active_runtime_id = cand_rt
+
+    def _persist_op(op_name, rt_name='', clear_req_id=False):
+        """Record LRO op_name (or transition to idle when confirmed terminal).
+
+        If writing op_name fails on disk after POST already succeeded, keep op_name in memory
+        and mark op_persist_failed=True so the pre-persisted request_id on disk is NEVER cleared!
+        """
+        nonlocal active_op_name, active_request_id, active_runtime_id, op_persist_failed
+        active_op_name = str(op_name or '').strip()
+        if rt_name:
+            active_runtime_id = str(rt_name)
+        if clear_req_id:
+            active_request_id = ''
+        if nbh_file:
+            try:
+                _write_nbh_file(
+                    nbh_file, session, nbh,
+                    op_name=active_op_name,
+                    runtime_id=(active_runtime_id if (active_op_name or active_request_id) else ''),
+                    request_id=active_request_id,
+                    spec=expected_spec,
+                    state=('pending_lro' if active_op_name else ('pending_create' if active_request_id else 'idle')),
+                )
+                if not active_op_name and not active_request_id:
+                    op_persist_failed = False
+            except OSError as exc:
+                op_persist_failed = True
+                log('allocator warn: failed to persist LRO state (%r); preserving existing on-disk record fail-closed' % exc)
+
+    def _on_resumed_lro_terminal(resumed_op, err_dict):
+        log('allocator: resumed Public API LRO %s confirmed terminal error; transitioning record to idle' % resumed_op)
+        _persist_op('', clear_req_id=True)
 
     def _cancelled():
         return cancel_event is not None and cancel_event.is_set()
@@ -499,40 +940,19 @@ def grab_with_client(
 
     def _inspect_after_cancel():
         """Read-only post-cancel cloud & Public API LRO check. NEVER calls unassign() on any cloud GPU."""
-        # If a Public API LRO is in flight, try best-effort LRO cancel and verify whether it is actually done.
-        # NEVER clear persisted nbh/op_name while the cloud LRO is still running (done=False)!
-        if active_op_name and getattr(state_obj.client, 'use_public_api', False):
-            cancel_fn = getattr(state_obj.client, 'cancel_operation', None)
-            get_op_fn = getattr(state_obj.client, 'get_operation', None)
-            if callable(cancel_fn):
-                try:
-                    cancel_fn(active_op_name)
-                except Exception:
-                    pass
-            if callable(get_op_fn):
-                try:
-                    op_chk = get_op_fn(active_op_name)
-                    if not isinstance(op_chk, dict) or not op_chk.get('done'):
-                        log('allocator: Public API LRO %s still running after cancel; preserving nbh/op for reconciliation' % active_op_name)
-                        return False
-                    if not op_chk.get('error'):
-                        log('allocator: Public API LRO %s completed cleanly during cancel; preserving runtime for adoption' % active_op_name)
-                        return False
-                    # Terminal error confirmed on LRO -> clear op_name and fall through to runtime list check
-                    _persist_op('')
-                except Exception as exc:
-                    log('allocator warn: post-cancel LRO check failed (%r); preserving nbh/op' % exc)
-                    return False
-        try:
-            cur_list = state_obj.client.list_assignments()
-            new_eps = [a for a in cur_list if a.endpoint not in baseline_endpoints]
-            for a in new_eps:
-                if _acc_value(a) == gpu:
-                    log('allocator: cancel preserved cloud %s (%s) without unassigning' % (gpu, a.endpoint))
-            return len(new_eps) == 0
-        except Exception as exc:
-            log('allocator warn: post-cancel cloud check failed: %r' % exc)
-            return False
+        verdict = inspect_cancel_state(
+            state_obj,
+            nbh_file=(nbh_file or ''),
+            baseline_endpoints=baseline_endpoints,
+            had_baseline=True,
+            active_op_name=active_op_name,
+            active_request_id=active_request_id,
+            gpu=gpu,
+            log_fn=log,
+        )
+        if verdict.get('lro_confirmed_terminal'):
+            _persist_op('', clear_req_id=True)
+        return bool(verdict.get('safe_clear', False) and not op_persist_failed)
 
     try:
         while True:
@@ -614,43 +1034,63 @@ def grab_with_client(
             if res is None:
                 nbh_history.append(str(nbh))
                 on_status('requesting %s (attempt #%d, waited %ds)' % (gpu, attempt, int(clock_fn() - start_t)))
+                use_pub = bool(getattr(state_obj.client, 'use_public_api', False))
+                had_prior_pending = bool(active_op_name or active_request_id)
                 try:
                     assign_kw = {
                         'variant': variant_enum.GPU,
                         'accelerator': target_acc,
                         'shape': shape,
                     }
-                    if getattr(state_obj.client, 'use_public_api', False):
-                        pub_kw = dict(assign_kw)
+                    if use_pub:
+                        extra_kw = {
+                            'on_operation': _persist_op,
+                            'on_request_id': _persist_request_id,
+                            'on_lro_terminal': _on_resumed_lro_terminal,
+                        }
                         if cancel_event is not None:
-                            pub_kw['cancel_event'] = cancel_event
-                        pub_kw['on_operation'] = _persist_op
+                            extra_kw['cancel_event'] = cancel_event
+                        if active_request_id:
+                            extra_kw['request_id'] = active_request_id
                         if active_op_name:
-                            pub_kw['resume_op_name'] = active_op_name
-                        try:
-                            res = state_obj.client.assign(nbh, **pub_kw)
-                        except TypeError:
-                            # Fallback for test doubles or future native CLI without extra kwargs
-                            if cancel_event is not None:
-                                try:
-                                    res = state_obj.client.assign(nbh, cancel_event=cancel_event, **assign_kw)
-                                except TypeError:
-                                    res = state_obj.client.assign(nbh, **assign_kw)
-                            else:
-                                res = state_obj.client.assign(nbh, **assign_kw)
+                            extra_kw['resume_op_name'] = active_op_name
+                        call_kw = _build_public_assign_kwargs(state_obj.client.assign, assign_kw, extra_kw)
+                        res = state_obj.client.assign(nbh, **call_kw)
                     else:
                         res = state_obj.client.assign(nbh, **assign_kw)
-                    _persist_op('')
+                    _persist_op('', clear_req_id=True)
+                except PersistenceError as pers_exc:
+                    # Pre-POST persistence failure (e.g. disk full / permission denied):
+                    # POST was NEVER sent and the existing on-disk record was NOT overwritten.
+                    raise AllocationError(
+                        '无法持久化申请 ID（已中止申请以防重复开卡）: %s' % pers_exc,
+                        code=12,
+                        safe_to_clear_nbh=False,
+                    )
                 except InterruptedError as int_exc:
                     op_from_exc = getattr(int_exc, 'op_name', '')
                     if op_from_exc and not active_op_name:
                         _persist_op(op_from_exc, getattr(int_exc, 'runtime_id', ''))
                     safe_clear = _inspect_after_cancel()
                     raise AllocationError('allocation cancelled', code=130, safe_to_clear_nbh=safe_clear)
-                except exc_too_many:
-                    _persist_op('')
+                except exc_too_many as tm_exc:
+                    confirmed_terminal = _is_confirmed_non_pending_failure(
+                        tm_exc,
+                        active_op_name=active_op_name,
+                        active_request_id=active_request_id,
+                        had_prior_pending=had_prior_pending,
+                        use_public_api=use_pub,
+                        status_code=412,
+                        is_too_many=True,
+                    )
+                    if confirmed_terminal:
+                        _persist_op('', clear_req_id=True)
                     consecutive_503 = 0
-                    cur_list = state_obj.client.list_assignments()
+                    try:
+                        cur_list = state_obj.client.list_assignments()
+                    except Exception:
+                        cur_list = []
+                        confirmed_terminal = False
                     blocking = [
                         a for a in cur_list
                         if getattr(getattr(a, 'variant', None), 'name', '') != 'DEFAULT'
@@ -660,10 +1100,15 @@ def grab_with_client(
                         raise AllocationError(
                             'account already has active GPU/TPU quota occupied (HTTP 412): %s' % desc,
                             code=4,
+                            safe_to_clear_nbh=False,
                         )
-                    # Keep identical nbh within the same grab round for GET /tun/m/assign idempotency
+                    safe_clear = bool(confirmed_terminal and not active_op_name and not active_request_id and not op_persist_failed)
                     delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile, now_ts=clock_fn())
-                    err_obj = AllocationError('no %s free (HTTP 412 stockout) after %ds' % (gpu, int(clock_fn() - start_t)), code=5, safe_to_clear_nbh=True)
+                    err_obj = AllocationError(
+                        'no %s free (HTTP 412 stockout) after %ds' % (gpu, int(clock_fn() - start_t)),
+                        code=5,
+                        safe_to_clear_nbh=safe_clear,
+                    )
                     if _past_deadline(delay):
                         raise err_obj
                     last_timeout_err = err_obj
@@ -673,19 +1118,31 @@ def grab_with_client(
                     continue
                 except exc_request as exc:
                     code = status_code_fn(exc) if status_code_fn else getattr(exc, 'status_code', None)
-                    if code == 400:
-                        raise AllocationError('no entitlement or quota for %s (HTTP 400)' % gpu, code=6, safe_to_clear_nbh=True)
-                    if code in (401, 403):
-                        snippet = _extract_error_snippet(exc)
-                        note = (' | ' + snippet) if snippet else ''
-                        raise AllocationError(
-                            'Colab API 鉴权或配额项目受拒 (HTTP %s)%s — 请检查登录授权或「一键开通 Public API」' % (code, note),
-                            code=6,
-                            safe_to_clear_nbh=True,
-                        )
+                    err_reason = str(getattr(exc, 'error_reason', '') or '')
+                    confirmed_terminal = _is_confirmed_non_pending_failure(
+                        exc,
+                        active_op_name=active_op_name,
+                        active_request_id=active_request_id,
+                        had_prior_pending=had_prior_pending,
+                        use_public_api=use_pub,
+                        status_code=code,
+                        is_too_many=False,
+                    )
+                    if confirmed_terminal:
+                        _persist_op('', clear_req_id=True)
+                    snippet = _extract_error_snippet(exc)
+                    reason_tag = (' [%s]' % err_reason) if (err_reason and err_reason not in snippet) else ''
+                    note = (' | ' + snippet) if snippet else ''
+                    if code in (400, 401, 403, 404, 412):
+                        safe_clear = bool(confirmed_terminal and not active_op_name and not active_request_id and not op_persist_failed)
+                        if code == 400 and confirmed_terminal:
+                            msg = 'no entitlement or quota for %s (HTTP 400)%s%s' % (gpu, reason_tag, note)
+                        elif code == 412:
+                            msg = 'Colab API 配额或前提受拒 (HTTP 412)%s%s — 与显卡临时缺货不同，请检查配额/项目权限' % (reason_tag, note)
+                        else:
+                            msg = 'Colab API 请求或轮询受拒 (HTTP %s)%s%s — 请检查登录授权或「一键开通 Public API」' % (code, reason_tag, note)
+                        raise AllocationError(msg, code=6, safe_to_clear_nbh=safe_clear)
                     if code in (429, 500, 502, 503, 504):
-                        snippet = _extract_error_snippet(exc)
-                        note = (' | ' + snippet) if snippet else ''
                         is_rl = (code == 429)
                         if is_rl:
                             consecutive_503 = 0
@@ -701,33 +1158,25 @@ def grab_with_client(
                             now_ts=clock_fn(),
                         )
                         if _past_deadline(delay):
-                            safe_clear_429 = False
-                            if is_rl:
+                            safe_clear = False
+                            if confirmed_terminal and not active_op_name and not active_request_id and not op_persist_failed:
                                 try:
                                     cur_list = state_obj.client.list_assignments()
-                                    safe_clear_429 = not any(a.endpoint not in baseline_endpoints for a in cur_list)
+                                    safe_clear = not any(a.endpoint not in baseline_endpoints for a in cur_list)
                                 except Exception:
-                                    safe_clear_429 = False
+                                    safe_clear = False
                             raise AllocationError(
-                                'Colab returned HTTP %s until timeout%s' % (code, note),
+                                'Colab returned HTTP %s until timeout%s%s' % (code, reason_tag, note),
                                 code=7,
-                                # Treat 500/502/503/504 as uncertain POSTs (matching colab_cli): keep nbh for GET reconciliation
-                                safe_to_clear_nbh=safe_clear_429,
+                                safe_to_clear_nbh=safe_clear,
                             )
-                        if code != 504:
-                            _persist_op('')
-                        if nbh_file:
-                            try:
-                                _write_nbh_file(nbh_file, session, nbh, op_name=(active_op_name if code == 504 else ''))
-                            except OSError:
-                                pass
                         last_timeout_err = AllocationError(
-                            'Colab returned HTTP %s until timeout%s' % (code, note),
+                            'Colab returned HTTP %s until timeout%s%s' % (code, reason_tag, note),
                             code=7,
                             safe_to_clear_nbh=False,
                         )
                         on_status('Colab HTTP %s%s, keeping request id %s, retry in %.0fs' % (code, ' (rate limit)' if is_rl else '', nbh.hex[:8], delay))
-                        log('allocator: HTTP %s%s, preserving nbh=%s, retry in %.0fs%s' % (code, ' rate-limited' if is_rl else '', nbh.hex[:8], delay, note))
+                        log('allocator: HTTP %s%s, preserving nbh=%s, retry in %.0fs%s%s' % (code, ' rate-limited' if is_rl else '', nbh.hex[:8], delay, reason_tag, note))
                         _sleep(delay)
                         continue
                     else:
@@ -735,15 +1184,9 @@ def grab_with_client(
                 except (exc_timeout, exc_conn) as exc:
                     consecutive_503 = 0
                     delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile, now_ts=clock_fn())
-                    err_obj = AllocationError('allocation network error after timeout: %s' % exc, code=8)
+                    err_obj = AllocationError('allocation network error after timeout: %s' % exc, code=8, safe_to_clear_nbh=False)
                     if _past_deadline(delay):
                         raise err_obj
-                    # KEEP identical nbh across timeout/drop so server can return silently created VM!
-                    if nbh_file:
-                        try:
-                            _write_nbh_file(nbh_file, session, nbh)
-                        except OSError:
-                            pass
                     last_timeout_err = err_obj
                     on_status('network timeout, keeping request id %s, retry in %.0fs' % (nbh.hex[:8], delay))
                     log('allocator: timeout (%r), preserving nbh=%s, retry in %.0fs' % (exc, nbh.hex[:8], delay))
@@ -929,12 +1372,23 @@ def run_allocator_subprocess(
     on_status = status_fn or (lambda msg: None)
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     helper_code = (
-        'import json, os, subprocess, sys, time\n'
+        'import json, os, subprocess, sys, threading, time\n'
         'sys.path.insert(0, %r)\n'
         'from colab_cli.common import state as state_obj\n'
         'from core.allocator import grab_with_client, AllocationError\n'
         'from core.colab_public_api import wrap_state_for_public_api\n'
         'colab_bin = %r\n'
+        'sub_cancel = threading.Event()\n'
+        'def _watch_cancel():\n'
+        '    try:\n'
+        '        for _ln in sys.stdin:\n'
+        '            if "CANCEL" in _ln:\n'
+        '                sub_cancel.set()\n'
+        '                return\n'
+        '        sub_cancel.set()\n'
+        '    except Exception:\n'
+        '        pass\n'
+        'threading.Thread(target=_watch_cancel, daemon=True).start()\n'
         'def _emit(tag, msg):\n'
         '    print(tag + str(msg), flush=True)\n'
         'try:\n'
@@ -942,7 +1396,7 @@ def run_allocator_subprocess(
         '    if _using_pub:\n'
         '        _emit("ALLOC_LOG=", "allocator: using Colab Public API (colaboratory.googleapis.com LRO, quota_project=" + str(getattr(state_obj.client, "quota_project", "")) + ")")\n'
         'except RuntimeError as _pub_err:\n'
-        '    print("ALLOC_ERR=" + json.dumps({"message": str(_pub_err), "code": 6, "safe_to_clear_nbh": True}, ensure_ascii=False), flush=True)\n'
+        '    print("ALLOC_ERR=" + json.dumps({"message": str(_pub_err), "code": 6, "safe_to_clear_nbh": False}, ensure_ascii=False), flush=True)\n'
         '    sys.exit(6)\n'
         'def verify_vram(sess):\n'
         '    code = "import json, subprocess\\nr=subprocess.run([\'nvidia-smi\',\'--query-gpu=name,memory.total\',\'--format=csv,noheader,nounits\'],capture_output=True,text=True)\\nif r.returncode==0:\\n    for ln in r.stdout.splitlines():\\n        if \',\' in ln:\\n            p=[x.strip() for x in ln.split(\',\')]\\n            try:\\n                mib=int(float(p[-1]))\\n                print(\'VRAM_JSON=\' + json.dumps({\'name\': p[0], \'mib\': mib}))\\n                break\\n            except ValueError: pass\\nelse:\\n    print(r.stderr.strip() or r.stdout.strip())"\n'
@@ -973,7 +1427,7 @@ def run_allocator_subprocess(
         'except Exception:\n'
         '    pass\n'
         'try:\n'
-        '    res = grab_with_client(session=%r, state_obj=state_obj, gpu=%r, min_balance=%r, queue_timeout_s=%r, no_wait=%r, verify_vram_fn=verify_vram, backoff_profile=%r, nbh_file=%r, log_fn=lambda m: _emit("ALLOC_LOG=", m), status_fn=lambda m: _emit("ALLOC_STATUS=", m))\n'
+        '    res = grab_with_client(session=%r, state_obj=state_obj, gpu=%r, min_balance=%r, queue_timeout_s=%r, no_wait=%r, verify_vram_fn=verify_vram, cancel_event=sub_cancel, backoff_profile=%r, nbh_file=%r, log_fn=lambda m: _emit("ALLOC_LOG=", m), status_fn=lambda m: _emit("ALLOC_STATUS=", m))\n'
         '    print("ALLOC_JSON=" + json.dumps(res), flush=True)\n'
         'except AllocationError as e:\n'
         '    print("ALLOC_ERR=" + json.dumps({"message": str(e), "code": e.code, "safe_to_clear_nbh": bool(getattr(e, "safe_to_clear_nbh", False))}), flush=True)\n'
@@ -992,7 +1446,7 @@ def run_allocator_subprocess(
     )
     proc = subprocess.Popen(
         [colab_py, '-u', '-c', helper_code],
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -1034,7 +1488,23 @@ def run_allocator_subprocess(
     while proc.poll() is None:
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
-            proc.terminate()
+            # Cooperative Windows-safe cancel first: signal stdin so grab_with_client runs LRO cancel/inspection cleanly
+            signalled = False
+            p_stdin = getattr(proc, 'stdin', None)
+            if p_stdin is not None:
+                try:
+                    p_stdin.write('CANCEL\n')
+                    p_stdin.flush()
+                    p_stdin.close()
+                    signalled = True
+                except OSError:
+                    pass
+            if signalled:
+                grace_end = time.time() + 6.0
+                while proc.poll() is None and time.time() < grace_end:
+                    time.sleep(0.05)
+            if proc.poll() is None:
+                proc.terminate()
             break
         if time.time() >= deadline:
             proc.kill()
@@ -1045,38 +1515,60 @@ def run_allocator_subprocess(
     except subprocess.TimeoutExpired:
         proc.kill()
     rt.join(timeout=5)
+    if getattr(proc, 'stdin', None):
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
     if proc.stdout:
         proc.stdout.close()
     if cancelled:
-        # Read-only post-cancel inspection: NEVER call client.unassign() on cancel so
-        # pre-existing or newly web-grabbed cloud G4s can NEVER be destroyed.
+        # If subprocess already completed cooperative LRO-aware cancel inspection cleanly, honor its verdict directly
+        if 'err' in result_box and result_box['err'].get('code') == 130:
+            err = result_box['err']
+            raise AllocationError(
+                err.get('message', 'allocation cancelled'),
+                code=130,
+                safe_to_clear_nbh=bool(err.get('safe_to_clear_nbh', False)),
+            )
+        # Fallback read-only post-cancel inspection (shared fail-closed logic with in-process cancel!).
+        # NEVER calls client.unassign() on cancel; inspects nbh_file REGARDLESS of Public API wrapper status.
         had_baseline = result_box.get('baseline') is not None
         known_baseline = list(result_box.get('baseline') or [])
         inspect_code = (
-            'import json, sys\n'
+            'import json, os, sys\n'
             'sys.path.insert(0, %r)\n'
             'from colab_cli.common import state as state_obj\n'
-            'from core.allocator import _acc_value\n'
+            'from core.allocator import inspect_cancel_state\n'
             'from core.colab_public_api import wrap_state_for_public_api\n'
             'had_baseline = %r\n'
             'baseline = set(%r)\n'
+            'nbh_path = %r\n'
             'try:\n'
-            '    wrap_state_for_public_api(state_obj, require_public_api=False)\n'
-            '    cur = list(state_obj.client.list_assignments())\n'
-            '    found = [{"endpoint": getattr(a, "endpoint", ""), "accelerator": _acc_value(a)} for a in cur]\n'
-            '    print("CANCEL_CLOUD=" + json.dumps(found), flush=True)\n'
-            '    new_eps = [x for x in found if (not had_baseline) or (x["endpoint"] not in baseline)]\n'
+            '    _, using_pub = wrap_state_for_public_api(state_obj, require_public_api=False)\n'
+            '    verdict = inspect_cancel_state(\n'
+            '        state_obj,\n'
+            '        nbh_file=nbh_path,\n'
+            '        baseline_endpoints=baseline,\n'
+            '        had_baseline=had_baseline,\n'
+            '        gpu=%r,\n'
+            '        using_public_api=using_pub,\n'
+            '    )\n'
+            '    print("CANCEL_CLOUD=" + json.dumps(verdict.get("found") or []), flush=True)\n'
+            '    for _t in (verdict.get("tags") or []):\n'
+            '        if _t.startswith("INSPECT_LRO_PENDING=") or _t.startswith("INSPECT_REQ_PENDING=") or _t.startswith("INSPECT_PUB_UNAVAILABLE=") or _t.startswith("INSPECT_NBH_UNREADABLE="):\n'
+            '            print(_t, flush=True)\n'
             '    try:\n'
             '        state_obj.store.remove(%r)\n'
             '    except Exception:\n'
             '        pass\n'
-            '    if not new_eps:\n'
+            '    if verdict.get("safe_clear"):\n'
             '        print("INSPECT_CLEAN=1", flush=True)\n'
-            '    else:\n'
-            '        print("INSPECT_PRESERVED=" + json.dumps(new_eps), flush=True)\n'
+            '    elif verdict.get("new_eps"):\n'
+            '        print("INSPECT_PRESERVED=" + json.dumps(verdict["new_eps"]), flush=True)\n'
             'except Exception:\n'
             '    pass\n'
-        ) % (repo_root, had_baseline, known_baseline, session)
+        ) % (repo_root, had_baseline, known_baseline, nbh_file or '', gpu, session)
         safe_clear = False
         try:
             sp = subprocess.run([colab_py, '-u', '-c', inspect_code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, env=sub_env, creationflags=_win_no_window_flags())
@@ -1085,6 +1577,14 @@ def run_allocator_subprocess(
             for ln in inspect_out.splitlines():
                 if ln.startswith('INSPECT_PRESERVED='):
                     log('allocator: cancel preserved cloud instances (not unassigned): %s' % ln[18:][:160])
+                elif ln.startswith('INSPECT_LRO_PENDING='):
+                    log('allocator: cancel preserved in-flight Public API LRO %s' % ln[20:][:120])
+                elif ln.startswith('INSPECT_REQ_PENDING='):
+                    log('allocator: cancel preserved dispatched Public API requestId %s' % ln[20:][:32])
+                elif ln.startswith('INSPECT_PUB_UNAVAILABLE='):
+                    log('allocator: cancel preserved pending nbh record because Public API client was unavailable')
+                elif ln.startswith('INSPECT_NBH_UNREADABLE='):
+                    log('allocator: cancel failed closed because persisted nbh record was unreadable')
         except Exception:
             safe_clear = False
         raise AllocationError('allocation cancelled', code=130, safe_to_clear_nbh=safe_clear)
@@ -1195,9 +1695,18 @@ def adopt_external_assignment(
                 pass
             raise AllocationError('接管实例显存验真失败（未释放你的云端实例）：%s' % vram_info, code=10)
 
-    clear_persisted_nbh(nbh_file)
     rt_name = str(getattr(target, 'name', '') or '')
-    log('allocator: adopted external %s assignment %s (%s) as session [%s]' % (gpu, target.endpoint, vram_info, session))
+    cleared_nbh = clear_persisted_nbh(
+        nbh_file,
+        allow_pending=False,
+        matched_runtime_name=rt_name,
+        matched_endpoint=target.endpoint,
+    )
+    pending_nbh_preserved = bool(nbh_file and os.path.isfile(nbh_file) and not cleared_nbh)
+    if pending_nbh_preserved:
+        log('allocator: adopted external %s assignment %s (%s), preserved unrelated pending nbh record for reconciliation' % (gpu, target.endpoint, vram_info))
+    else:
+        log('allocator: adopted external %s assignment %s (%s) as session [%s]' % (gpu, target.endpoint, vram_info, session))
     return {
         'ok': True,
         'adopted': True,
@@ -1207,6 +1716,7 @@ def adopt_external_assignment(
         'accelerator': actual_acc,
         'machine_shape': str(shape_str).upper(),
         'vram_info': vram_info,
+        'pending_nbh_preserved': pending_nbh_preserved,
     }
 
 

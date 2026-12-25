@@ -689,6 +689,389 @@ class TestAllocator(unittest.TestCase):
         self.assertEqual(run_calls[0][1].get('creationflags'), allocator.CREATE_NO_WINDOW)
         inspect_src = run_calls[0][0][3]
         self.assertNotIn('unassign', inspect_src, 'cancel inspect script must NEVER call client.unassign()')
+        self.assertIn('INSPECT_LRO_PENDING=', inspect_src)
+        self.assertIn('INSPECT_REQ_PENDING=', inspect_src)
+
+    def test_run_allocator_subprocess_cooperative_stdin_cancel_and_lro_fallback_inspect(self):
+        import io
+        from unittest import mock
+
+        # Case 1: Child receives CANCEL\n via stdin and emits cooperative ALLOC_ERR(code=130, safe_to_clear_nbh=False)
+        evt = threading.Event()
+        evt.set()
+        written_stdin = []
+        fallback_runs = []
+
+        class CoopStdin:
+            def write(self, data):
+                written_stdin.append(data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        class CoopProc:
+            def __init__(self, args, **kw):
+                self.helper_src = args[3]
+                self.stdin = CoopStdin()
+                self.stdout = io.StringIO('ALLOC_ERR={"message":"allocation cancelled","code":130,"safe_to_clear_nbh":false}\n')
+                self.returncode = None
+
+            def poll(self):
+                if written_stdin:
+                    self.returncode = 130
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+
+            def wait(self, timeout=None):
+                return self.returncode or 130
+
+            def kill(self):
+                self.returncode = -9
+
+        proc_holder = []
+
+        def make_coop(args, **kw):
+            p = CoopProc(args, **kw)
+            proc_holder.append(p)
+            return p
+
+        with mock.patch.object(allocator.os, 'name', 'nt'), \
+                mock.patch.object(allocator.subprocess, 'Popen', side_effect=make_coop), \
+                mock.patch.object(allocator.subprocess, 'run', side_effect=lambda *a, **k: fallback_runs.append(a)):
+            with self.assertRaises(allocator.AllocationError) as ctx:
+                allocator.run_allocator_subprocess(
+                    'fake-py', 'fake-colab', 's1', queue_timeout_s=5, cancel_event=evt, nbh_file='state/nbh.json'
+                )
+        self.assertEqual(ctx.exception.code, 130)
+        self.assertFalse(ctx.exception.safe_to_clear_nbh)
+        self.assertIn('CANCEL\n', written_stdin)
+        self.assertEqual(fallback_runs, [], 'Cooperative cancel verdict should skip redundant fallback inspect')
+        self.assertIn('cancel_event=sub_cancel', proc_holder[0].helper_src)
+
+        # Case 2: Fallback inspect reports INSPECT_REQ_PENDING -> safe_to_clear_nbh MUST stay False
+        evt2 = threading.Event()
+        evt2.set()
+
+        class HungProc:
+            def __init__(self, args, **kw):
+                self.stdout = io.StringIO('')
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        with mock.patch.object(allocator.os, 'name', 'nt'), \
+                mock.patch.object(allocator.subprocess, 'Popen', side_effect=HungProc), \
+                mock.patch.object(
+                    allocator.subprocess, 'run',
+                    return_value=mock.Mock(returncode=0, stdout='INSPECT_REQ_PENDING=abcd1234\nCANCEL_CLOUD=[]\n'),
+                ):
+            with self.assertRaises(allocator.AllocationError) as ctx2:
+                allocator.run_allocator_subprocess(
+                    'fake-py', 'fake-colab', 's1', queue_timeout_s=5, cancel_event=evt2, nbh_file='state/nbh.json'
+                )
+        self.assertEqual(ctx2.exception.code, 130)
+        self.assertFalse(ctx2.exception.safe_to_clear_nbh)
+
+    def test_real_windows_subprocess_fallback_inspect_and_cooperative_cancel_fail_closed(self):
+        """P1-4: Execute REAL generated inspect_code & helper_code in real child Python processes (isolated fake colab_cli)."""
+        import io
+        import json
+        import sys
+        import uuid
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pkg = os.path.join(tmp, 'colab_cli')
+            os.makedirs(fake_pkg, exist_ok=True)
+            with open(os.path.join(fake_pkg, '__init__.py'), 'w', encoding='utf-8') as f:
+                f.write('')
+
+            # Fake colab_cli modules driven purely by env vars — ZERO real network/account/GPU!
+            with open(os.path.join(fake_pkg, 'client.py'), 'w', encoding='utf-8') as f:
+                f.write(
+                    'class TooManyAssignmentsError(Exception): pass\n'
+                    'class ColabRequestError(Exception):\n'
+                    '    def __init__(self, msg, request=None, response=None, response_body=""):\n'
+                    '        super().__init__(msg)\n'
+                    '        self.response = response\n'
+                    '        self.status_code = getattr(response, "status_code", 500)\n'
+                    '        self.response_body = response_body\n'
+                    'class Accelerator:\n'
+                    '    G4 = type("E", (), {"name": "G4", "value": "G4"})()\n'
+                    '    NONE = type("E", (), {"name": "NONE", "value": "NONE"})()\n'
+                    'class Variant:\n'
+                    '    GPU = type("E", (), {"name": "GPU", "value": "GPU"})()\n'
+                    'class Shape:\n'
+                    '    STANDARD = type("E", (), {"name": "STANDARD", "value": 0})()\n'
+                    '    HIGH_RAM = type("E", (), {"name": "HIGH_RAM", "value": 1})()\n'
+                    'def resolve_assign_shape(a, high_mem=False): return Shape.STANDARD\n'
+                    'class PostAssignmentResponse: pass\n'
+                )
+            with open(os.path.join(fake_pkg, 'utils.py'), 'w', encoding='utf-8') as f:
+                f.write('def get_status_code(e): return getattr(e, "status_code", None)\n')
+            with open(os.path.join(fake_pkg, 'state.py'), 'w', encoding='utf-8') as f:
+                f.write('class SessionState:\n    def __init__(self, **kw): self.__dict__.update(kw)\n')
+            with open(os.path.join(fake_pkg, 'common.py'), 'w', encoding='utf-8') as f:
+                f.write(
+                    'import json, os, time\n'
+                    'class _FakeResp:\n'
+                    '    def __init__(self, code, payload):\n'
+                    '        self.status_code = code\n'
+                    '        self.ok = 200 <= code < 300\n'
+                    '        self.reason = "ERR"\n'
+                    '        self.headers = {}\n'
+                    '        self.text = json.dumps(payload)\n'
+                    'class _FakeSess:\n'
+                    '    credentials = None\n'
+                    '    def request(self, method, url, **kw):\n'
+                    '        mode = os.environ.get("FAKE_COLAB_MODE", "pub_unavailable")\n'
+                    '        if method == "GET" and url.endswith("/v1beta/runtimes"):\n'
+                    '            return _FakeResp(200, {"runtimes": []})\n'
+                    '        if method == "POST" and url.endswith("/v1beta/runtimes"):\n'
+                    '            return _FakeResp(200, {"name": "operations/op-real-sub", "done": False})\n'
+                    '        if method == "POST" and ":cancel" in url:\n'
+                    '            return _FakeResp(405, {"error": {"code": 405, "message": "unsupported"}})\n'
+                    '        if method == "GET" and "operations/" in url:\n'
+                    '            if mode == "lro_get_403":\n'
+                    '                return _FakeResp(403, {"error": {"code": 403, "message": "denied"}})\n'
+                    '            if mode == "coop_wait_cancel":\n'
+                    '                time.sleep(0.15)\n'
+                    '                return _FakeResp(200, {"name": "operations/op-real-sub", "done": False})\n'
+                    '            return _FakeResp(200, {"name": "operations/op-real-sub", "done": False})\n'
+                    '        return _FakeResp(404, {"error": {"code": 404, "message": "nf"}})\n'
+                    'class _FakeClient:\n'
+                    '    def __init__(self):\n'
+                    '        self.session = _FakeSess()\n'
+                    '        self.unassign_calls = []\n'
+                    '    def get_consumption_user_info(self):\n'
+                    '        return type("I", (), {"paid_compute_units_balance": 100.0})()\n'
+                    '    def list_assignments(self):\n'
+                    '        return []\n'
+                    '    def unassign(self, ep):\n'
+                    '        self.unassign_calls.append(ep)\n'
+                    'class _FakeStore:\n'
+                    '    def __init__(self): self.d = {}\n'
+                    '    def list(self): return dict(self.d)\n'
+                    '    def add(self, s): self.d[s.name] = s\n'
+                    '    def remove(self, n): self.d.pop(n, None)\n'
+                    'class _FakeState:\n'
+                    '    def __init__(self):\n'
+                    '        self._client = _FakeClient()\n'
+                    '        self.store = _FakeStore()\n'
+                    '    @property\n'
+                    '    def client(self):\n'
+                    '        return self._client\n'
+                    '    def sync_sessions(self):\n'
+                    '        return dict(self.store.d), list(self.client.list_assignments())\n'
+                    'state = _FakeState()\n'
+                )
+
+            pub_cfg_dir = os.path.join(tmp, '.config', 'colab-cli')
+            os.makedirs(pub_cfg_dir, exist_ok=True)
+            pub_cfg_path = os.path.join(pub_cfg_dir, 'public_api.json')
+            nbh_path = os.path.join(tmp, 'allocator_nbh.json')
+            u_id = uuid.uuid4()
+            req_id = str(uuid.uuid4())
+            allocator._write_nbh_file(
+                nbh_path, 's1', u_id,
+                op_name='operations/still-pending',
+                runtime_id='runtimes/r-%s' % u_id,
+                request_id=req_id,
+                spec={'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+            )
+
+            # Helper that simulates a hung parent child so run_allocator_subprocess executes the REAL generated inspect_code!
+            class _HungChild:
+                def __init__(self, args, **kw):
+                    self.stdout = io.StringIO('')
+                    self.returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.returncode = -15
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+                def kill(self):
+                    self.returncode = -9
+
+            orig_popen = allocator.subprocess.Popen
+
+            def _popen_hung_first_real_inspect():
+                """First Popen (helper_code) simulates hung child; second Popen (subprocess.run inspect_code) runs REAL Python!"""
+                called = {'n': 0}
+
+                def _side_effect(args, **kw):
+                    called['n'] += 1
+                    if called['n'] == 1:
+                        return _HungChild(args, **kw)
+                    return orig_popen(args, **kw)
+
+                return _side_effect
+
+            base_env = dict(
+                os.environ,
+                PYTHONPATH=tmp + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''),
+                USERPROFILE=tmp,
+                HOME=tmp,
+            )
+
+            # 1. Public API config missing (using_pub=False), pending op/request_id in nbh_path, list=[]
+            #    REAL inspect_code executes in a real child Python process: MUST NOT emit INSPECT_CLEAN=1,
+            #    MUST emit INSPECT_PUB_UNAVAILABLE=1 and yield safe_to_clear_nbh=False!
+            evt1 = threading.Event()
+            evt1.set()
+            logs1 = []
+            with mock.patch.dict(os.environ, dict(base_env, FAKE_COLAB_MODE='pub_unavailable'), clear=True), \
+                    mock.patch.object(allocator.subprocess, 'Popen', side_effect=_popen_hung_first_real_inspect()):
+                with self.assertRaises(allocator.AllocationError) as ctx1:
+                    allocator.run_allocator_subprocess(
+                        sys.executable, 's1', gpu='G4', colab_exe='colab', queue_timeout_s=5,
+                        cancel_event=evt1, nbh_file=nbh_path, log_fn=logs1.append,
+                    )
+            self.assertEqual(ctx1.exception.code, 130)
+            self.assertFalse(ctx1.exception.safe_to_clear_nbh, 'Missing Public API config with pending nbh MUST fail closed!')
+            self.assertTrue(any('Public API client was unavailable' in m for m in logs1), 'Expected real inspect_code log, got: %r' % (logs1,))
+
+            # 2. Public API config valid, but GET operation fails with 403 -> REAL inspect_code fails closed!
+            with open(pub_cfg_path, 'w', encoding='utf-8') as f:
+                json.dump({'enabled': True, 'quota_project': 'colab-cli-public-api-11223344', 'public_api_supported': True}, f)
+            evt2 = threading.Event()
+            evt2.set()
+            logs2 = []
+            with mock.patch.dict(os.environ, dict(base_env, FAKE_COLAB_MODE='lro_get_403'), clear=True), \
+                    mock.patch.object(allocator.subprocess, 'Popen', side_effect=_popen_hung_first_real_inspect()):
+                with self.assertRaises(allocator.AllocationError) as ctx2:
+                    allocator.run_allocator_subprocess(
+                        sys.executable, 's1', gpu='G4', colab_exe='colab', queue_timeout_s=5,
+                        cancel_event=evt2, nbh_file=nbh_path, log_fn=logs2.append,
+                    )
+            self.assertEqual(ctx2.exception.code, 130)
+            self.assertFalse(ctx2.exception.safe_to_clear_nbh, 'Uncertain GET operation (403) MUST fail closed!')
+            self.assertTrue(any('operations/still-pending' in m for m in logs2), 'Expected real LRO pending log, got: %r' % (logs2,))
+
+            # 3. Corrupt nbh JSON -> REAL inspect_code fails closed!
+            with open(nbh_path, 'w', encoding='utf-8') as f:
+                f.write('{corrupt')
+            evt3 = threading.Event()
+            evt3.set()
+            logs3 = []
+            with mock.patch.dict(os.environ, dict(base_env, FAKE_COLAB_MODE='lro_get_403'), clear=True), \
+                    mock.patch.object(allocator.subprocess, 'Popen', side_effect=_popen_hung_first_real_inspect()):
+                with self.assertRaises(allocator.AllocationError) as ctx3:
+                    allocator.run_allocator_subprocess(
+                        sys.executable, 's1', gpu='G4', colab_exe='colab', queue_timeout_s=5,
+                        cancel_event=evt3, nbh_file=nbh_path, log_fn=logs3.append,
+                    )
+            self.assertEqual(ctx3.exception.code, 130)
+            self.assertFalse(ctx3.exception.safe_to_clear_nbh, 'Corrupt nbh file MUST fail closed!')
+            self.assertTrue(any('unreadable' in m for m in logs3), 'Expected real unreadable log, got: %r' % (logs3,))
+
+            # 4. Clean idle nbh file + empty cloud -> REAL inspect_code confirms safe_to_clear_nbh=True!
+            allocator._write_nbh_file(nbh_path, 's1', uuid.uuid4(), state='idle')
+            evt4 = threading.Event()
+            evt4.set()
+            with mock.patch.dict(os.environ, dict(base_env, FAKE_COLAB_MODE='coop_wait_cancel'), clear=True), \
+                    mock.patch.object(allocator.subprocess, 'Popen', side_effect=_popen_hung_first_real_inspect()):
+                with self.assertRaises(allocator.AllocationError) as ctx4:
+                    allocator.run_allocator_subprocess(
+                        sys.executable, 's1', gpu='G4', colab_exe='colab', queue_timeout_s=5,
+                        cancel_event=evt4, nbh_file=nbh_path,
+                    )
+            self.assertEqual(ctx4.exception.code, 130)
+            self.assertTrue(ctx4.exception.safe_to_clear_nbh)
+
+            # 5. REAL end-to-end Windows subprocess entry (NO Popen mock!):
+            #    Spawns real child Python running generated helper_code -> POSTs LRO -> parent cancels via stdin ->
+            #    child runs cooperative _inspect_after_cancel() -> returns code=130, safe_to_clear_nbh=False & preserves op_name!
+            os.remove(nbh_path)
+            evt5 = threading.Event()
+
+            def _trigger_cancel_on_status(msg):
+                if 'requesting G4' in msg:
+                    threading.Timer(0.25, evt5.set).start()
+
+            with mock.patch.dict(os.environ, dict(base_env, FAKE_COLAB_MODE='coop_wait_cancel'), clear=True):
+                with self.assertRaises(allocator.AllocationError) as ctx5:
+                    allocator.run_allocator_subprocess(
+                        sys.executable, 's1', gpu='G4', colab_exe='colab', queue_timeout_s=15,
+                        cancel_event=evt5, nbh_file=nbh_path, status_fn=_trigger_cancel_on_status,
+                    )
+            self.assertEqual(ctx5.exception.code, 130)
+            self.assertFalse(ctx5.exception.safe_to_clear_nbh)
+            with open(nbh_path, 'r', encoding='utf-8') as f:
+                persisted5 = json.load(f)
+            self.assertEqual(persisted5.get('op_name'), 'operations/op-real-sub')
+            self.assertTrue(persisted5.get('request_id'))
+
+    def test_adopt_external_assignment_preserves_unrelated_pending_and_clears_matching_pending(self):
+        """Adopting an external G4 MUST preserve unrelated pending LRO records and only clear matching runtime/idle."""
+        import json
+        import uuid
+
+        class _Sess:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            nbh_path = os.path.join(tmp, 'allocator_nbh.json')
+            other_u = uuid.uuid4()
+            other_req = str(uuid.uuid4())
+            allocator._write_nbh_file(
+                nbh_path, 's1', other_u,
+                op_name='operations/pending',
+                runtime_id='runtimes/r-%s' % other_u,
+                request_id=other_req,
+                spec={'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+            )
+            with open(nbh_path, 'r', encoding='utf-8') as f:
+                orig_raw = f.read()
+
+            # 1. Adopt external G4 with a DIFFERENT endpoint ('external') -> ok=True, pending file preserved untouched!
+            ext_assign = FakeAssign('external', FakeAcc.G4, FakeVar.GPU)
+            ext_assign.name = 'runtimes/r-external-other'
+            logs_diff = []
+            res_diff = allocator.adopt_external_assignment(
+                's1', FakeState(object(), {}, [ext_assign]),
+                endpoint='external', gpu='G4', nbh_file=nbh_path,
+                log_fn=logs_diff.append, session_state_cls=_Sess,
+            )
+            self.assertTrue(res_diff['ok'])
+            self.assertTrue(res_diff['pending_nbh_preserved'])
+            self.assertTrue(os.path.isfile(nbh_path), 'Unrelated pending LRO file must NOT be deleted on external adopt')
+            with open(nbh_path, 'r', encoding='utf-8') as f:
+                self.assertEqual(f.read(), orig_raw)
+            self.assertTrue(any('preserved unrelated pending' in m for m in logs_diff))
+
+            # 2. Adopt the EXACT matching runtime (`runtimes/r-<other_u>`) -> ok=True and pending file IS cleared!
+            match_assign = FakeAssign('r-%s' % other_u, FakeAcc.G4, FakeVar.GPU)
+            match_assign.name = 'runtimes/r-%s' % other_u
+            res_match = allocator.adopt_external_assignment(
+                's1', FakeState(object(), {}, [match_assign]),
+                endpoint='r-%s' % other_u, gpu='G4', nbh_file=nbh_path,
+                session_state_cls=_Sess,
+            )
+            self.assertTrue(res_match['ok'])
+            self.assertFalse(res_match['pending_nbh_preserved'])
+            self.assertFalse(os.path.exists(nbh_path), 'Matching pending runtime should be cleared on adoption')
 
 
 class TestWatchdogAndLedger(unittest.TestCase):

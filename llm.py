@@ -1062,7 +1062,15 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False):
         save_session(s)
     else:
         if was_allocated:
-            g4_allocator.clear_persisted_nbh(os.path.join(STATE, 'allocator_nbh.json'))
+            nbh_path = os.path.join(STATE, 'allocator_nbh.json')
+            cleared_nbh = g4_allocator.clear_persisted_nbh(
+                nbh_path,
+                allow_pending=False,
+                matched_runtime_name=str(s.get('runtime_name') or ''),
+                matched_endpoint=str(s.get('endpoint') or ''),
+            )
+            if not cleared_nbh and os.path.isfile(nbh_path):
+                log('down (%s): preserved unrelated pending allocator_nbh.json for later LRO reconciliation' % reason, echo=False)
         cleanup_local(s)
     return still
 
@@ -3335,13 +3343,39 @@ class Handler(BaseHTTPRequestHandler):
                 continue
 
             if kind == 'eof':
-                if chunked:
-                    self.wfile.write(b'0\r\n\r\n')
-                    self.wfile.flush()
                 if sse_tracker is not None:
                     sse_tracker.flush()
                 out_ok = 200 <= resp.status < 400
+                if is_sse_resp and sse_tracker.saw_error:
+                    self.close_connection = True
+                    if chunked:
+                        try:
+                            self.wfile.write(b'0\r\n\r\n')
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+                    return self._make_meta(
+                        resp.status,
+                        'upstream_error',
+                        req_id=req_id, model=model, queue_ms=queue_ms,
+                        ttft_ms=ttft_ms, tokens=sse_tracker.tokens, tok_per_s=None,
+                        reason=sse_tracker.error_reason or 'sse_error_event',
+                    )
                 if is_sse_resp and out_ok and not sse_tracker.completed_cleanly:
+                    self.close_connection = True
+                    if chunked:
+                        try:
+                            err_ev = error_obj(
+                                502,
+                                'upstream stream ended before completion (eof_without_done, req=%s)' % req_id,
+                                'upstream_error',
+                            )
+                            prefix = b'\n\n' if (tail and not (tail.endswith(b'\n\n') or tail.endswith(b'\r\n\r\n'))) else b''
+                            self.chunk(prefix + b'data: ' + json.dumps(err_ev).encode('utf-8') + b'\n\n')
+                            self.wfile.write(b'0\r\n\r\n')
+                            self.wfile.flush()
+                        except OSError:
+                            pass
                     return self._make_meta(
                         resp.status,
                         'stream_truncated',
@@ -3349,6 +3383,9 @@ class Handler(BaseHTTPRequestHandler):
                         ttft_ms=ttft_ms, tokens=sse_tracker.tokens, tok_per_s=None,
                         reason='eof_without_done',
                     )
+                if chunked:
+                    self.wfile.write(b'0\r\n\r\n')
+                    self.wfile.flush()
                 tokens = sse_tracker.tokens if sse_tracker is not None else None
                 tps = sse_tracker.tok_per_s if sse_tracker is not None else None
                 if tokens is None or tps is None:
@@ -3375,7 +3412,8 @@ class Handler(BaseHTTPRequestHandler):
                 if chunked and stream:
                     try:
                         err_ev = error_obj(502, 'upstream stream interrupted (%s, req=%s)' % (err_name, req_id), 'upstream_error')
-                        self.chunk(b'data: ' + json.dumps(err_ev).encode('utf-8') + b'\n\n')
+                        prefix = b'\n\n' if (tail and not (tail.endswith(b'\n\n') or tail.endswith(b'\r\n\r\n'))) else b''
+                        self.chunk(prefix + b'data: ' + json.dumps(err_ev).encode('utf-8') + b'\n\n')
                         self.wfile.write(b'0\r\n\r\n')
                         self.wfile.flush()
                     except OSError:

@@ -701,12 +701,78 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
                 llm.stop_cloud({'name': 'llm-ds41', 't0': None, 'stages': {}}, 'hot reload', clear_nbh=False)
                 self.assertTrue(os.path.exists(nbh_path))
 
-                # Unallocated stop with clear_nbh=True removes nbh after confirming session_alive() is False
+                # Unallocated stop with clear_nbh=True removes idle nbh after confirming session_alive() is False
                 llm.stop_cloud({'name': 'llm-ds41', 't0': None, 'stages': {}}, 'window end', clear_nbh=True)
                 self.assertFalse(os.path.exists(nbh_path))
             finally:
                 llm.STATE, llm.SESSION, llm.LOG = old_state, old_sess, old_log
                 llm.session_alive = old_alive
+
+    def test_stop_cloud_preserves_unrelated_pending_and_clears_matching_pending(self):
+        import uuid
+        from unittest import mock
+        from core import ledger as ledger_mod
+        import llm
+        with tempfile.TemporaryDirectory() as td:
+            alive_seq = [True, False]
+            fake_tunnel = type('_T', (), {'status': lambda self: {'mode': 'gateway', 'running': False}})()
+            iso_ledger = ledger_mod.BillingLedger(td)
+            nbh_path = os.path.join(td, 'allocator_nbh.json')
+            pending_u = uuid.uuid4()
+            allocator._write_nbh_file(
+                nbh_path, 'llm-ds41', pending_u,
+                op_name='operations/other-lro',
+                runtime_id='runtimes/r-%s' % pending_u,
+                request_id=str(uuid.uuid4()),
+                spec={'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+            )
+            with open(nbh_path, 'r', encoding='utf-8') as f:
+                orig_raw = f.read()
+
+            with mock.patch.object(llm, 'STATE', td), \
+                    mock.patch.object(llm, 'SESSION', os.path.join(td, 'session.json')), \
+                    mock.patch.object(llm, 'LOG', os.path.join(td, 'llm.log')), \
+                    mock.patch.object(llm, 'ECHO', [False]), \
+                    mock.patch.object(llm, 'session_alive', side_effect=lambda: alive_seq.pop(0) if alive_seq else False), \
+                    mock.patch.object(llm, 'usage', return_value=(100.0, 0.0)), \
+                    mock.patch.object(llm, 'vmx', return_value=(0, 'CLEANED')), \
+                    mock.patch.object(llm, 'kill_rec'), \
+                    mock.patch.object(llm, 'get_tunnel', return_value=fake_tunnel), \
+                    mock.patch.object(llm, 'get_ledger', return_value=iso_ledger), \
+                    mock.patch.object(llm, '_public_api_colab_py', return_value='fake-py'), \
+                    mock.patch.object(allocator, 'run_stop_session_subprocess', return_value=True):
+                # 1. Stopping a DIFFERENT allocated runtime must NOT delete unrelated pending LRO record!
+                still1 = llm.stop_cloud(
+                    {
+                        'name': 'llm-ds41',
+                        't0': time.time() - 60,
+                        'stages': {'allocated': 1},
+                        'endpoint': 'm-s-different-ep',
+                        'runtime_name': 'runtimes/r-different-runtime',
+                    },
+                    'manual down',
+                )
+                self.assertFalse(still1)
+                self.assertTrue(os.path.isfile(nbh_path), 'stop_cloud must preserve unrelated pending LRO record')
+                with open(nbh_path, 'r', encoding='utf-8') as f:
+                    self.assertEqual(f.read(), orig_raw)
+                with open(os.path.join(td, 'llm.log'), 'r', encoding='utf-8') as f:
+                    self.assertIn('preserved unrelated pending allocator_nbh.json', f.read())
+
+                # 2. Stopping the EXACT matching runtime DOES clear the matching pending record!
+                alive_seq[:] = [True, False]
+                still2 = llm.stop_cloud(
+                    {
+                        'name': 'llm-ds41',
+                        't0': time.time() - 60,
+                        'stages': {'allocated': 1},
+                        'endpoint': 'm-s-any',
+                        'runtime_name': 'runtimes/r-%s' % pending_u,
+                    },
+                    'manual down',
+                )
+                self.assertFalse(still2)
+                self.assertFalse(os.path.exists(nbh_path), 'stop_cloud should clear pending record matching stopped runtime')
 
     def test_scheduler_restart_recovery_clears_stale_status_and_auto_resumes(self):
         import json

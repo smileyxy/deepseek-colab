@@ -604,7 +604,8 @@ class TestAllocatorAndGatewayPublicApiIntegration(unittest.TestCase):
             self.assertFalse(ctx.exception.safe_to_clear_nbh)
             self.assertEqual(phase['posts'], 1)
             self.assertEqual(phase['cancels'], 1)
-            saved = json.loads(open(nbh_file, encoding='utf-8').read())
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                saved = json.load(f)
             self.assertEqual(saved.get('op_name'), op_name)
 
             # 2. Next grab reconciles persisted op_name directly with ZERO duplicate POST /v1beta/runtimes!
@@ -623,6 +624,691 @@ class TestAllocatorAndGatewayPublicApiIntegration(unittest.TestCase):
             self.assertTrue(res['ok'])
             self.assertEqual(res['endpoint'], 'm-s-late-g4')
             self.assertEqual(phase['posts'], 1, 'Must reconcile persisted op_name without issuing a second POST /v1beta/runtimes')
+
+    def test_pre_post_request_id_persisted_before_network_drop_and_reused_on_retry(self):
+        """Pre-POST requestId must hit disk before POST /v1beta/runtimes and be reused after mid-POST drop/cancel."""
+        class _FakeAcc:
+            G4 = pub_api._EnumLike('G4', 'G4')
+            NONE = pub_api._EnumLike('NONE', 'NONE')
+
+        class _FakeVar:
+            GPU = pub_api._EnumLike('GPU', 'GPU')
+
+        class _FakeShape:
+            STANDARD = pub_api._EnumLike('STANDARD', 0)
+            HIGH_RAM = pub_api._EnumLike('HIGH_RAM', 1)
+
+        class _FakeSessionState:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        class _FakeStore:
+            def __init__(self):
+                self.items = {}
+
+            def add(self, s):
+                self.items[s.name] = s
+
+            def remove(self, name):
+                self.items.pop(name, None)
+
+        class _FakeStateObj:
+            def __init__(self, client):
+                self.client = client
+                self.store = _FakeStore()
+
+            def sync_sessions(self):
+                return dict(self.store.items), list(self.client.list_assignments())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+            seen_posts = []
+            cancel_evt = threading.Event()
+            mode = {'step': 'drop_mid_post'}
+
+            def responder(method, url, kwargs):
+                if method == 'GET' and url.endswith('/v1beta/runtimes'):
+                    return _FakeResp(200, {'runtimes': []})
+                if method == 'POST' and url.endswith('/v1beta/runtimes'):
+                    rid = kwargs['params']['runtimeId']
+                    req_id = kwargs['params']['requestId']
+                    seen_posts.append((rid, req_id))
+                    # CRITICAL: request_id MUST ALREADY be persisted on disk BEFORE POST hits network!
+                    with open(nbh_file, 'r', encoding='utf-8') as f:
+                        disk_rec = json.load(f)
+                    self.assertEqual(disk_rec.get('request_id'), req_id)
+                    if mode['step'] == 'drop_mid_post':
+                        # Simulate user cancel / transport drop BEFORE op_name ever returns
+                        cancel_evt.set()
+                        raise InterruptedError('aborted mid-POST')
+                    if mode['step'] == 'terminal_lro_503':
+                        # Simulate LRO finishing with terminal gRPC 14 UNAVAILABLE -> must clear request_id
+                        mode['step'] = 'ok'
+                        return _FakeResp(200, {'name': 'operations/op-dead-503', 'done': True, 'error': {'code': 14, 'message': 'no G4'}})
+                    return _FakeResp(200, {
+                        'name': 'operations/op-ok',
+                        'done': True,
+                        'response': {
+                            'name': 'runtimes/' + rid,
+                            'connectionInfo': {
+                                'endpoint': 'm-s-reqid-ok',
+                                'url': 'https://rt-reqid',
+                                'token': 'tok-reqid',
+                                'expireTime': '2099-01-01T00:00:00Z',
+                            },
+                            'runtimeSpec': {'variant': 'VARIANT_GPU', 'accelerator': 'G4', 'shape': 'SHAPE_STANDARD'},
+                        },
+                    })
+                return _FakeResp(404, {})
+
+            client = pub_api.PublicApiClient(
+                _FakeSession(responder), 'colab-cli-public-api-11223344',
+                too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+                sleep_fn=lambda _s: None,
+            )
+
+            # 1. Mid-POST cancel before op_name arrives -> safe_to_clear_nbh MUST be False & request_id kept
+            with self.assertRaises(g4_allocator.AllocationError) as ctx:
+                g4_allocator.grab_with_client(
+                    'llm-ds41', _FakeStateObj(client), gpu='G4', min_balance=0,
+                    cancel_event=cancel_evt, nbh_file=nbh_file,
+                    exc_too_many=_TooManyErr, exc_request=_ReqErr,
+                    exc_timeout=TimeoutError, exc_conn=ConnectionError,
+                    status_code_fn=lambda e: getattr(e, 'status_code', None),
+                    accelerator_enum=_FakeAcc, variant_enum=_FakeVar, shape_enum=_FakeShape,
+                    resolve_shape_fn=lambda a, high_mem=False: _FakeShape.STANDARD,
+                    session_state_cls=_FakeSessionState, post_resp_cls=pub_api.PublicAssignResult,
+                )
+            self.assertEqual(ctx.exception.code, 130)
+            self.assertFalse(ctx.exception.safe_to_clear_nbh)
+            first_rid, first_req_id = seen_posts[0]
+
+            # 2. Next grab MUST replay exact same (runtimeId, requestId); then after terminal LRO 503,
+            #    retry MUST mint a fresh requestId while keeping runtimeId!
+            mode['step'] = 'terminal_lro_503'
+            res = g4_allocator.grab_with_client(
+                'llm-ds41', _FakeStateObj(client), gpu='G4', min_balance=0,
+                nbh_file=nbh_file, sleep_fn=lambda _s: None,
+                verify_vram_fn=lambda _s: {'status': 'ok', 'info': 'RTX PRO 6000 (97887 MiB)'},
+                exc_too_many=_TooManyErr, exc_request=_ReqErr,
+                exc_timeout=TimeoutError, exc_conn=ConnectionError,
+                status_code_fn=lambda e: getattr(e, 'status_code', None),
+                accelerator_enum=_FakeAcc, variant_enum=_FakeVar, shape_enum=_FakeShape,
+                resolve_shape_fn=lambda a, high_mem=False: _FakeShape.STANDARD,
+                session_state_cls=_FakeSessionState, post_resp_cls=pub_api.PublicAssignResult,
+            )
+            self.assertTrue(res['ok'])
+            self.assertEqual(len(seen_posts), 3)
+            # Attempt 2 replayed exact pre-POST (runtimeId, requestId)
+            self.assertEqual(seen_posts[1], (first_rid, first_req_id))
+            # Attempt 3 (after terminal LRO 503) kept runtimeId but minted a FRESH requestId!
+            self.assertEqual(seen_posts[2][0], first_rid)
+            self.assertNotEqual(seen_posts[2][1], first_req_id)
+
+    def _alloc_test_env(self):
+        class _FakeAcc:
+            G4 = pub_api._EnumLike('G4', 'G4')
+            A100 = pub_api._EnumLike('A100', 'A100')
+            NONE = pub_api._EnumLike('NONE', 'NONE')
+
+        class _FakeVar:
+            GPU = pub_api._EnumLike('GPU', 'GPU')
+
+        class _FakeShape:
+            STANDARD = pub_api._EnumLike('STANDARD', 0)
+            HIGH_RAM = pub_api._EnumLike('HIGH_RAM', 1)
+
+        class _FakeSessionState:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        class _FakeStore:
+            def __init__(self):
+                self.items = {}
+
+            def add(self, s):
+                self.items[s.name] = s
+
+            def remove(self, name):
+                self.items.pop(name, None)
+
+        class _FakeStateObj:
+            def __init__(self, client):
+                self.client = client
+                self.store = _FakeStore()
+
+            def sync_sessions(self):
+                return dict(self.store.items), list(self.client.list_assignments())
+
+        kw = dict(
+            exc_too_many=_TooManyErr,
+            exc_request=_ReqErr,
+            exc_timeout=TimeoutError,
+            exc_conn=ConnectionError,
+            status_code_fn=lambda e: getattr(e, 'status_code', None),
+            accelerator_enum=_FakeAcc,
+            variant_enum=_FakeVar,
+            shape_enum=_FakeShape,
+            resolve_shape_fn=lambda a, high_mem=False: _FakeShape.STANDARD,
+            session_state_cls=_FakeSessionState,
+            post_resp_cls=pub_api.PublicAssignResult,
+        )
+        return _FakeStateObj, kw
+
+    def test_pending_nbh_record_never_expires_by_ttl_and_validates_consistency(self):
+        """P1-1: Pending record older than 7200s MUST NOT expire; corrupt/mismatched records MUST fail closed."""
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+            u = uuid.uuid4()
+            req_id = str(uuid.uuid4())
+            op_name = 'operations/op-old-pending-1'
+            # 1. Aged pending record (updated_at = now - 7201) MUST keep exact nbh, op_name, request_id
+            rec = {
+                'session': 'llm-ds41',
+                'nbh': str(u),
+                'state': 'pending_lro',
+                'runtime_id': 'runtimes/r-%s' % u,
+                'op_name': op_name,
+                'request_id': req_id,
+                'spec': {'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+                'updated_at': _time.time() - 7201.0,
+            }
+            with open(nbh_file, 'w', encoding='utf-8') as f:
+                json.dump(rec, f)
+
+            got_u, got_op, got_req = g4_allocator.load_nbh_record(
+                nbh_file, 'llm-ds41', max_age_s=7200.0,
+                expected_spec={'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+            )
+            self.assertEqual(got_u, u)
+            self.assertEqual(got_op, op_name)
+            self.assertEqual(got_req, req_id)
+            # Pending file must also resist clear_persisted_nbh(allow_pending=False)
+            self.assertFalse(g4_allocator.clear_persisted_nbh(nbh_file, allow_pending=False))
+            self.assertTrue(os.path.isfile(nbh_file))
+
+            # 2. Mismatched spec on pending record -> fail-closed, file untouched
+            with self.assertRaises(g4_allocator.AllocationError) as c_spec:
+                g4_allocator.load_nbh_record(
+                    nbh_file, 'llm-ds41',
+                    expected_spec={'variant': 'GPU', 'accelerator': 'A100', 'shape': 'STANDARD'},
+                )
+            self.assertEqual(c_spec.exception.code, 12)
+            self.assertFalse(c_spec.exception.safe_to_clear_nbh)
+
+            # 3. Mismatched runtime_id vs nbh -> fail-closed
+            bad_rt = dict(rec, runtime_id='runtimes/r-%s' % uuid.uuid4())
+            with open(nbh_file, 'w', encoding='utf-8') as f:
+                json.dump(bad_rt, f)
+            with self.assertRaises(g4_allocator.AllocationError) as c_rt:
+                g4_allocator.load_nbh_record(nbh_file, 'llm-ds41')
+            self.assertEqual(c_rt.exception.code, 12)
+            self.assertFalse(c_rt.exception.safe_to_clear_nbh)
+
+            # 4. Invalid request_id UUID -> fail-closed
+            bad_req = dict(rec, request_id='not-a-uuid')
+            with open(nbh_file, 'w', encoding='utf-8') as f:
+                json.dump(bad_req, f)
+            with self.assertRaises(g4_allocator.AllocationError) as c_req:
+                g4_allocator.load_nbh_record(nbh_file, 'llm-ds41')
+            self.assertEqual(c_req.exception.code, 12)
+            self.assertFalse(c_req.exception.safe_to_clear_nbh)
+
+            # 5. Corrupt JSON -> fail-closed (never silently overwritten)
+            with open(nbh_file, 'w', encoding='utf-8') as f:
+                f.write('{corrupt json')
+            with self.assertRaises(g4_allocator.AllocationError) as c_corrupt:
+                g4_allocator.load_nbh_record(nbh_file, 'llm-ds41')
+            self.assertEqual(c_corrupt.exception.code, 12)
+            self.assertFalse(c_corrupt.exception.safe_to_clear_nbh)
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                self.assertEqual(f.read(), '{corrupt json')
+
+    def test_pre_post_persistence_oserror_aborts_before_post_and_op_save_failure_stays_fail_closed(self):
+        """P1-2: on_request_id OSError MUST stop before POST (POST count==0); on_operation OSError MUST stay fail-closed."""
+        _FakeStateObj, kw = self._alloc_test_env()
+
+        # Part A: Direct PublicApiClient.assign with on_request_id raising OSError -> 0 POSTs
+        post_calls = []
+
+        def resp_a(m, u, k):
+            if m == 'POST':
+                post_calls.append(u)
+            return _FakeResp(200, {'name': 'operations/should-not-happen', 'done': False})
+
+        c_direct = pub_api.PublicApiClient(
+            _FakeSession(resp_a), 'colab-cli-public-api-11223344',
+            too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+        )
+
+        def fail_disk(_req, _rt):
+            raise OSError('No space left on device')
+
+        with self.assertRaises(OSError):
+            c_direct.assign(uuid.uuid4(), variant='GPU', accelerator='G4', on_request_id=fail_disk)
+        self.assertEqual(post_calls, [], 'POST must NEVER be dispatched when on_request_id raises OSError')
+
+        # Part B: Full grab_with_client with disk full during pre-POST persistence -> 0 POSTs & original record preserved
+        with tempfile.TemporaryDirectory() as tmp:
+            nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+            orig_u = uuid.uuid4()
+            g4_allocator._write_nbh_file(
+                nbh_file, 'llm-ds41', orig_u,
+                spec={'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+                state='idle',
+            )
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                orig_raw = f.read()
+            posts_b = []
+
+            def resp_b(m, u, k):
+                if m == 'GET' and u.endswith('/v1beta/runtimes'):
+                    return _FakeResp(200, {'runtimes': []})
+                if m == 'POST':
+                    posts_b.append(u)
+                    return _FakeResp(200, {'name': 'operations/bad', 'done': False})
+                return _FakeResp(404, {})
+
+            c_b = pub_api.PublicApiClient(
+                _FakeSession(resp_b), 'colab-cli-public-api-11223344',
+                too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+            )
+            real_write = g4_allocator._write_nbh_file
+
+            def fail_on_pending_create(*a, **k):
+                if k.get('request_id'):
+                    raise OSError('ENOSPC: disk full')
+                return real_write(*a, **k)
+
+            with mock.patch.object(g4_allocator, '_write_nbh_file', side_effect=fail_on_pending_create):
+                with self.assertRaises(g4_allocator.AllocationError) as ctx_b:
+                    g4_allocator.grab_with_client(
+                        'llm-ds41', _FakeStateObj(c_b), gpu='G4', min_balance=0,
+                        nbh_file=nbh_file, no_wait=True, **kw
+                    )
+            self.assertEqual(ctx_b.exception.code, 12)
+            self.assertFalse(ctx_b.exception.safe_to_clear_nbh)
+            self.assertEqual(posts_b, [], 'grab_with_client must abort before POST when pre-POST persistence fails')
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                after_b = json.load(f)
+            orig_b = json.loads(orig_raw)
+            self.assertEqual(after_b['nbh'], orig_b['nbh'])
+            self.assertEqual(after_b['state'], 'idle')
+            self.assertNotIn('request_id', after_b)
+            self.assertNotIn('op_name', after_b)
+
+            # Also verify an existing pending_create record stays byte-for-byte untouched on ENOSPC!
+            req_existing = str(uuid.uuid4())
+            g4_allocator._write_nbh_file(
+                nbh_file, 'llm-ds41', orig_u,
+                runtime_id='runtimes/r-%s' % orig_u,
+                request_id=req_existing,
+                spec={'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+            )
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                orig_pending_raw = f.read()
+            with mock.patch.object(g4_allocator, '_write_nbh_file', side_effect=OSError('ENOSPC: disk full')):
+                with self.assertRaises(g4_allocator.AllocationError) as ctx_b2:
+                    g4_allocator.grab_with_client(
+                        'llm-ds41', _FakeStateObj(c_b), gpu='G4', min_balance=0,
+                        nbh_file=nbh_file, no_wait=True, **kw
+                    )
+            self.assertEqual(ctx_b2.exception.code, 12)
+            self.assertFalse(ctx_b2.exception.safe_to_clear_nbh)
+            self.assertEqual(posts_b, [])
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                self.assertEqual(f.read(), orig_pending_raw)
+
+        # Part C: Pre-POST succeeds, POST returns op_name, then on_operation disk write fails (ENOSPC)
+        #         and poll fails -> pre-persisted request_id MUST remain on disk & safe_to_clear_nbh MUST be False!
+        with tempfile.TemporaryDirectory() as tmp:
+            nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+
+            def resp_c(m, u, k):
+                if m == 'GET' and u.endswith('/v1beta/runtimes'):
+                    return _FakeResp(200, {'runtimes': []})
+                if m == 'POST' and u.endswith('/v1beta/runtimes'):
+                    return _FakeResp(200, {'name': 'operations/op-diskfull', 'done': False})
+                if m == 'GET' and 'operations/op-diskfull' in u:
+                    return _FakeResp(429, {'error': {'code': 429, 'message': 'rate limited'}})
+                return _FakeResp(404, {})
+
+            c_c = pub_api.PublicApiClient(
+                _FakeSession(resp_c), 'colab-cli-public-api-11223344',
+                too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+                sleep_fn=lambda _: None,
+            )
+            real_write = g4_allocator._write_nbh_file
+
+            def fail_only_on_op(*a, **k):
+                if k.get('op_name'):
+                    raise OSError('ENOSPC saving op_name')
+                return real_write(*a, **k)
+
+            with mock.patch.object(g4_allocator, '_write_nbh_file', side_effect=fail_only_on_op):
+                with self.assertRaises(g4_allocator.AllocationError) as ctx_c:
+                    g4_allocator.grab_with_client(
+                        'llm-ds41', _FakeStateObj(c_c), gpu='G4', min_balance=0,
+                        nbh_file=nbh_file, no_wait=True, **kw
+                    )
+            self.assertFalse(ctx_c.exception.safe_to_clear_nbh)
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                disk_c = json.load(f)
+            self.assertTrue(disk_c.get('request_id'), 'Pre-persisted request_id must remain intact when op_name save fails')
+
+    def test_poll_and_precheck_failures_never_clear_pending_or_mint_new_request_id(self):
+        """P1-3: GET poll 429/403/400/401/404/412 and failed LRO precheck MUST preserve op_name & request_id fail-closed."""
+        _FakeStateObj, kw = self._alloc_test_env()
+
+        # Case 1: POST returns operations/still-pending, then poll GET returns 429 or 403/400/401/404/412 (no_wait=True)
+        for poll_status in (429, 403, 401, 400, 404, 412):
+            with tempfile.TemporaryDirectory() as tmp:
+                nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+
+                def responder(m, u, k, ps=poll_status):
+                    if m == 'GET' and u.endswith('/v1beta/runtimes'):
+                        return _FakeResp(200, {'runtimes': []})
+                    if m == 'POST' and u.endswith('/v1beta/runtimes'):
+                        return _FakeResp(200, {'name': 'operations/still-pending', 'done': False})
+                    if m == 'GET' and 'operations/still-pending' in u:
+                        return _FakeResp(ps, {'error': {'code': ps, 'message': 'poll failure %d' % ps}})
+                    return _FakeResp(404, {})
+
+                client = pub_api.PublicApiClient(
+                    _FakeSession(responder), 'colab-cli-public-api-11223344',
+                    too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+                    sleep_fn=lambda _: None,
+                )
+                with self.assertRaises(g4_allocator.AllocationError) as ctx:
+                    g4_allocator.grab_with_client(
+                        'llm-ds41', _FakeStateObj(client), gpu='G4', min_balance=0,
+                        nbh_file=nbh_file, no_wait=True, **kw
+                    )
+                self.assertFalse(
+                    ctx.exception.safe_to_clear_nbh,
+                    'Poll HTTP %d while operations/still-pending MUST keep safe_to_clear_nbh=False' % poll_status,
+                )
+                with open(nbh_file, 'r', encoding='utf-8') as f:
+                    saved = json.load(f)
+                self.assertEqual(saved.get('op_name'), 'operations/still-pending', 'op_name wiped on poll HTTP %d' % poll_status)
+                self.assertTrue(saved.get('request_id'), 'request_id wiped on poll HTTP %d' % poll_status)
+
+        # Case 2: Pre-existing pending op_name -> recovery GET /v1/{op} fails with 404/403/429/500/Timeout
+        #         MUST NEVER mint a new requestId, NEVER issue a new POST, NEVER clear record!
+        for pre_err in (404, 403, 429, 500, 'timeout'):
+            with tempfile.TemporaryDirectory() as tmp:
+                nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+                u = uuid.uuid4()
+                req_orig = str(uuid.uuid4())
+                g4_allocator._write_nbh_file(
+                    nbh_file, 'llm-ds41', u,
+                    op_name='operations/op-precheck-fail',
+                    runtime_id='runtimes/r-%s' % u,
+                    request_id=req_orig,
+                    spec={'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+                )
+                posts = []
+
+                def pre_resp(m, u_url, k, pe=pre_err):
+                    if m == 'GET' and u_url.endswith('/v1beta/runtimes'):
+                        return _FakeResp(200, {'runtimes': []})
+                    if m == 'POST':
+                        posts.append(k.get('params'))
+                        return _FakeResp(200, {'name': 'operations/illegal-new-post', 'done': False})
+                    if m == 'GET' and '/v1/operations/op-precheck-fail' in u_url:
+                        if pe == 'timeout':
+                            raise TimeoutError('lro lookup timeout')
+                        return _FakeResp(pe, {'error': {'code': pe, 'message': 'precheck err'}})
+                    if m == 'GET' and '/v1beta/runtimes/r-' in u_url:
+                        return _FakeResp(404, {'error': {'code': 404, 'message': 'not found yet'}})
+                    return _FakeResp(404, {})
+
+                client = pub_api.PublicApiClient(
+                    _FakeSession(pre_resp), 'colab-cli-public-api-11223344',
+                    too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+                    sleep_fn=lambda _: None,
+                )
+                with self.assertRaises(g4_allocator.AllocationError) as ctx:
+                    g4_allocator.grab_with_client(
+                        'llm-ds41', _FakeStateObj(client), gpu='G4', min_balance=0,
+                        nbh_file=nbh_file, no_wait=True, **kw
+                    )
+                self.assertEqual(posts, [], 'Precheck failure (%s) MUST NOT issue any new POST' % pre_err)
+                self.assertFalse(ctx.exception.safe_to_clear_nbh)
+                with open(nbh_file, 'r', encoding='utf-8') as f:
+                    saved = json.load(f)
+                self.assertEqual(saved.get('op_name'), 'operations/op-precheck-fail')
+                self.assertEqual(saved.get('request_id'), req_orig)
+
+        # Case 3: Prior pending_create replayed when user cancels -> ZERO POSTs (read-only only!)
+        with tempfile.TemporaryDirectory() as tmp:
+            nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+            u = uuid.uuid4()
+            req_orig = str(uuid.uuid4())
+            g4_allocator._write_nbh_file(
+                nbh_file, 'llm-ds41', u,
+                runtime_id='runtimes/r-%s' % u,
+                request_id=req_orig,
+                spec={'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+            )
+            posts = []
+            cancel_evt = threading.Event()
+            cancel_evt.set()
+
+            def ro_resp(m, u_url, k):
+                if m == 'GET' and u_url.endswith('/v1beta/runtimes'):
+                    return _FakeResp(200, {'runtimes': []})
+                if m == 'POST':
+                    posts.append(u_url)
+                return _FakeResp(404, {})
+
+            client = pub_api.PublicApiClient(
+                _FakeSession(ro_resp), 'colab-cli-public-api-11223344',
+                too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+            )
+            with self.assertRaises(g4_allocator.AllocationError) as ctx_can:
+                g4_allocator.grab_with_client(
+                    'llm-ds41', _FakeStateObj(client), gpu='G4', min_balance=0,
+                    nbh_file=nbh_file, cancel_event=cancel_evt, **kw
+                )
+            self.assertEqual(posts, [], 'Cancelled grab MUST be strictly read-only (0 POSTs)')
+            self.assertEqual(ctx_can.exception.code, 130)
+            self.assertFalse(ctx_can.exception.safe_to_clear_nbh)
+
+    def test_public_proxy_info_zero_ttl_and_412_error_info_quota_vs_stockout(self):
+        """P2-1 & P2-2: Explicit 0 TTL preserved; HTTP 412 ErrorInfo QUOTA_EXCEEDED fast-fails instead of looping as stockout."""
+        _FakeStateObj, kw = self._alloc_test_env()
+
+        # P2-1: Explicit 0 MUST NOT become 3600
+        self.assertEqual(pub_api.PublicProxyInfo('', '', 0).token_expires_in_seconds, 0)
+        self.assertEqual(pub_api.PublicProxyInfo('', '', None).token_expires_in_seconds, 3600)
+        self.assertEqual(pub_api.PublicProxyInfo('', '').token_expires_in_seconds, 3600)
+
+        # P2-2a: HTTP 412 with google.rpc.ErrorInfo.reason=QUOTA_EXCEEDED -> raises request error (NOT TooManyAssignmentsError)
+        #        with error_reason='QUOTA_EXCEEDED', and grab_with_client fast-fails with code=6 (not stockout code=5)!
+        quota_412_body = {
+            'error': {
+                'code': 412,
+                'status': 'FAILED_PRECONDITION',
+                'message': 'GPU quota exceeded for this project',
+                'details': [{
+                    '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                    'reason': 'QUOTA_EXCEEDED',
+                    'domain': 'colaboratory.googleapis.com',
+                }],
+            }
+        }
+        post_cnt = {'n': 0}
+
+        def resp_quota(m, u, k):
+            if m == 'GET' and u.endswith('/v1beta/runtimes'):
+                return _FakeResp(200, {'runtimes': []})
+            if m == 'POST':
+                post_cnt['n'] += 1
+                return _FakeResp(412, quota_412_body)
+            return _FakeResp(404, {})
+
+        c_quota = pub_api.PublicApiClient(
+            _FakeSession(resp_quota), 'colab-cli-public-api-11223344',
+            too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+        )
+        with self.assertRaises(_ReqErr) as req_ctx:
+            c_quota.assign(uuid.uuid4(), variant='GPU', accelerator='G4')
+        self.assertEqual(req_ctx.exception.status_code, 412)
+        self.assertEqual(getattr(req_ctx.exception, 'error_reason', ''), 'QUOTA_EXCEEDED')
+
+        # In grab_with_client, QUOTA_EXCEEDED fast-fails immediately (code=6) without retrying as stockout
+        post_cnt['n'] = 0
+        with self.assertRaises(g4_allocator.AllocationError) as grab_q:
+            g4_allocator.grab_with_client(
+                'llm-ds41', _FakeStateObj(c_quota), gpu='G4', min_balance=0,
+                queue_timeout_s=600, no_wait=False, sleep_fn=lambda _: None, **kw
+            )
+        self.assertEqual(grab_q.exception.code, 6)
+        self.assertIn('QUOTA_EXCEEDED', str(grab_q.exception))
+        self.assertEqual(post_cnt['n'], 1)
+        self.assertTrue(grab_q.exception.safe_to_clear_nbh)
+
+        # P2-2b: Generic HTTP 412 / STOCKOUT without quota denial reason still maps to TooManyAssignmentsError -> code=5
+        def resp_stockout(m, u, k):
+            if m == 'GET' and u.endswith('/v1beta/runtimes'):
+                return _FakeResp(200, {'runtimes': []})
+            if m == 'POST':
+                return _FakeResp(412, {'error': {'code': 412, 'status': 'FAILED_PRECONDITION', 'message': 'no G4 available'}})
+            return _FakeResp(404, {})
+
+        c_stock = pub_api.PublicApiClient(
+            _FakeSession(resp_stockout), 'colab-cli-public-api-11223344',
+            too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+        )
+        with self.assertRaises(g4_allocator.AllocationError) as grab_s:
+            g4_allocator.grab_with_client(
+                'llm-ds41', _FakeStateObj(c_stock), gpu='G4', min_balance=0,
+                no_wait=True, **kw
+            )
+        self.assertEqual(grab_s.exception.code, 5)
+        self.assertTrue(grab_s.exception.safe_to_clear_nbh)
+
+    def test_fsync_failure_blocks_post_and_preserves_existing_pending_record(self):
+        """fsync OSError MUST fail PersistenceError, prevent any POST, and keep existing pending record untouched."""
+        _FakeStateObj, kw = self._alloc_test_env()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Direct _write_nbh_file when os.fsync fails -> raises PersistenceError & creates NO target/tmp file
+            fresh_nbh = os.path.join(tmp, 'fresh_nbh.json')
+            with mock.patch.object(g4_allocator.os, 'fsync', side_effect=OSError('simulated disk flush failure')):
+                with self.assertRaises(g4_allocator.PersistenceError):
+                    g4_allocator._write_nbh_file(fresh_nbh, 'llm-ds41', uuid.uuid4(), request_id=str(uuid.uuid4()))
+            self.assertFalse(os.path.exists(fresh_nbh), 'Failed fsync must not publish allocator_nbh.json')
+            self.assertEqual([n for n in os.listdir(tmp) if n.endswith('.tmp')], [])
+
+            # 2. Full grab_with_client + real PublicApiClient when os.fsync fails on pre-POST persist:
+            #    pre-existing pending_create record stays byte-for-byte intact and POST count == 0!
+            nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+            orig_u = uuid.uuid4()
+            orig_req = str(uuid.uuid4())
+            g4_allocator._write_nbh_file(
+                nbh_file, 'llm-ds41', orig_u,
+                runtime_id='runtimes/r-%s' % orig_u,
+                request_id=orig_req,
+                spec={'variant': 'GPU', 'accelerator': 'G4', 'shape': 'STANDARD'},
+            )
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                orig_raw = f.read()
+
+            posts = []
+
+            def responder(m, u, k):
+                if m == 'GET' and u.endswith('/v1beta/runtimes'):
+                    return _FakeResp(200, {'runtimes': []})
+                if m == 'POST':
+                    posts.append(u)
+                    return _FakeResp(200, {'name': 'operations/must-not-run', 'done': False})
+                return _FakeResp(404, {})
+
+            client = pub_api.PublicApiClient(
+                _FakeSession(responder), 'colab-cli-public-api-11223344',
+                too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+            )
+            with mock.patch.object(g4_allocator.os, 'fsync', side_effect=OSError('simulated disk flush failure')):
+                with self.assertRaises(g4_allocator.AllocationError) as ctx:
+                    g4_allocator.grab_with_client(
+                        'llm-ds41', _FakeStateObj(client), gpu='G4', min_balance=0,
+                        nbh_file=nbh_file, no_wait=True, **kw
+                    )
+            self.assertEqual(ctx.exception.code, 12)
+            self.assertFalse(ctx.exception.safe_to_clear_nbh)
+            self.assertEqual(posts, [], 'os.fsync OSError MUST prevent any POST /v1beta/runtimes')
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                self.assertEqual(f.read(), orig_raw, 'Existing pending record must stay byte-for-byte intact')
+
+    def test_assign_type_error_after_post_never_retries_or_clears_record(self):
+        """Internal TypeError raised after POST inside assign() MUST NOT trigger a second POST or wipe persisted IDs."""
+        _FakeStateObj, kw = self._alloc_test_env()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+            posts = []
+
+            def responder(m, u, k):
+                if m == 'GET' and u.endswith('/v1beta/runtimes'):
+                    return _FakeResp(200, {'runtimes': []})
+                if m == 'POST' and u.endswith('/v1beta/runtimes'):
+                    posts.append(k.get('params'))
+                    return _FakeResp(200, {
+                        'name': 'operations/op-after-post-typeerr',
+                        'done': True,
+                        'response': {
+                            'name': 'runtimes/' + k['params']['runtimeId'],
+                            'connectionInfo': {'url': 'https://rt', 'token': 'tok', 'expireTime': '2099-01-01T00:00:00Z'},
+                            'runtimeSpec': {'variant': 'VARIANT_GPU', 'accelerator': 'G4', 'shape': 'SHAPE_STANDARD'},
+                        },
+                    })
+                return _FakeResp(404, {})
+
+            client = pub_api.PublicApiClient(
+                _FakeSession(responder), 'colab-cli-public-api-11223344',
+                too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+            )
+            # Simulate an unexpected internal TypeError during response parsing AFTER POST succeeded
+            with mock.patch.object(client, '_parse_runtime', side_effect=TypeError('unexpected parse type error')):
+                with self.assertRaises(TypeError):
+                    g4_allocator.grab_with_client(
+                        'llm-ds41', _FakeStateObj(client), gpu='G4', min_balance=0,
+                        nbh_file=nbh_file, no_wait=True, **kw
+                    )
+            self.assertEqual(len(posts), 1, 'TypeError inside assign() after POST must NEVER trigger a second POST')
+            with open(nbh_file, 'r', encoding='utf-8') as f:
+                saved = json.load(f)
+            self.assertEqual(saved.get('op_name'), 'operations/op-after-post-typeerr')
+            self.assertEqual(saved.get('request_id'), posts[0]['requestId'])
+
+            # Also verify minimal test double signature without extra kwargs works cleanly on single call
+            called_minimal = []
+
+            class _MinimalPubClient:
+                use_public_api = True
+
+                def get_consumption_user_info(self):
+                    return type('I', (), {'paid_compute_units_balance': 100.0})()
+
+                def list_assignments(self):
+                    return []
+
+                def assign(self, nbh, variant=None, accelerator=None, shape=None):
+                    called_minimal.append(str(nbh))
+                    return pub_api.PublicAssignResult(
+                        'runtimes/r-%s' % nbh, 'm-s-min', 'G4', 'GPU',
+                        pub_api.PublicProxyInfo('https://rt', 'tok', 3600),
+                    )
+
+            res_min = g4_allocator.grab_with_client(
+                'llm-ds41', _FakeStateObj(_MinimalPubClient()), gpu='G4', min_balance=0,
+                verify_vram_fn=lambda _s: {'status': 'ok', 'info': 'RTX PRO 6000 (97887 MiB)'}, **kw
+            )
+            self.assertTrue(res_min['ok'])
+            self.assertEqual(len(called_minimal), 1)
 
 
 if __name__ == '__main__':

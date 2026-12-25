@@ -142,15 +142,19 @@ class SseStreamTracker:
 
     def __init__(self):
         self._buf = bytearray()
+        self._cur_event = ''
         self.saw_first_token = False
         self.saw_done = False
+        self.saw_error = False
+        self.error_reason = ''
         self.finish_reason = ''
         self.tokens = None
         self.tok_per_s = None
 
     @property
     def completed_cleanly(self):
-        return bool(self.saw_done or self.finish_reason)
+        # Error events ALWAYS override [DONE] / finish_reason
+        return bool((self.saw_done or self.finish_reason) and not self.saw_error)
 
     def feed(self, chunk):
         if not chunk:
@@ -177,7 +181,13 @@ class SseStreamTracker:
 
     def _process_line(self, raw_line):
         line = raw_line.decode('utf-8', 'replace').strip()
-        if not line or line.startswith(':'):
+        if not line:
+            self._cur_event = ''
+            return
+        if line.startswith(':'):
+            return
+        if line.startswith('event:'):
+            self._cur_event = line[6:].strip().lower()
             return
         if not line.startswith('data:'):
             return
@@ -187,6 +197,10 @@ class SseStreamTracker:
         if payload == '[DONE]':
             self.saw_done = True
             return
+        if self._cur_event == 'error':
+            self.saw_error = True
+            if not self.error_reason:
+                self.error_reason = 'sse_error:event'
         if not payload.startswith('{'):
             return
         try:
@@ -195,6 +209,17 @@ class SseStreamTracker:
             return
         if not isinstance(obj, dict):
             return
+        err_obj = obj.get('error')
+        ev_type = str(obj.get('type') or '').strip().lower()
+        if err_obj or ev_type in ('error', 'response.failed') or self._cur_event == 'error':
+            self.saw_error = True
+            if isinstance(err_obj, dict):
+                etype = str(err_obj.get('type') or err_obj.get('code') or 'error').strip()[:40]
+                self.error_reason = 'sse_error:' + (etype or 'error')
+            elif ev_type in ('error', 'response.failed'):
+                self.error_reason = 'sse_error:' + ev_type
+            elif not self.error_reason:
+                self.error_reason = 'sse_error:error'
         choices = obj.get('choices')
         if isinstance(choices, list):
             for ch in choices:
