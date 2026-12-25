@@ -454,6 +454,30 @@ class PublicApiClient:
                 return None
             raise
 
+    def get_operation(self, op_name):
+        """Fetch an asynchronous LRO operation status (`GET /v1/{op_name}`), or None on 404."""
+        target = str(op_name or '').strip().lstrip('/')
+        if not target:
+            return None
+        try:
+            return self._request_json('GET', '/v1/' + target, timeout=20.0)
+        except Exception as exc:
+            code = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+            if code == 404:
+                return None
+            raise
+
+    def cancel_operation(self, op_name):
+        """Best-effort Google LRO cancel (`POST /v1/{op_name}:cancel`); returns True only if accepted."""
+        target = str(op_name or '').strip().lstrip('/')
+        if not target:
+            return False
+        try:
+            self._request_json('POST', '/v1/%s:cancel' % target, json_body={}, timeout=15.0)
+            return True
+        except Exception:
+            return False
+
     def assign(
         self,
         notebook_hash,
@@ -462,6 +486,8 @@ class PublicApiClient:
         shape=None,
         cancel_event=None,
         lro_timeout_s=180.0,
+        on_operation=None,
+        resume_op_name='',
     ):
         """Allocate a runtime via Colab Public API asynchronous LRO (`POST /v1beta/runtimes`)."""
         if self._native_v1:
@@ -483,27 +509,51 @@ class PublicApiClient:
         s_str = str(getattr(shape, 'name', getattr(shape, 'value', shape)) or 'STANDARD').upper()
         pub_shape = 'SHAPE_HIGHMEM' if ('HIGH' in s_str or s_str == '1') else 'SHAPE_STANDARD'
 
-        op = self._request_json(
-            'POST',
-            '/v1beta/runtimes',
-            params={'runtimeId': runtime_id, 'requestId': request_id},
-            json_body={
-                'runtimeSpec': {
-                    'variant': pub_variant,
-                    'accelerator': pub_acc,
-                    'shape': pub_shape,
-                }
-            },
-            timeout=45.0,
-        )
+        op = None
+        resumed = str(resume_op_name or '').strip().lstrip('/')
+        if resumed:
+            try:
+                prev_op = self.get_operation(resumed)
+                if isinstance(prev_op, dict) and prev_op:
+                    # Only reuse if still running or succeeded; if previous LRO failed terminally, submit fresh
+                    if not prev_op.get('done') or not prev_op.get('error'):
+                        op = prev_op
+                        if not op.get('name'):
+                            op['name'] = resumed
+                        self._log('public-api: reconciling persisted LRO %s (done=%s)' % (resumed, bool(op.get('done'))))
+            except Exception as exc:
+                self._log('public-api warn: failed to inspect persisted LRO %s (%r)' % (resumed, exc))
 
-        # Poll LRO Operation until done (eliminates the ~30s synchronous gateway cutoff!)
-        op_name = str(op.get('name') or '').lstrip('/')
+        if op is None:
+            op = self._request_json(
+                'POST',
+                '/v1beta/runtimes',
+                params={'runtimeId': runtime_id, 'requestId': request_id},
+                json_body={
+                    'runtimeSpec': {
+                        'variant': pub_variant,
+                        'accelerator': pub_acc,
+                        'shape': pub_shape,
+                    }
+                },
+                timeout=45.0,
+            )
+
+        # Persist operation name IMMEDIATELY so cancel/crash never loses track of an in-flight cloud LRO
+        op_name = str(op.get('name') or resumed or '').lstrip('/')
+        if op_name and callable(on_operation):
+            try:
+                on_operation(op_name, 'runtimes/' + runtime_id)
+            except Exception:
+                pass
         poll_deadline = self._clock() + max(30.0, float(lro_timeout_s))
         use_wait_suffix = True
         while not op.get('done'):
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError('Public API LRO cancelled by user')
+                err_int = InterruptedError('Public API LRO cancelled by user')
+                err_int.op_name = op_name
+                err_int.runtime_id = runtime_id
+                raise err_int
             if not op_name:
                 break
             rem = poll_deadline - self._clock()

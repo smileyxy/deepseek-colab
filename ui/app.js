@@ -1474,6 +1474,7 @@
     queue_full: { label: '队列已满', cls: 'danger' },
     queue_timeout: { label: '排队超时', cls: 'danger' },
     upstream_error: { label: '上游错误', cls: 'danger' },
+    stream_truncated: { label: '流异常中断', cls: 'danger' },
     tunnel_error: { label: '隧道中断', cls: 'danger' },
     cold_start_failed: { label: '冷启失败', cls: 'danger' },
     cold_start_denied: { label: '禁唤醒', cls: 'warn' }

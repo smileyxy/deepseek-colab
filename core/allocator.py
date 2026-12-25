@@ -109,14 +109,19 @@ def _safe_unassign(client, endpoints, log_fn, runtime_names=None):
             log_fn('allocator warn: unassign %s failed: %r' % (ep, exc))
 
 
-def _write_nbh_file(nbh_file, session, u):
+def _write_nbh_file(nbh_file, session, u, op_name='', runtime_id=''):
     parent = os.path.dirname(os.path.abspath(nbh_file))
     os.makedirs(parent, exist_ok=True)
     tmp = '%s.%d.tmp' % (nbh_file, os.getpid())
+    payload = {'session': session, 'nbh': str(u), 'updated_at': time.time()}
+    if op_name:
+        payload['op_name'] = str(op_name)
+    if runtime_id:
+        payload['runtime_id'] = str(runtime_id)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)
     fd = os.open(tmp, flags, 0o600)
     with os.fdopen(fd, 'wb') as f:
-        f.write(json.dumps({'session': session, 'nbh': str(u), 'updated_at': time.time()}).encode('utf-8'))
+        f.write(json.dumps(payload).encode('utf-8'))
     try:
         os.chmod(tmp, 0o600)
     except OSError:
@@ -124,11 +129,8 @@ def _write_nbh_file(nbh_file, session, u):
     os.replace(tmp, nbh_file)
 
 
-def load_or_create_nbh(nbh_file, session, max_age_s=7200.0, clock_fn=time.time):
-    """Return persisted notebook_hash UUID for `session` so retries in the same round reuse one ID.
-
-    Automatically mints a fresh UUID if the previous round ended and sat idle longer than `max_age_s`.
-    """
+def load_nbh_record(nbh_file, session, max_age_s=7200.0, clock_fn=time.time):
+    """Load persisted (nbh_uuid, pending_op_name) for `session`, minting fresh UUID if expired."""
     if nbh_file and os.path.isfile(nbh_file):
         try:
             with open(nbh_file, 'r', encoding='utf-8') as f:
@@ -142,11 +144,13 @@ def load_or_create_nbh(nbh_file, session, max_age_s=7200.0, clock_fn=time.time):
                 )
                 if not expired:
                     u = uuid.UUID(str(data['nbh']))
+                    op_name = str(data.get('op_name') or '').strip()
+                    rt_id = str(data.get('runtime_id') or '').strip()
                     try:
-                        _write_nbh_file(nbh_file, session, u)
+                        _write_nbh_file(nbh_file, session, u, op_name=op_name, runtime_id=rt_id)
                     except OSError:
                         pass
-                    return u
+                    return u, op_name
         except (OSError, ValueError, TypeError):
             pass
     u = uuid.uuid4()
@@ -155,6 +159,15 @@ def load_or_create_nbh(nbh_file, session, max_age_s=7200.0, clock_fn=time.time):
             _write_nbh_file(nbh_file, session, u)
         except OSError:
             pass
+    return u, ''
+
+
+def load_or_create_nbh(nbh_file, session, max_age_s=7200.0, clock_fn=time.time):
+    """Return persisted notebook_hash UUID for `session` so retries in the same round reuse one ID.
+
+    Automatically mints a fresh UUID if the previous round ended and sat idle longer than `max_age_s`.
+    """
+    u, _ = load_nbh_record(nbh_file, session, max_age_s=max_age_s, clock_fn=clock_fn)
     return u
 
 
@@ -456,9 +469,21 @@ def grab_with_client(
     deadline = start_t + (0.0 if no_wait else max(0.0, float(queue_timeout_s)))
     attempt = 0
     consecutive_503 = 0
-    nbh = load_or_create_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
+    if nbh_file:
+        nbh, active_op_name = load_nbh_record(nbh_file, session)
+    else:
+        nbh, active_op_name = uuid.uuid4(), ''
     nbh_history = []
     last_timeout_err = None
+
+    def _persist_op(op_name, rt_name=''):
+        nonlocal active_op_name
+        active_op_name = str(op_name or '').strip()
+        if nbh_file:
+            try:
+                _write_nbh_file(nbh_file, session, nbh, op_name=active_op_name, runtime_id=rt_name)
+            except OSError:
+                pass
 
     def _cancelled():
         return cancel_event is not None and cancel_event.is_set()
@@ -473,7 +498,31 @@ def grab_with_client(
         return bool(no_wait or (clock_fn() + float(extra_s)) >= deadline)
 
     def _inspect_after_cancel():
-        """Read-only post-cancel cloud check. NEVER calls unassign() on any cloud GPU."""
+        """Read-only post-cancel cloud & Public API LRO check. NEVER calls unassign() on any cloud GPU."""
+        # If a Public API LRO is in flight, try best-effort LRO cancel and verify whether it is actually done.
+        # NEVER clear persisted nbh/op_name while the cloud LRO is still running (done=False)!
+        if active_op_name and getattr(state_obj.client, 'use_public_api', False):
+            cancel_fn = getattr(state_obj.client, 'cancel_operation', None)
+            get_op_fn = getattr(state_obj.client, 'get_operation', None)
+            if callable(cancel_fn):
+                try:
+                    cancel_fn(active_op_name)
+                except Exception:
+                    pass
+            if callable(get_op_fn):
+                try:
+                    op_chk = get_op_fn(active_op_name)
+                    if not isinstance(op_chk, dict) or not op_chk.get('done'):
+                        log('allocator: Public API LRO %s still running after cancel; preserving nbh/op for reconciliation' % active_op_name)
+                        return False
+                    if not op_chk.get('error'):
+                        log('allocator: Public API LRO %s completed cleanly during cancel; preserving runtime for adoption' % active_op_name)
+                        return False
+                    # Terminal error confirmed on LRO -> clear op_name and fall through to runtime list check
+                    _persist_op('')
+                except Exception as exc:
+                    log('allocator warn: post-cancel LRO check failed (%r); preserving nbh/op' % exc)
+                    return False
         try:
             cur_list = state_obj.client.list_assignments()
             new_eps = [a for a in cur_list if a.endpoint not in baseline_endpoints]
@@ -571,17 +620,35 @@ def grab_with_client(
                         'accelerator': target_acc,
                         'shape': shape,
                     }
-                    if getattr(state_obj.client, 'use_public_api', False) and cancel_event is not None:
+                    if getattr(state_obj.client, 'use_public_api', False):
+                        pub_kw = dict(assign_kw)
+                        if cancel_event is not None:
+                            pub_kw['cancel_event'] = cancel_event
+                        pub_kw['on_operation'] = _persist_op
+                        if active_op_name:
+                            pub_kw['resume_op_name'] = active_op_name
                         try:
-                            res = state_obj.client.assign(nbh, cancel_event=cancel_event, **assign_kw)
+                            res = state_obj.client.assign(nbh, **pub_kw)
                         except TypeError:
-                            res = state_obj.client.assign(nbh, **assign_kw)
+                            # Fallback for test doubles or future native CLI without extra kwargs
+                            if cancel_event is not None:
+                                try:
+                                    res = state_obj.client.assign(nbh, cancel_event=cancel_event, **assign_kw)
+                                except TypeError:
+                                    res = state_obj.client.assign(nbh, **assign_kw)
+                            else:
+                                res = state_obj.client.assign(nbh, **assign_kw)
                     else:
                         res = state_obj.client.assign(nbh, **assign_kw)
-                except InterruptedError:
+                    _persist_op('')
+                except InterruptedError as int_exc:
+                    op_from_exc = getattr(int_exc, 'op_name', '')
+                    if op_from_exc and not active_op_name:
+                        _persist_op(op_from_exc, getattr(int_exc, 'runtime_id', ''))
                     safe_clear = _inspect_after_cancel()
                     raise AllocationError('allocation cancelled', code=130, safe_to_clear_nbh=safe_clear)
                 except exc_too_many:
+                    _persist_op('')
                     consecutive_503 = 0
                     cur_list = state_obj.client.list_assignments()
                     blocking = [
@@ -647,9 +714,11 @@ def grab_with_client(
                                 # Treat 500/502/503/504 as uncertain POSTs (matching colab_cli): keep nbh for GET reconciliation
                                 safe_to_clear_nbh=safe_clear_429,
                             )
+                        if code != 504:
+                            _persist_op('')
                         if nbh_file:
                             try:
-                                _write_nbh_file(nbh_file, session, nbh)
+                                _write_nbh_file(nbh_file, session, nbh, op_name=(active_op_name if code == 504 else ''))
                             except OSError:
                                 pass
                         last_timeout_err = AllocationError(

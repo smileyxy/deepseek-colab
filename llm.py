@@ -1827,6 +1827,7 @@ class Manager:
             stop_cloud(load_session(), reason, served=served_cnt, clear_nbh=clear_nbh)
             cu, ran = _cache.get('stopped', (None, None))
             was_unallocated_stop = (cu is None and ran is None)
+            pending_lro_after_cancel = bool(was_unallocated_stop and not clear_nbh)
             self.last_stop = {'reason': reason, 'cu': cu, 'ran': ran, 'at': time.time()}
             if (cu is not None or ran is not None) and reason != 'desktop exit':
                 self._emit_notify(
@@ -1854,6 +1855,14 @@ class Manager:
             self.cond.notify_all()
         if was_unallocated_stop and reason != 'desktop exit' and not os.environ.get('LLM_COLAB'):
             self.refresh_orphans_async()
+            if pending_lro_after_cancel:
+                def _delayed_lro_reconcile():
+                    for wait_s in (15.0, 30.0):
+                        time.sleep(wait_s)
+                        if self.closing or self.state != 'off':
+                            return
+                        self.refresh_orphans_async()
+                threading.Thread(target=_delayed_lro_reconcile, daemon=True).start()
 
     def _detach_adopted_external(self, reason):
         """Detach local CLI binding after an external G4 adopt failure WITHOUT unassigning the user's cloud GPU."""
@@ -3285,6 +3294,8 @@ class Handler(BaseHTTPRequestHandler):
                 q_chunks.put(('err', exc))
 
         threading.Thread(target=_reader, daemon=True).start()
+        is_sse_resp = bool(stream and 'text/event-stream' in str(resp.getheader('Content-Type') or '').lower())
+        sse_tracker = iq_mod.SseStreamTracker() if is_sse_resp else None
         ttft_ms = None
         tail = bytearray()
         stream_active = False
@@ -3327,17 +3338,34 @@ class Handler(BaseHTTPRequestHandler):
                 if chunked:
                     self.wfile.write(b'0\r\n\r\n')
                     self.wfile.flush()
-                tokens, tps = iq_mod.extract_usage_from_payload(bytes(tail))
-                if tps is None and tokens and ttft_ms is not None:
+                if sse_tracker is not None:
+                    sse_tracker.flush()
+                out_ok = 200 <= resp.status < 400
+                if is_sse_resp and out_ok and not sse_tracker.completed_cleanly:
+                    return self._make_meta(
+                        resp.status,
+                        'stream_truncated',
+                        req_id=req_id, model=model, queue_ms=queue_ms,
+                        ttft_ms=ttft_ms, tokens=sse_tracker.tokens, tok_per_s=None,
+                        reason='eof_without_done',
+                    )
+                tokens = sse_tracker.tokens if sse_tracker is not None else None
+                tps = sse_tracker.tok_per_s if sse_tracker is not None else None
+                if tokens is None or tps is None:
+                    fb_tok, fb_tps = iq_mod.extract_usage_from_payload(bytes(tail))
+                    if tokens is None:
+                        tokens = fb_tok
+                    if tps is None:
+                        tps = fb_tps
+                if out_ok and tps is None and tokens and ttft_ms is not None:
                     gen_s = max(0.05, (time.time() - t_sent) - ttft_ms / 1000.0)
                     if gen_s > 0.1 and tokens > 2:
                         tps = round(tokens / gen_s, 2)
-                out_ok = 200 <= resp.status < 400
                 return self._make_meta(
                     resp.status,
                     'ok' if out_ok else 'upstream_error',
                     req_id=req_id, model=model, queue_ms=queue_ms,
-                    ttft_ms=ttft_ms, tokens=tokens, tok_per_s=tps,
+                    ttft_ms=ttft_ms, tokens=tokens, tok_per_s=(tps if out_ok else None),
                     reason='' if out_ok else ('upstream_http_%d' % resp.status),
                 )
 
@@ -3360,6 +3388,13 @@ class Handler(BaseHTTPRequestHandler):
             # kind == 'data'
             if not stream_active:
                 stream_active = True
+            if sse_tracker is not None:
+                sse_tracker.feed(payload)
+                if ttft_ms is None and sse_tracker.saw_first_token:
+                    ttft_ms = (time.time() - t_sent) * 1000.0
+                    if ireq is not None:
+                        self.server.mgr.queue.mark_streaming(ireq)
+            elif ttft_ms is None:
                 ttft_ms = (time.time() - t_sent) * 1000.0
                 if ireq is not None:
                     self.server.mgr.queue.mark_streaming(ireq)
@@ -3824,7 +3859,9 @@ def setup():
 def write_opencode(port=PORT):
     info = profile()
     gen = info.get('MODEL_GEN', '1214')
+    eff = str(SETTINGS['effort'])
     image = {'attachment': True, 'modalities': {'input': ['text', 'image'], 'output': ['text']}} if info['MMPROJ'] == '1' else {}
+    exported = (('ds41', eff, 65536), ('ds41-max', 'max', 131072))
     models = {
         m: dict({
             'name': 'DeepSeek-V4.1-Flash-%s, reasoning effort %s' % (gen, e),
@@ -3832,9 +3869,9 @@ def write_opencode(port=PORT):
             'reasoning': True,
             'interleaved': {'field': 'reasoning_content'},
             'options': {'reasoningEffort': int(e) if str(e).isdigit() else e},
-            'limit': {'context': int(info['CTX']) // 2, 'output': 32768},
+            'limit': {'context': int(info['CTX']) // 2, 'output': out_lim},
         }, **image)
-        for m, e in model_efforts()
+        for m, e, out_lim in exported
     }
     cfg = {
         '$schema': 'https://opencode.ai/config.json',

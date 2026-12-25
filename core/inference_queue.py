@@ -134,16 +134,128 @@ def extract_usage_from_payload(text_or_bytes):
     return tokens, tps
 
 
+class SseStreamTracker:
+    """Incremental passive SSE parser distinguishing real first token, clean completion, and truncation.
+
+    Never stores or logs user/assistant text contents.
+    """
+
+    def __init__(self):
+        self._buf = bytearray()
+        self.saw_first_token = False
+        self.saw_done = False
+        self.finish_reason = ''
+        self.tokens = None
+        self.tok_per_s = None
+
+    @property
+    def completed_cleanly(self):
+        return bool(self.saw_done or self.finish_reason)
+
+    def feed(self, chunk):
+        if not chunk:
+            return False
+        prev_first = self.saw_first_token
+        self._buf.extend(chunk)
+        # Keep line buffer bounded even if upstream emits a giant non-newline blob
+        if len(self._buf) > 262144:
+            self._buf = self._buf[-131072:]
+        while True:
+            nl = self._buf.find(b'\n')
+            if nl < 0:
+                break
+            raw_line = bytes(self._buf[:nl])
+            del self._buf[:nl + 1]
+            self._process_line(raw_line)
+        return (not prev_first) and self.saw_first_token
+
+    def flush(self):
+        if self._buf:
+            raw_line = bytes(self._buf)
+            self._buf.clear()
+            self._process_line(raw_line)
+
+    def _process_line(self, raw_line):
+        line = raw_line.decode('utf-8', 'replace').strip()
+        if not line or line.startswith(':'):
+            return
+        if not line.startswith('data:'):
+            return
+        payload = line[5:].strip()
+        if not payload:
+            return
+        if payload == '[DONE]':
+            self.saw_done = True
+            return
+        if not payload.startswith('{'):
+            return
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            return
+        if not isinstance(obj, dict):
+            return
+        choices = obj.get('choices')
+        if isinstance(choices, list):
+            for ch in choices:
+                if not isinstance(ch, dict):
+                    continue
+                fr = ch.get('finish_reason')
+                if isinstance(fr, str) and fr.strip():
+                    self.finish_reason = fr.strip()
+                if not self.saw_first_token:
+                    delta = ch.get('delta')
+                    if isinstance(delta, dict):
+                        if (
+                            (isinstance(delta.get('content'), str) and len(delta['content']) > 0)
+                            or (isinstance(delta.get('reasoning_content'), str) and len(delta['reasoning_content']) > 0)
+                            or (isinstance(delta.get('tool_calls'), list) and len(delta['tool_calls']) > 0)
+                        ):
+                            self.saw_first_token = True
+                    elif isinstance(ch.get('text'), str) and len(ch['text']) > 0:
+                        self.saw_first_token = True
+        timings = obj.get('timings')
+        if isinstance(timings, dict):
+            if timings.get('predicted_per_second') is not None:
+                try:
+                    val = float(timings['predicted_per_second'])
+                    if val > 0:
+                        self.tok_per_s = round(val, 2)
+                except (TypeError, ValueError):
+                    pass
+            if timings.get('predicted_n') is not None:
+                try:
+                    val = int(timings['predicted_n'])
+                    if val >= 0:
+                        self.tokens = val
+                except (TypeError, ValueError):
+                    pass
+        usage = obj.get('usage')
+        if isinstance(usage, dict):
+            ct = usage.get('completion_tokens')
+            if ct is None:
+                ct = usage.get('output_tokens')
+            if ct is not None:
+                try:
+                    val = int(ct)
+                    if val >= 0:
+                        self.tokens = val
+                except (TypeError, ValueError):
+                    pass
+
+
 class InferenceRequest:
     """Lifecycle record for a single proxied inference request."""
 
     __slots__ = (
-        'request_id', 'key_id', 'path', 'model', 'stream',
+        'slot_id', 'request_id', 'key_id', 'path', 'model', 'stream',
         'enqueued_at', 'started_at', 'first_token_at', 'finished_at',
         'state', 'phase', 'cancel_event', 'cancel_reason',
     )
 
     def __init__(self, request_id, key_id='local', path='/v1/chat/completions', model='', stream=False):
+        # Independent unique internal slot key so duplicate client X-Request-Id can never collide in _active
+        self.slot_id = 'slot_' + secrets.token_hex(8)
         self.request_id = str(request_id)
         self.key_id = str(key_id or 'local')
         self.path = str(path or '')
@@ -185,7 +297,7 @@ class InferenceQueue:
         self.queue_timeout_s = max(1.0, float(queue_timeout_s))
         self._clock = clock_fn
 
-        self._active = {}  # request_id -> InferenceRequest
+        self._active = {}  # slot_id -> InferenceRequest
         self._waitq = collections.deque()  # deque[_Waiter]
 
         # Rolling counters and latency samples
@@ -219,7 +331,7 @@ class InferenceQueue:
             w.req.started_at = now
             w.req.state = 'active'
             w.req.phase = 'prefill'
-            self._active[w.req.request_id] = w.req
+            self._active[w.req.slot_id] = w.req
             self.total_admitted += 1
             w.cond.notify()
 
@@ -248,7 +360,7 @@ class InferenceQueue:
                 req.started_at = t_enter
                 req.state = 'active'
                 req.phase = 'prefill'
-                self._active[req.request_id] = req
+                self._active[req.slot_id] = req
                 self.total_admitted += 1
                 return 'ok', 0.0
 
@@ -346,7 +458,7 @@ class InferenceQueue:
     def release(self, req, outcome='ok', queue_ms=0.0, ttft_ms=None, tok_per_s=None):
         """Release an active slot, update rolling telemetry, and wake the next FIFO waiter."""
         with self._lock:
-            removed = self._active.pop(req.request_id, None)
+            removed = self._active.pop(req.slot_id, None)
             if removed is not None:
                 req.finished_at = self._clock()
                 req.state = 'done' if outcome == 'ok' else outcome
@@ -379,18 +491,19 @@ class InferenceQueue:
 
     def cancel_request(self, request_id, reason='admin_cancelled'):
         with self._lock:
-            req = self._active.get(request_id)
-            if req is not None:
-                req.cancel(reason)
-                return True
+            matched = False
+            for r in list(self._active.values()):
+                if r.slot_id == request_id or r.request_id == request_id:
+                    r.cancel(reason)
+                    matched = True
             for w in list(self._waitq):
-                if w.req.request_id == request_id:
+                if w.req.slot_id == request_id or w.req.request_id == request_id:
                     w.aborted = True
                     w.abort_reason = reason
                     w.req.cancel(reason)
                     w.cond.notify()
-                    return True
-            return False
+                    matched = True
+            return matched
 
     def snapshot(self):
         now = self._clock()

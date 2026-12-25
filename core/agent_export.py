@@ -257,9 +257,8 @@ def _format_dsh_provider_block(base_url, model_gen='1214', context_window=262144
     ctx = max(4096, int(context_window or 262144))
     gen = str(model_gen or '1214')
     models = [
-        ('ds41', 'DeepSeek V4.1 Flash (%s)' % gen),
-        ('ds41-max', 'DeepSeek V4.1 Flash Max (%s)' % gen),
-        ('deepseek-v4.1-flash-%s' % gen, 'DeepSeek V4.1 Flash %s' % gen),
+        ('ds41', 'DeepSeek V4.1 Flash (%s · 标准思考)' % gen, 65536),
+        ('ds41-max', 'DeepSeek V4.1 Flash Max (%s · 深度思考)' % gen, 131072),
     ]
     lines = [
         '%sdeepseek-colab:\n' % pad,
@@ -273,12 +272,12 @@ def _format_dsh_provider_block(base_url, model_gen='1214', context_window=262144
         '%srequiresReasoningContentOnAssistantMessages: true\n' % p2,
         '%smodels:\n' % p1,
     ]
-    for mid, mname in models:
+    for mid, mname, max_toks in models:
         lines.extend([
             '%s- id: %s\n' % (p1, mid),
             '%sname: %s\n' % (p2, _yaml_quote(mname)),
             '%scontextWindow: %d\n' % (p2, ctx),
-            '%smaxTokens: 32768\n' % p2,
+            '%smaxTokens: %d\n' % (p2, max_toks),
             '%sinput: %s\n' % (p2, inputs),
         ])
     return lines
@@ -556,7 +555,7 @@ def _build_opencode_provider(base_url, api_key_val, model_gen='1214', context_wi
     ctx = max(4096, int(context_window or 262144))
     image_meta = {'attachment': True, 'modalities': {'input': ['text', 'image'], 'output': ['text']}} if images else {}
     eff_str = str(effort or '50')
-    eff_map = (('ds41', eff_str), ('ds41-max', 'max'), ('deepseek-v4.1-flash-' + gen, eff_str))
+    eff_map = (('ds41', eff_str, 65536), ('ds41-max', 'max', 131072))
     models = {
         mid: dict({
             'name': 'DeepSeek-V4.1-Flash-%s, reasoning effort %s' % (gen, e),
@@ -564,9 +563,9 @@ def _build_opencode_provider(base_url, api_key_val, model_gen='1214', context_wi
             'reasoning': True,
             'interleaved': {'field': 'reasoning_content'},
             'options': {'reasoningEffort': int(e) if str(e).isdigit() else e},
-            'limit': {'context': ctx, 'output': 32768},
+            'limit': {'context': ctx, 'output': out_lim},
         }, **image_meta)
-        for mid, e in eff_map
+        for mid, e, out_lim in eff_map
     }
     return {
         'npm': '@ai-sdk/openai-compatible',
@@ -681,9 +680,9 @@ def build_agent_snippets(raw_key, base_url, model_gen='1214', context_window=262
             'text': (
                 'OpenAI API Key: %s\n'
                 'Override OpenAI Base URL: %s\n'
-                'Model Names: ds41, ds41-max, deepseek-v4.1-flash-%s\n'
+                'Model Names: ds41 (标准思考), ds41-max (深度思考)\n'
                 '说明：Cursor Settings → Models 开启 Override OpenAI Base URL 填入上方地址。'
-            ) % (key_txt, base_url, gen),
+            ) % (key_txt, base_url),
         },
         'cline': {
             'title': 'Cline / Roo Code',
@@ -717,10 +716,10 @@ def build_agent_snippets(raw_key, base_url, model_gen='1214', context_window=262
                 '# Cherry Studio (OpenAI 兼容服务商)\n'
                 'API 地址: %s\n'
                 'API 密钥: %s\n'
-                '模型 ID: ds41, ds41-max, deepseek-v4.1-flash-%s\n\n'
+                '模型 ID: ds41 (标准思考), ds41-max (深度思考)\n\n'
                 '# Aider 一键启动\n'
                 'aider --openai-api-base "%s" --openai-api-key "%s" --model openai/ds41'
-            ) % (base_url, key_txt, gen, base_url, key_txt),
+            ) % (base_url, key_txt, base_url, key_txt),
         },
     }
 

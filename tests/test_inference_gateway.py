@@ -161,6 +161,69 @@ class TestInferenceQueue(unittest.TestCase):
         self.assertEqual(toks2, 88)
         self.assertAlmostEqual(tps2, 99.1, places=1)
 
+    def test_duplicate_client_request_id_cannot_bypass_concurrency_limit(self):
+        """P1 regression: duplicate client X-Request-Id MUST NOT overwrite _active or admit >max_concurrency."""
+        q = iq_mod.InferenceQueue(max_concurrency=2, max_queue=4, queue_timeout_s=5.0)
+        dup_id = 'dup-client-trace-001'
+        r1 = iq_mod.InferenceRequest(dup_id, 'k1', '/v1/chat/completions', 'ds41', True)
+        r2 = iq_mod.InferenceRequest(dup_id, 'k1', '/v1/chat/completions', 'ds41', True)
+        r3 = iq_mod.InferenceRequest(dup_id, 'k1', '/v1/chat/completions', 'ds41', True)
+
+        self.assertEqual(q.acquire(r1)[0], 'ok')
+        self.assertEqual(q.acquire(r2)[0], 'ok')
+        self.assertEqual(q.snapshot()['active'], 2)
+
+        # Third concurrent request with identical client ID MUST queue (never be admitted as 3rd active!)
+        r3_acquired = threading.Event()
+        r3_out = []
+
+        def _wait_r3():
+            res = q.acquire(r3, poll_interval=0.02)
+            r3_out.append(res)
+            r3_acquired.set()
+
+        t3 = threading.Thread(target=_wait_r3, daemon=True)
+        t3.start()
+        deadline = time.time() + 2.0
+        while time.time() < deadline and q.snapshot()['queued'] < 1:
+            time.sleep(0.01)
+        self.assertEqual(q.snapshot()['active'], 2)
+        self.assertEqual(q.snapshot()['queued'], 1)
+        self.assertFalse(r3_acquired.is_set())
+
+        # Releasing r1 frees exactly 1 slot -> r3 enters while r2 remains tracked cleanly!
+        q.release(r1, outcome='ok')
+        self.assertTrue(r3_acquired.wait(2.0))
+        self.assertEqual(r3_out[0][0], 'ok')
+        self.assertEqual(q.snapshot()['active'], 2)
+
+        q.release(r2, outcome='ok')
+        self.assertEqual(q.snapshot()['active'], 1)
+        q.release(r3, outcome='ok')
+        self.assertEqual(q.snapshot()['active'], 0)
+
+    def test_sse_stream_tracker_first_token_and_completion_semantics(self):
+        # 1. Comments and empty role-only delta must NOT count as first token
+        tr = iq_mod.SseStreamTracker()
+        self.assertFalse(tr.feed(b': keepalive wait=10s\n\n'))
+        self.assertFalse(tr.saw_first_token)
+        self.assertFalse(tr.feed(b'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n'))
+        self.assertFalse(tr.saw_first_token)
+        # First real reasoning_content flips saw_first_token True
+        self.assertTrue(tr.feed(b'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n'))
+        self.assertTrue(tr.saw_first_token)
+        self.assertFalse(tr.completed_cleanly)
+        # Either [DONE] or finish_reason completes cleanly
+        tr.feed(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+        self.assertTrue(tr.completed_cleanly)
+
+        # 2. Abrupt EOF without [DONE] or finish_reason is NOT clean
+        tr2 = iq_mod.SseStreamTracker()
+        tr2.feed(b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')
+        tr2.flush()
+        self.assertTrue(tr2.saw_first_token)
+        self.assertFalse(tr2.completed_cleanly)
+
 
 class TestThreeStateProbeAndRepair(unittest.TestCase):
     def setUp(self):
@@ -380,6 +443,41 @@ def _make_fake_upstream(state):
                     state.aborted.set()
                 return
 
+            if mode == 'heartbeat_then_token':
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                for fr in (
+                    b': upstream-ping\n\n',
+                    b'data: {"id":"c2","choices":[{"delta":{"role":"assistant","content":""}}]}\n\n',
+                ):
+                    self.wfile.write(b'%x\r\n%s\r\n' % (len(fr), fr))
+                    self.wfile.flush()
+                time.sleep(0.28)
+                for fr in (
+                    b'data: {"id":"c2","choices":[{"delta":{"content":"real-first-token"}}]}\n\n',
+                    b'data: {"id":"c2","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":20}}\n\n',
+                    b'data: [DONE]\n\n',
+                ):
+                    self.wfile.write(b'%x\r\n%s\r\n' % (len(fr), fr))
+                    self.wfile.flush()
+                self.wfile.write(b'0\r\n\r\n')
+                self.wfile.flush()
+                return
+
+            if mode == 'truncated_sse':
+                # Clean HTTP EOF without [DONE] or finish_reason (e.g. upstream dropped mid-stream)
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                fr = b'data: {"id":"c3","choices":[{"delta":{"content":"halfway..."}}]}\n\n'
+                self.wfile.write(b'%x\r\n%s\r\n' % (len(fr), fr))
+                self.wfile.write(b'0\r\n\r\n')
+                self.wfile.flush()
+                return
+
             # Default ok JSON
             body = json.dumps({
                 'id': 'cmpl-ok',
@@ -559,6 +657,32 @@ class TestLocalGatewayEndToEnd(unittest.TestCase):
         self.assertEqual(reqs[0]['tokens'], 42)
         self.assertAlmostEqual(reqs[0]['tok_per_s'], 105.4, places=1)
         self.assertGreaterEqual(reqs[0]['ttft_ms'], 300.0)
+
+    def test_ttft_ignores_sse_heartbeat_and_eof_without_done_marks_truncated(self):
+        # 1. Heartbeat + empty role delta followed by 280ms pause -> TTFT must reflect real first token (>=220ms)
+        self.up_state.mode = 'heartbeat_then_token'
+        code1, _, _ = self._post(
+            {'model': 'ds41', 'stream': True, 'messages': [{'role': 'user', 'content': 'ping'}]},
+            headers={'X-Request-Id': 'req-ttft-real'},
+        )
+        self.assertEqual(code1, 200)
+        reqs1 = self._wait_ledger(min_count=1)
+        r_ttft = next(r for r in reqs1 if r.get('request_id') == 'req-ttft-real')
+        self.assertEqual(r_ttft['outcome'], 'ok')
+        self.assertGreaterEqual(r_ttft['ttft_ms'], 220.0)
+
+        # 2. Clean HTTP EOF without [DONE] or finish_reason -> marked stream_truncated, tok_per_s excluded
+        self.up_state.mode = 'truncated_sse'
+        code2, _, _ = self._post(
+            {'model': 'ds41', 'stream': True, 'messages': [{'role': 'user', 'content': 'cut'}]},
+            headers={'X-Request-Id': 'req-trunc-eof'},
+        )
+        self.assertEqual(code2, 200)
+        reqs2 = self._wait_ledger(min_count=2)
+        r_trunc = next(r for r in reqs2 if r.get('request_id') == 'req-trunc-eof')
+        self.assertEqual(r_trunc['outcome'], 'stream_truncated')
+        self.assertEqual(r_trunc['cancel_reason'], 'eof_without_done')
+        self.assertIsNone(r_trunc['tok_per_s'])
 
     def test_client_disconnect_mid_prefill_cancels_upstream_and_frees_slot(self):
         self.mgr.queue.configure(max_concurrency=1, max_queue=2, queue_timeout_s=5)

@@ -509,6 +509,121 @@ class TestAllocatorAndGatewayPublicApiIntegration(unittest.TestCase):
             )
             self.assertEqual(h2.status, 400)
 
+    def test_public_api_cancel_preserves_inflight_lro_and_next_grab_reconciles(self):
+        """P1 regression: cancelling mid-LRO must persist op_name, keep nbh, and reconcile on next grab."""
+        class _FakeAcc:
+            G4 = pub_api._EnumLike('G4', 'G4')
+            NONE = pub_api._EnumLike('NONE', 'NONE')
+
+        class _FakeVar:
+            GPU = pub_api._EnumLike('GPU', 'GPU')
+
+        class _FakeShape:
+            STANDARD = pub_api._EnumLike('STANDARD', 0)
+            HIGH_RAM = pub_api._EnumLike('HIGH_RAM', 1)
+
+        class _FakeSessionState:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        class _FakeStore:
+            def __init__(self):
+                self.items = {}
+
+            def add(self, s):
+                self.items[s.name] = s
+
+            def remove(self, name):
+                self.items.pop(name, None)
+
+        class _FakeStateObj:
+            def __init__(self, client):
+                self.client = client
+                self.store = _FakeStore()
+
+            def sync_sessions(self):
+                return dict(self.store.items), list(self.client.list_assignments())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            nbh_file = os.path.join(tmp, 'allocator_nbh.json')
+            op_name = 'operations/op-g4-inflight-777'
+            cancel_evt = threading.Event()
+            phase = {'step': 'inflight', 'posts': 0, 'cancels': 0, 'op_gets': 0}
+
+            def responder(method, url, kwargs):
+                if method == 'GET' and url.endswith('/v1beta/runtimes'):
+                    # Cloud has NOT finished provisioning yet during first cancel
+                    return _FakeResp(200, {'runtimes': []})
+                if method == 'POST' and url.endswith('/v1beta/runtimes'):
+                    phase['posts'] += 1
+                    cancel_evt.set()  # user cancels right after LRO starts!
+                    return _FakeResp(200, {'name': op_name, 'done': False})
+                if method == 'POST' and url.endswith('/v1/%s:cancel' % op_name):
+                    phase['cancels'] += 1
+                    return _FakeResp(405, {'error': {'message': 'cancel unsupported'}})
+                if method == 'GET' and url.endswith('/v1/' + op_name):
+                    phase['op_gets'] += 1
+                    if phase['step'] == 'inflight':
+                        return _FakeResp(200, {'name': op_name, 'done': False})
+                    # By next grab attempt, Google finished allocating the G4!
+                    return _FakeResp(200, {
+                        'name': op_name,
+                        'done': True,
+                        'response': {
+                            'name': 'runtimes/r-rec',
+                            'connectionInfo': {
+                                'endpoint': 'm-s-late-g4',
+                                'url': 'https://rt-late',
+                                'token': 'tok-late',
+                                'expireTime': '2099-01-01T00:00:00Z',
+                            },
+                            'runtimeSpec': {'variant': 'VARIANT_GPU', 'accelerator': 'G4', 'shape': 'SHAPE_STANDARD'},
+                        },
+                    })
+                return _FakeResp(404, {})
+
+            client = pub_api.PublicApiClient(
+                _FakeSession(responder), 'colab-cli-public-api-11223344',
+                too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+                sleep_fn=lambda _s: None,
+            )
+
+            # 1. Cancel mid-LRO: MUST NOT clear nbh_file and MUST keep op_name persisted!
+            with self.assertRaises(g4_allocator.AllocationError) as ctx:
+                g4_allocator.grab_with_client(
+                    'llm-ds41', _FakeStateObj(client), gpu='G4', min_balance=0,
+                    cancel_event=cancel_evt, nbh_file=nbh_file,
+                    exc_too_many=_TooManyErr, exc_request=_ReqErr,
+                    exc_timeout=TimeoutError, exc_conn=ConnectionError,
+                    status_code_fn=lambda e: getattr(e, 'status_code', None),
+                    accelerator_enum=_FakeAcc, variant_enum=_FakeVar, shape_enum=_FakeShape,
+                    resolve_shape_fn=lambda a, high_mem=False: _FakeShape.STANDARD,
+                    session_state_cls=_FakeSessionState, post_resp_cls=pub_api.PublicAssignResult,
+                )
+            self.assertEqual(ctx.exception.code, 130)
+            self.assertFalse(ctx.exception.safe_to_clear_nbh)
+            self.assertEqual(phase['posts'], 1)
+            self.assertEqual(phase['cancels'], 1)
+            saved = json.loads(open(nbh_file, encoding='utf-8').read())
+            self.assertEqual(saved.get('op_name'), op_name)
+
+            # 2. Next grab reconciles persisted op_name directly with ZERO duplicate POST /v1beta/runtimes!
+            phase['step'] = 'settled'
+            res = g4_allocator.grab_with_client(
+                'llm-ds41', _FakeStateObj(client), gpu='G4', min_balance=0,
+                nbh_file=nbh_file,
+                verify_vram_fn=lambda _s: {'status': 'ok', 'info': 'RTX PRO 6000 (97887 MiB)'},
+                exc_too_many=_TooManyErr, exc_request=_ReqErr,
+                exc_timeout=TimeoutError, exc_conn=ConnectionError,
+                status_code_fn=lambda e: getattr(e, 'status_code', None),
+                accelerator_enum=_FakeAcc, variant_enum=_FakeVar, shape_enum=_FakeShape,
+                resolve_shape_fn=lambda a, high_mem=False: _FakeShape.STANDARD,
+                session_state_cls=_FakeSessionState, post_resp_cls=pub_api.PublicAssignResult,
+            )
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['endpoint'], 'm-s-late-g4')
+            self.assertEqual(phase['posts'], 1, 'Must reconcile persisted op_name without issuing a second POST /v1beta/runtimes')
+
 
 if __name__ == '__main__':
     unittest.main()

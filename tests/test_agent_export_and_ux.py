@@ -202,6 +202,9 @@ class TestKeysAndAgentExport(unittest.TestCase):
             self.assertIn('deepseek-colab:', patch_txt)
             self.assertIn('requiresReasoningContentOnAssistantMessages: true', patch_txt)
             self.assertIn('input: [text, image]', patch_txt)
+            self.assertIn('maxTokens: 65536', patch_txt)
+            self.assertIn('maxTokens: 131072', patch_txt)
+            self.assertNotIn('deepseek-v4.1-flash-1214', patch_txt)
             self.assertNotIn('agent-default-model', patch_txt)
 
             # Re-run with set_default=True is idempotent for deepseek-colab
@@ -250,6 +253,10 @@ class TestKeysAndAgentExport(unittest.TestCase):
                 oc_data = json.load(f)
             self.assertIn('existing', oc_data['provider'])
             self.assertIn('ds41', oc_data['provider'])
+            oc_models = oc_data['provider']['ds41']['models']
+            self.assertEqual(sorted(oc_models.keys()), ['ds41', 'ds41-max'])
+            self.assertEqual(oc_models['ds41']['limit']['output'], 65536)
+            self.assertEqual(oc_models['ds41-max']['limit']['output'], 131072)
 
             cont_cfg = os.path.join(td, 'continue.json')
             with open(cont_cfg, 'w', encoding='utf-8') as f:
