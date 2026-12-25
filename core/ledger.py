@@ -18,6 +18,20 @@ class BillingLedger:
         self.default_rate = float(default_rate_cu_per_hour)
         self._lock = threading.Lock()
         self._recent_requests = deque(maxlen=max_recent_requests)
+        self._version = 0
+        self._sessions_cache_key = None
+        self._sessions_cache = []
+        self._requests_cache_key = None
+        self._summary_cache_key = None
+        self._summary_cache = None
+
+    @staticmethod
+    def _file_stat(path):
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     def _append_jsonl(self, path, obj):
         os.makedirs(self.state_dir, exist_ok=True)
@@ -71,17 +85,39 @@ class BillingLedger:
             'avg_tok_per_s': round(float(avg_tok_per_s), 2) if avg_tok_per_s is not None else None,
         }
         self._append_jsonl(self.ledger_path, rec)
+        with self._lock:
+            self._version += 1
+            self._sessions_cache_key = None
+            self._summary_cache_key = None
         return rec
 
-    def record_request(self, key_id, model, path, duration_s, status_code, tokens=None, tok_per_s=None, ttft_ms=None):
+    def record_request(
+        self,
+        key_id,
+        model,
+        path,
+        duration_s,
+        status_code,
+        tokens=None,
+        tok_per_s=None,
+        ttft_ms=None,
+        queue_ms=None,
+        outcome='ok',
+        cancel_reason='',
+        request_id='',
+    ):
         rec = {
             'ts': time.time(),
             'at': time_utils.format_beijing(),
+            'request_id': str(request_id or ''),
             'key_id': key_id or 'local',
             'model': model or '',
             'path': path or '',
             'duration_s': round(float(duration_s or 0.0), 2),
             'status': int(status_code or 0),
+            'outcome': str(outcome or ('ok' if 200 <= int(status_code or 0) < 400 else 'error')),
+            'cancel_reason': str(cancel_reason or ''),
+            'queue_ms': round(float(queue_ms), 1) if queue_ms is not None else None,
             'tokens': int(tokens) if tokens is not None else None,
             'tok_per_s': round(float(tok_per_s), 2) if tok_per_s is not None else None,
             'ttft_ms': round(float(ttft_ms), 1) if ttft_ms is not None else None,
@@ -94,13 +130,20 @@ class BillingLedger:
         except OSError:
             pass
         self._append_jsonl(self.requests_path, rec)
+        with self._lock:
+            self._version += 1
+            self._requests_cache_key = self._file_stat(self.requests_path)
+            self._summary_cache_key = None
         return rec
 
     def list_sessions(self, limit=100):
-        if not os.path.exists(self.ledger_path):
+        fstat = self._file_stat(self.ledger_path)
+        if fstat is None:
             return []
-        items = []
         with self._lock:
+            if self._sessions_cache_key == fstat:
+                return list(self._sessions_cache[:limit])
+            items = []
             try:
                 with open(self.ledger_path, 'r', encoding='utf-8') as f:
                     for line in f:
@@ -119,39 +162,61 @@ class BillingLedger:
                             continue
             except OSError:
                 return []
-        items.reverse()
-        return items[:limit]
+            items.reverse()
+            self._sessions_cache = items
+            self._sessions_cache_key = fstat
+            return list(items[:limit])
 
     def recent_requests(self, limit=50):
+        fstat = self._file_stat(self.requests_path)
         with self._lock:
-            if self._recent_requests:
+            if self._recent_requests and (fstat is None or self._requests_cache_key == fstat):
                 return [
                     dict(r, at=time_utils.normalize_beijing_text(r.get('at', '')))
                     for r in list(reversed(list(self._recent_requests)))[:limit]
                 ]
-        if not os.path.exists(self.requests_path):
-            return []
-        items = []
-        try:
-            with open(self.requests_path, 'r', encoding='utf-8') as f:
-                for line in f:
+            if fstat is None:
+                self._recent_requests.clear()
+                self._requests_cache_key = None
+                return []
+            if self._requests_cache_key == fstat:
+                return []
+            # Cold-start or external change: tail only maxlen lines once into RAM deque
+            loaded = []
+            try:
+                with open(self.requests_path, 'r', encoding='utf-8') as f:
+                    tail_lines = deque(f, maxlen=self._recent_requests.maxlen)
+                for line in tail_lines:
                     try:
                         obj = json.loads(line)
                         if isinstance(obj, dict):
                             if obj.get('at'):
                                 obj['at'] = time_utils.normalize_beijing_text(obj['at'])
-                            items.append(obj)
+                            loaded.append(obj)
                     except ValueError:
                         continue
-        except OSError:
-            return []
-        items.reverse()
-        return items[:limit]
+            except OSError:
+                return []
+            self._recent_requests.clear()
+            self._recent_requests.extend(loaded)
+            self._requests_cache_key = fstat
+            return [dict(r) for r in list(reversed(loaded))[:limit]]
 
     def summary(self, current_balance=None):
-        sessions = self.list_sessions(limit=5000)
         today_prefix = time_utils.format_beijing(fmt='%Y-%m-%d')
-        month_prefix = time_utils.format_beijing(fmt='%Y-%m')
+        bal_key = round(float(current_balance), 2) if current_balance is not None else None
+        cache_key = (
+            self._version,
+            self._file_stat(self.ledger_path),
+            self._file_stat(self.requests_path),
+            today_prefix,
+            bal_key,
+        )
+        with self._lock:
+            if self._summary_cache_key == cache_key and self._summary_cache is not None:
+                return dict(self._summary_cache)
+        sessions = self.list_sessions(limit=5000)
+        month_prefix = today_prefix[:7]
         total_est = sum(float(s.get('estimated_cu') or 0.0) for s in sessions)
         total_delta = sum(float(s.get('balance_delta_cu') or 0.0) for s in sessions if s.get('balance_delta_cu') is not None)
         today_est = sum(float(s.get('estimated_cu') or 0.0) for s in sessions if str(s.get('stopped_at', '')).startswith(today_prefix))
@@ -160,15 +225,25 @@ class BillingLedger:
         reqs = self.recent_requests(limit=200)
         tps_vals = [float(r['tok_per_s']) for r in reqs if r.get('tok_per_s')]
         ttft_vals = [float(r['ttft_ms']) for r in reqs if r.get('ttft_ms')]
-        return {
+        q_vals = [float(r['queue_ms']) for r in reqs if r.get('queue_ms') is not None]
+        failed_cnt = sum(1 for r in reqs if r.get('outcome') not in (None, '', 'ok') or int(r.get('status') or 200) >= 400)
+        cancelled_cnt = sum(1 for r in reqs if r.get('outcome') == 'client_cancelled')
+        out = {
             'sessions_count': len(sessions),
             'total_ran_hours': round(total_ran_s / 3600.0, 2),
             'total_estimated_cu': round(total_est, 3),
             'total_balance_delta_cu': round(total_delta, 3),
             'today_estimated_cu': round(today_est, 3),
             'month_estimated_cu': round(month_est, 3),
-            'current_balance': round(float(current_balance), 2) if current_balance is not None else None,
+            'current_balance': bal_key,
             'avg_tok_per_s': round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else None,
             'avg_ttft_ms': round(sum(ttft_vals) / len(ttft_vals), 0) if ttft_vals else None,
+            'avg_queue_ms': round(sum(q_vals) / len(q_vals), 1) if q_vals else None,
+            'failed_requests_count': failed_cnt,
+            'cancelled_requests_count': cancelled_cnt,
             'last_stop_reason': sessions[0].get('reason') if sessions else None,
         }
+        with self._lock:
+            self._summary_cache_key = cache_key
+            self._summary_cache = dict(out)
+        return out

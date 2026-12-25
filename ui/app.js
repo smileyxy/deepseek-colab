@@ -48,9 +48,27 @@
   var colabPendingFlowId = '';
   var colabPendingAuthUrl = '';
   var colabInstallPollTimer = null;
+  var lastBootSig = '';
+  var lastSchTableSig = '';
+  var lastMemWasLive = null;
+  var desktopBootToken = '';
+  var initSessionPromise = null;
 
-  document.addEventListener('keydown', function (ev) { if (ev.key === 'Tab') lastInputWasKeyboard = true; }, true);
-  document.addEventListener('pointerdown', function () { lastInputWasKeyboard = false; }, true);
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Tab' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+      lastInputWasKeyboard = true;
+      document.body.classList.add('kbd-nav');
+    }
+  }, true);
+  document.addEventListener('pointerdown', function () {
+    lastInputWasKeyboard = false;
+    document.body.classList.remove('kbd-nav');
+  }, true);
+  document.addEventListener('focusin', function (ev) {
+    if (!lastInputWasKeyboard && ev.target && ev.target.classList && ev.target.classList.contains('nav-btn')) {
+      try { ev.target.blur(); } catch (_) {}
+    }
+  }, true);
 
   function $(id) { return document.getElementById(id); }
 
@@ -79,12 +97,35 @@
   async function api(path, opts) {
     opts = opts || {};
     var headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-    if (csrfToken && opts.method && opts.method !== 'GET') {
+    var isMut = Boolean(opts.method && opts.method !== 'GET');
+    if (csrfToken && isMut) {
       headers['X-CSRF-Token'] = csrfToken;
     }
     var resp = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers }));
     var data = {};
     try { data = await resp.json(); } catch (_) { data = {}; }
+    if (resp.status === 401 && isMut && !opts._retriedAuth && path !== '/api/admin/login' && path !== '/api/admin/desktop-unlock') {
+      try {
+        var sResp = await fetch('/api/admin/session', { credentials: 'same-origin' });
+        var sData = await sResp.json().catch(function () { return {}; });
+        if (sResp.ok && sData.authenticated && sData.csrf_token) {
+          csrfToken = sData.csrf_token;
+          return api(path, Object.assign({}, opts, { _retriedAuth: true }));
+        }
+        if (desktopBootToken) {
+          var dResp = await fetch('/api/admin/desktop-unlock', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: desktopBootToken })
+          });
+          var dData = await dResp.json().catch(function () { return {}; });
+          if (dResp.ok && dData.ok && dData.csrf_token) {
+            csrfToken = dData.csrf_token;
+            return api(path, Object.assign({}, opts, { _retriedAuth: true }));
+          }
+        }
+      } catch (_) {}
+    }
     if (!resp.ok) {
       var msg = (data.error && data.error.message) || ('HTTP ' + resp.status);
       var err = new Error(msg);
@@ -190,8 +231,13 @@
     var allocated = !!gpu.allocated;
     var queueing = (gState === 'starting' && !allocated);
     var dot = $('status-dot');
-    dot.className = 'dot' + (ready ? ' ready' : (gState === 'starting' ? ' starting' : (gState === 'stopping' ? ' stopping' : '')));
-    $('status-text').textContent = ready ? 'G4 运行中' : (queueing ? '排队抢卡中' : (gState === 'starting' ? 'G4 启动中' : (gState === 'stopping' ? '正在释放' : '已释放')));
+    var inf = st.inference || {};
+    var tunState = String(inf.tunnel_state || gpu.tunnel_state || (ready ? 'ok' : 'off'));
+    var tunnelDegraded = ready && (tunState === 'reconnecting' || tunState === 'session_unknown' || gState.indexOf('reconnecting') >= 0);
+    dot.className = 'dot' + (tunnelDegraded ? ' stopping' : (ready ? ' ready' : (gState === 'starting' ? ' starting' : (gState === 'stopping' ? ' stopping' : ''))));
+    $('status-text').textContent = tunnelDegraded
+      ? (tunState === 'session_unknown' ? '状态未知(保机)' : '隧道重连中')
+      : (ready ? 'G4 运行中' : (queueing ? '排队抢卡中' : (gState === 'starting' ? 'G4 启动中' : (gState === 'stopping' ? '正在释放' : '已释放'))));
     var pBtn = $('btn-power');
     if (gState === 'off') {
       pBtn.textContent = '申请 G4'; pBtn.className = 'btn btn-primary'; pBtn.disabled = false;
@@ -213,14 +259,39 @@
     $('wd-vm-txt').textContent = ready ? '已武装' : (gState === 'starting' ? '待武装' : '待武装');
 
     var bal = st.balance;
+    var cuRate = (gpu.cu_rate != null && Number(gpu.cu_rate) > 0) ? Number(gpu.cu_rate) : 8.9;
+    var rateLive = !!gpu.cu_rate_live;
     $('kpi-bal').innerHTML = (bal != null ? Number(bal).toFixed(2) : '--') + ' <span class="kpi-unit">CU</span>';
-    $('kpi-bal-sub').textContent = bal != null ? ('约剩余 ' + (bal / 8.9).toFixed(1) + ' 小时 G4') : '开机时自动读取余额';
+    var balSub = bal != null
+      ? ('约剩 ' + (bal / cuRate).toFixed(1) + 'h G4' + (rateLive ? (' · 实测 ' + cuRate.toFixed(1) + ' CU/h') : ''))
+      : '开机时自动读取余额';
+    $('kpi-bal-sub').textContent = balSub;
+    $('kpi-bal-sub').title = balSub;
     $('kpi-cu').innerHTML = (gpu.cu != null ? Number(gpu.cu).toFixed(2) : '0.00') + ' <span class="kpi-unit">CU</span>';
+    var rateTag = gpu.cu_source === 'balance_delta'
+      ? (cuRate.toFixed(2) + ' CU/h · 余额实扣')
+      : (rateLive ? (cuRate.toFixed(2) + ' CU/h · 官方实测') : (cuRate.toFixed(1) + ' CU/h · 参考估算'));
     $('kpi-ran').textContent = gpu.ran != null
-      ? ('已运行 ' + mmss(gpu.ran) + ' · 8.9 CU/h')
-      : (queueing ? ('排队中 ' + mmss(gpu.queue_s || 0) + ' · 尚未计费') : '未运行 · 8.9 CU/h');
-    $('kpi-reqs').innerHTML = String(gpu.served || 0) + ' <span class="kpi-unit">请求</span>';
-    $('kpi-bans').textContent = '活跃封禁 ' + ((st.security && st.security.active_bans_count) || 0) + ' IP';
+      ? ('已运行 ' + mmss(gpu.ran) + ' · ' + rateTag)
+      : (queueing ? ('排队中 ' + mmss(gpu.queue_s || 0) + ' · 尚未计费') : '未运行 · 开机后按官方实时费率对齐');
+    var qAct = Number(inf.active || 0);
+    var qMax = Number(inf.max_concurrency || 2);
+    var qWait = Number(inf.queued || 0);
+    var qCap = Number(inf.max_queue || 20);
+    var qErr = Number(inf.total_failed || 0) + Number(inf.total_cancelled || 0) + Number(inf.total_queue_timeout || 0) + Number(inf.total_rejected_full || 0);
+    var banCnt = (st.security && st.security.active_bans_count) || 0;
+    if (ready || qAct > 0 || qWait > 0) {
+      $('kpi-reqs').innerHTML = qAct + '/' + qMax + ' <span class="kpi-unit">槽位</span>' + (qWait > 0 ? (' · ' + qWait + ' <span class="kpi-unit">排队</span>') : '');
+      var subTxt = '累计 ' + (gpu.served || 0) + ' 请求' + (qErr > 0 ? (' · 异常/取消 ' + qErr) : '') + ' · 封禁 ' + banCnt + ' IP';
+      $('kpi-bans').textContent = subTxt;
+      $('kpi-bans').title = subTxt;
+    } else {
+      $('kpi-reqs').innerHTML = String(gpu.served || 0) + ' <span class="kpi-unit">请求</span>';
+      var idleSub = '活跃封禁 ' + banCnt + ' IP' + (qErr > 0 ? (' · 异常/取消 ' + qErr) : '');
+      $('kpi-bans').textContent = idleSub;
+      $('kpi-bans').title = idleSub;
+    }
+    renderInferenceState(st);
 
     if (!idleEnabled) {
       $('idle-timer').textContent = '已关闭';
@@ -231,8 +302,10 @@
     } else {
       $('idle-timer').textContent = '--:-- / ' + mmss(((st.settings && st.settings.idle_min) || 10) * 60);
     }
+    var isDesktop = Boolean(st.desktop_mode || st.desktop_embedded);
+    document.body.classList.toggle('desktop-mode', isDesktop);
     var sessFoot = $('rack-session-foot');
-    if (sessFoot) sessFoot.hidden = Boolean(st.desktop_mode || st.desktop_embedded);
+    if (sessFoot) sessFoot.hidden = isDesktop;
     var retSel = $('sel-log-retention');
     if (retSel && st.settings && st.settings.log_retention_days != null && document.activeElement !== retSel) {
       retSel.value = String(st.settings.log_retention_days);
@@ -260,11 +333,13 @@
         rb[j].style.width = rSegs[j] ? (rSegs[j].gib / rTot * 100).toFixed(1) + '%' : '0%';
       }
     }
-    if (!vSegs.length || !rSegs.length) {
+    var memIsLive = (vSegs.length > 0 && rSegs.length > 0);
+    if (!memIsLive && lastMemWasLive !== false) {
       updateDraftPreview();
     }
+    lastMemWasLive = memIsLive;
 
-    // Boot steps
+    // Boot steps (diff-guarded so idle ticks never thrash DOM)
     var doneKeys = {};
     (gpu.steps || []).forEach(function (it) { doneKeys[it.key] = true; });
     $('boot-summary').textContent = gpu.stage || (ready ? '全部就绪，死人开关已武装' : '等待启动');
@@ -274,10 +349,14 @@
     } else {
       errEl.hidden = true;
     }
-    $('boot-steps').innerHTML = BOOT_LABELS.map(function (pair, idx) {
-      var done = !!doneKeys[pair[0]] || ready;
-      return '<div class="step-item ' + (done ? 'done' : '') + '"><div class="step-left"><span class="step-badge">' + (done ? '✓' : String(idx + 1)) + '</span><span>' + esc(pair[1]) + '</span></div><span class="muted mono">' + (done ? '完成' : '待机') + '</span></div>';
-    }).join('');
+    var bootSig = (ready ? '1:' : '0:') + BOOT_LABELS.map(function (p) { return doneKeys[p[0]] ? '1' : '0'; }).join('');
+    if (bootSig !== lastBootSig) {
+      lastBootSig = bootSig;
+      $('boot-steps').innerHTML = BOOT_LABELS.map(function (pair, idx) {
+        var done = !!doneKeys[pair[0]] || ready;
+        return '<div class="step-item ' + (done ? 'done' : '') + '"><div class="step-left"><span class="step-badge">' + (done ? '✓' : String(idx + 1)) + '</span><span>' + esc(pair[1]) + '</span></div><span class="muted mono">' + (done ? '完成' : '待机') + '</span></div>';
+      }).join('');
+    }
 
     // Endpoint & Tunnel
     var ep = st.endpoint || {};
@@ -421,12 +500,34 @@
     }).join('');
   }
 
+  var SCH_CADENCE_HINTS = {
+    gentle: {
+      short: '防风控推荐：约 1–2 分钟重试一次，连续无卡自动放缓至 3–4 分钟，不重复开卡',
+      detail: '温和防风控（Public API 异步 LRO）：前 2 次间隔 35–55s，常规 90–150s；连续无卡自动放缓至 180–240s；遇限流至少等 90s 且遵守 Retry-After，全程复用同一请求 ID 不重复开卡'
+    },
+    balanced: {
+      short: '日常均衡：约 20–35 秒重试一次，连续无卡渐缓至 1 分钟，不重复开卡',
+      detail: '日常均衡（Public API 异步 LRO）：基础间隔 20–35s；连续无卡渐缓至 60–90s；遇限流至少等 60s 且遵守 Retry-After，全程复用同一请求 ID 不重复开卡'
+    },
+    fast: {
+      short: '高峰冲刺：约 10 秒重试一次，遇限流自动退让，不重复开卡',
+      detail: '高峰冲刺（Public API 异步 LRO）：基础间隔 8–15s；连续无卡渐缓至 30–45s；遇限流至少等 60s 且遵守 Retry-After，全程复用同一请求 ID 不重复开卡'
+    }
+  };
+
   function syncSchPolicyUI() {
     $('sw-sch-master').setAttribute('aria-checked', String(!!schPolicyDraft.enabled));
     $('sw-sch-skip-today').setAttribute('aria-checked', String(!!schPolicyDraft.skip_remaining_today));
     $('sw-sch-wake').setAttribute('aria-checked', String(!!schPolicyDraft.prevent_system_sleep));
     $('sw-sch-tunnel').setAttribute('aria-checked', String(!!schPolicyDraft.auto_start_tunnel));
-    setActiveSeg('data-sch-backoff', schPolicyDraft.backoff_profile || 'gentle');
+    var bp = schPolicyDraft.backoff_profile || 'gentle';
+    setActiveSeg('data-sch-backoff', bp);
+    var hintEl = $('sch-cadence-hint');
+    if (hintEl) {
+      var meta = SCH_CADENCE_HINTS[bp] || SCH_CADENCE_HINTS.gentle;
+      hintEl.textContent = meta.short;
+      hintEl.title = meta.detail;
+    }
     var wInp = $('inp-sch-warmup');
     if (wInp && document.activeElement !== wInp) wInp.value = String(schPolicyDraft.warmup_hold_min || 30);
   }
@@ -477,115 +578,125 @@
       countEl.textContent = slots.length + ' 个时段' + (slots.length > 3 ? ' · 滚动查看' : '');
     }
 
-    var tb = $('sch-tbody');
-    if (!slots.length) {
-      tb.innerHTML = '<tr><td colspan="7" class="muted">暂无定时时段，请在上方添加</td></tr>';
-    } else {
-      tb.innerHTML = slots.map(function (s) {
-        var rep = REPEAT_LABELS[s.repeat] || s.repeat;
-        if (s.repeat === 'custom' && s.days && s.days.length) {
-          rep = '周' + s.days.map(function (d) { return DAY_SHORT[d] || d; }).join('/');
-        }
-        var cs = s.computed_status || '等待时段';
-        var chipCls = cs.indexOf('正在') >= 0 ? 'warn'
-          : (cs.indexOf('已抢到') >= 0 ? 'ok'
-          : ((cs.indexOf('中止') >= 0 || cs.indexOf('取消') >= 0) ? 'danger'
-          : ((cs.indexOf('续') >= 0 || cs.indexOf('待触发') >= 0 || cs.indexOf('避让') >= 0) ? 'accent' : '')));
-        var retryBtn = s.can_retry_now
-          ? '<button type="button" class="btn btn-xs btn-primary" data-sch-retry="' + esc(s.id) + '" data-label="' + esc(s.label) + '">立即重抢</button>'
-          : '';
-        return '<tr><td><strong class="sch-slot-name" title="' + esc(s.label) + '">' + esc(s.label) + '</strong></td>' +
-          '<td class="mono">' + esc(s.start_time + ' – ' + s.end_time) + '</td>' +
-          '<td>' + esc(rep) + '</td>' +
-          '<td>' + (s.stop_at_end ? '自动退租' : '保留预热') + '</td>' +
-          '<td><span class="chip ' + chipCls + '">' + esc(cs) + '</span></td>' +
-          '<td><button type="button" class="switch" role="switch" aria-checked="' + (s.enabled ? 'true' : 'false') + '" aria-label="切换时段 ' + esc(s.label) + '" data-sch-tog="' + esc(s.id) + '"></button></td>' +
-          '<td><div class="row-actions">' +
-            retryBtn +
-            '<button type="button" class="btn btn-xs" data-sch-edit="' + esc(s.id) + '">编辑</button>' +
-            '<button type="button" class="btn btn-xs btn-danger" data-sch-del="' + esc(s.id) + '" data-label="' + esc(s.label) + '">删除</button>' +
-          '</div></td></tr>';
-      }).join('');
-
-      document.querySelectorAll('[data-sch-retry]').forEach(function (el) {
-        el.addEventListener('click', async function () {
-          var sid = el.getAttribute('data-sch-retry');
-          var lbl = el.getAttribute('data-label') || '定时抢卡';
-          var oldTxt = el.textContent;
-          el.disabled = true; el.textContent = '启动中…';
-          try {
-            var res = await api('/api/admin/schedules/slot/' + encodeURIComponent(sid) + '/retry', { method: 'POST', body: '{}' });
-            if (res && res.schedule) renderScheduleState(res.schedule);
-            showToast('已恢复「' + lbl + '」继续排队抢 G4');
-            syncStateNow(false);
-          } catch (err) {
-            el.disabled = false; el.textContent = oldTxt;
-            showToast('重抢失败：' + err.message);
-          }
-        });
-      });
-
-      document.querySelectorAll('[data-sch-tog]').forEach(function (el) {
-        el.addEventListener('click', async function () {
-          var sid = el.getAttribute('data-sch-tog');
-          var found = (lastScheduleState.slots || []).find(function (it) { return it.id === sid; });
-          if (!found) return;
-          el.disabled = true;
-          try {
-            var res = await api('/api/admin/schedules/slot', {
-              method: 'POST',
-              body: JSON.stringify(Object.assign({}, found, { enabled: !found.enabled }))
-            });
-            renderScheduleState(res.schedule);
-            showToast(found.enabled ? '已停用该时段' : '已启用该时段');
-          } catch (err) {
-            showToast('操作失败：' + err.message);
-          } finally {
-            el.disabled = false;
-          }
-        });
-      });
-      document.querySelectorAll('[data-sch-edit]').forEach(function (el) {
-        el.addEventListener('click', function () {
-          var sid = el.getAttribute('data-sch-edit');
-          var found = (lastScheduleState.slots || []).find(function (it) { return it.id === sid; });
-          if (!found) return;
-          editingSlotId = sid;
-          $('sch-form-title').textContent = '编辑抢卡时段：' + found.label;
-          $('btn-sch-add').textContent = '保存修改';
-          $('btn-sch-cancel-edit').hidden = false;
-          $('sch-label').value = found.label || '';
-          $('sch-start').value = found.start_time || '08:30';
-          $('sch-end').value = found.end_time || '10:00';
-          $('sch-repeat').value = found.repeat || 'daily';
-          $('sch-stop-end').checked = !!found.stop_at_end;
-          $('sch-days-wrap').hidden = found.repeat !== 'custom';
-          syncSchCustomDaysLayout();
-          var dSet = {};
-          (found.days || []).forEach(function (d) { dSet[String(d)] = true; });
-          document.querySelectorAll('[data-sch-day]').forEach(function (db) {
-            db.classList.toggle('active', !!dSet[db.getAttribute('data-sch-day')]);
-          });
-        });
-      });
-      document.querySelectorAll('[data-sch-del]').forEach(function (el) {
-        el.addEventListener('click', function () {
-          var sid = el.getAttribute('data-sch-del');
-          var lbl = el.getAttribute('data-label') || sid;
-          openConfirmDialog('删除定时时段「' + lbl + '」', '删除后该时段将不再自动抢卡，确定继续？', '确认删除', async function (okBtn) {
-            okBtn.disabled = true; okBtn.textContent = '删除中…';
-            try {
-              var res = await api('/api/admin/schedules/slot/' + encodeURIComponent(sid), { method: 'DELETE' });
-              $('confirm-modal').hidden = true;
-              renderScheduleState(res.schedule);
-              showToast('已删除时段：' + lbl);
-            } catch (err) {
-              okBtn.disabled = false; okBtn.textContent = '确认删除';
-              showToast('删除失败：' + err.message);
+    var schPanel = $('tab-schedule');
+    var schVisible = !!(schPanel && schPanel.classList.contains('active'));
+    if (schVisible) {
+      var schSig = JSON.stringify(slots.map(function (s) {
+        return [s.id, s.label, s.start_time, s.end_time, s.repeat, s.days, !!s.stop_at_end, !!s.enabled, s.computed_status || '', !!s.can_retry_now];
+      }));
+      if (schSig !== lastSchTableSig) {
+        lastSchTableSig = schSig;
+        var tb = $('sch-tbody');
+        if (!slots.length) {
+          tb.innerHTML = '<tr><td colspan="7" class="muted">暂无定时时段，请在上方添加</td></tr>';
+        } else {
+          tb.innerHTML = slots.map(function (s) {
+            var rep = REPEAT_LABELS[s.repeat] || s.repeat;
+            if (s.repeat === 'custom' && s.days && s.days.length) {
+              rep = '周' + s.days.map(function (d) { return DAY_SHORT[d] || d; }).join('/');
             }
+            var cs = s.computed_status || '等待时段';
+            var chipCls = cs.indexOf('正在') >= 0 ? 'warn'
+              : (cs.indexOf('已抢到') >= 0 ? 'ok'
+              : ((cs.indexOf('中止') >= 0 || cs.indexOf('取消') >= 0) ? 'danger'
+              : ((cs.indexOf('续') >= 0 || cs.indexOf('待触发') >= 0 || cs.indexOf('避让') >= 0) ? 'accent' : '')));
+            var retryBtn = s.can_retry_now
+              ? '<button type="button" class="btn btn-xs btn-primary" data-sch-retry="' + esc(s.id) + '" data-label="' + esc(s.label) + '">立即重抢</button>'
+              : '';
+            return '<tr><td><strong class="sch-slot-name" title="' + esc(s.label) + '">' + esc(s.label) + '</strong></td>' +
+              '<td class="mono">' + esc(s.start_time + ' – ' + s.end_time) + '</td>' +
+              '<td>' + esc(rep) + '</td>' +
+              '<td>' + (s.stop_at_end ? '自动退租' : '保留预热') + '</td>' +
+              '<td><span class="chip ' + chipCls + '">' + esc(cs) + '</span></td>' +
+              '<td><button type="button" class="switch" role="switch" aria-checked="' + (s.enabled ? 'true' : 'false') + '" aria-label="切换时段 ' + esc(s.label) + '" data-sch-tog="' + esc(s.id) + '"></button></td>' +
+              '<td><div class="row-actions">' +
+                retryBtn +
+                '<button type="button" class="btn btn-xs" data-sch-edit="' + esc(s.id) + '">编辑</button>' +
+                '<button type="button" class="btn btn-xs btn-danger" data-sch-del="' + esc(s.id) + '" data-label="' + esc(s.label) + '">删除</button>' +
+              '</div></td></tr>';
+          }).join('');
+
+          document.querySelectorAll('[data-sch-retry]').forEach(function (el) {
+            el.addEventListener('click', async function () {
+              var sid = el.getAttribute('data-sch-retry');
+              var lbl = el.getAttribute('data-label') || '定时抢卡';
+              var oldTxt = el.textContent;
+              el.disabled = true; el.textContent = '启动中…';
+              try {
+                var res = await api('/api/admin/schedules/slot/' + encodeURIComponent(sid) + '/retry', { method: 'POST', body: '{}' });
+                if (res && res.schedule) renderScheduleState(res.schedule);
+                showToast('已恢复「' + lbl + '」继续排队抢 G4');
+                syncStateNow(false);
+              } catch (err) {
+                el.disabled = false; el.textContent = oldTxt;
+                showToast('重抢失败：' + err.message);
+              }
+            });
           });
-        });
-      });
+
+          document.querySelectorAll('[data-sch-tog]').forEach(function (el) {
+            el.addEventListener('click', async function () {
+              var sid = el.getAttribute('data-sch-tog');
+              var found = (lastScheduleState.slots || []).find(function (it) { return it.id === sid; });
+              if (!found) return;
+              el.disabled = true;
+              try {
+                var res = await api('/api/admin/schedules/slot', {
+                  method: 'POST',
+                  body: JSON.stringify(Object.assign({}, found, { enabled: !found.enabled }))
+                });
+                renderScheduleState(res.schedule);
+                showToast(found.enabled ? '已停用该时段' : '已启用该时段');
+              } catch (err) {
+                showToast('操作失败：' + err.message);
+              } finally {
+                el.disabled = false;
+              }
+            });
+          });
+          document.querySelectorAll('[data-sch-edit]').forEach(function (el) {
+            el.addEventListener('click', function () {
+              var sid = el.getAttribute('data-sch-edit');
+              var found = (lastScheduleState.slots || []).find(function (it) { return it.id === sid; });
+              if (!found) return;
+              editingSlotId = sid;
+              $('sch-form-title').textContent = '编辑抢卡时段：' + found.label;
+              $('btn-sch-add').textContent = '保存修改';
+              $('btn-sch-cancel-edit').hidden = false;
+              $('sch-label').value = found.label || '';
+              $('sch-start').value = found.start_time || '08:30';
+              $('sch-end').value = found.end_time || '10:00';
+              $('sch-repeat').value = found.repeat || 'daily';
+              $('sch-stop-end').checked = !!found.stop_at_end;
+              $('sch-days-wrap').hidden = found.repeat !== 'custom';
+              syncSchCustomDaysLayout();
+              var dSet = {};
+              (found.days || []).forEach(function (d) { dSet[String(d)] = true; });
+              document.querySelectorAll('[data-sch-day]').forEach(function (db) {
+                db.classList.toggle('active', !!dSet[db.getAttribute('data-sch-day')]);
+              });
+            });
+          });
+          document.querySelectorAll('[data-sch-del]').forEach(function (el) {
+            el.addEventListener('click', function () {
+              var sid = el.getAttribute('data-sch-del');
+              var lbl = el.getAttribute('data-label') || sid;
+              openConfirmDialog('删除定时时段「' + lbl + '」', '删除后该时段将不再自动抢卡，确定继续？', '确认删除', async function (okBtn) {
+                okBtn.disabled = true; okBtn.textContent = '删除中…';
+                try {
+                  var res = await api('/api/admin/schedules/slot/' + encodeURIComponent(sid), { method: 'DELETE' });
+                  $('confirm-modal').hidden = true;
+                  renderScheduleState(res.schedule);
+                  showToast('已删除时段：' + lbl);
+                } catch (err) {
+                  okBtn.disabled = false; okBtn.textContent = '确认删除';
+                  showToast('删除失败：' + err.message);
+                }
+              });
+            });
+          });
+        }
+      }
     }
 
     var hist = sch.history || [];
@@ -696,6 +807,9 @@
     var bannerText = $('colab-auth-banner-text');
     var bannerBtn = $('btn-colab-banner-open');
     var chip = $('colab-card-chip');
+    var pubChip = $('colab-pubapi-chip');
+    var pubBtn = $('btn-colab-pubapi-init');
+    var pubSetupRow = $('colab-pubapi-setup-row');
     var accEl = $('colab-card-account');
     var balEl = $('colab-card-balance');
     var gpuEl = $('colab-card-gpus');
@@ -706,6 +820,9 @@
     if (!ca) {
       if (banner) banner.hidden = true;
       if (chip) { chip.textContent = '待重启启用'; chip.className = 'chip'; }
+      if (pubChip) { pubChip.textContent = 'Public API 待检测'; pubChip.className = 'chip'; }
+      if (pubBtn) pubBtn.hidden = true;
+      if (pubSetupRow) pubSetupRow.hidden = true;
       if (accEl) { accEl.textContent = '待重启启用'; accEl.title = ''; accEl.className = 'colab-meta-val muted'; }
       if (balEl) { balEl.textContent = '--'; balEl.title = ''; }
       if (gpuEl) { gpuEl.textContent = '--'; gpuEl.title = ''; }
@@ -718,22 +835,50 @@
     var state = String(ca.state || 'checking');
     var missing = state === 'missing_cli';
     var loggedIn = !!ca.logged_in;
+    var pub = ca.public_api || {};
+    var pubReady = !!pub.ready;
+    var needPubInit = loggedIn && !pubReady && state !== 'checking';
     var needAction = missing || state === 'logged_out' || state === 'expired';
 
     if (banner) {
-      banner.hidden = !needAction;
-      if (needAction && bannerText && bannerBtn) {
+      banner.hidden = !(needAction || needPubInit);
+      if ((needAction || needPubInit) && bannerText && bannerBtn) {
         if (missing) {
           bannerText.textContent = '未检测到 google-colab-cli，首次使用需先一键安装并登录 Google Colab 账号。';
           bannerBtn.textContent = '安装并登录 Colab';
+          bannerBtn.dataset.action = 'login';
         } else if (state === 'expired') {
           bannerText.textContent = ca.error || 'Google Colab CLI 授权已过期或被撤销，请重新登录以恢复抢卡。';
           bannerBtn.textContent = '重新登录 Colab';
-        } else {
+          bannerBtn.dataset.action = 'login';
+        } else if (needAction) {
           bannerText.textContent = 'Google Colab CLI 当前为登出状态，请登录后再申请或定时抢 G4 显卡。';
           bannerBtn.textContent = '立即登录 Colab';
+          bannerBtn.dataset.action = 'login';
+        } else {
+          bannerText.textContent = 'Colab Public API 尚未绑定免费 GCP 配额项目（已拦截 30s 易 503 的旧抢卡通道），无需信用卡，一键自动创建并启用。';
+          bannerBtn.textContent = '一键开通 Public API';
+          bannerBtn.dataset.action = 'init_pubapi';
         }
       }
+    }
+
+    if (pubChip) {
+      if (!loggedIn) {
+        pubChip.textContent = 'Public API 待登录'; pubChip.className = 'chip';
+      } else if (pubReady) {
+        pubChip.textContent = 'Public API 就绪'; pubChip.className = 'chip ok';
+      } else if (pub.configured) {
+        pubChip.textContent = 'Public API 异常'; pubChip.className = 'chip warn';
+      } else {
+        pubChip.textContent = 'Public API 未开通'; pubChip.className = 'chip warn';
+      }
+    }
+    if (pubBtn) {
+      pubBtn.hidden = !needPubInit;
+    }
+    if (pubSetupRow) {
+      pubSetupRow.hidden = !needPubInit;
     }
 
     if (chip) {
@@ -792,10 +937,15 @@
       gpuEl.title = gpuTxt;
     }
 
+    var cliLbl = $('colab-card-cli-label');
+    if (cliLbl) {
+      cliLbl.textContent = ca.cli_version ? ('Public API · CLI v' + ca.cli_version) : 'Public API / CLI';
+    }
     if (cliEl) {
-      var cliTxt = ca.colab_exe || (missing ? '未检测到' : '已就绪');
+      var cliTxt = (pub && pub.quota_project) ? pub.quota_project : (loggedIn ? '未开通 Public API' : (missing ? '未检测到 CLI' : '已就绪'));
       cliEl.textContent = cliTxt;
-      cliEl.title = ca.colab_exe || '';
+      cliEl.title = (ca.colab_exe ? ('CLI: ' + ca.colab_exe + '\n') : '') + (pub && pub.quota_project ? ('GCP 配额项目: ' + pub.quota_project) : (pub && pub.error ? pub.error : ''));
+      cliEl.className = 'colab-meta-val mono' + (pubReady ? '' : ' muted');
     }
     if (loginBtn) {
       loginBtn.textContent = missing ? '安装并登录 CLI' : (loggedIn ? '切换 / 重新授权' : '立即登录 Colab');
@@ -881,27 +1031,35 @@
     if (st.colab_auth === undefined) {
       refreshColabAuth(false);
     }
-    startEvents();
-    startStateWatchdog();
-    loadKeys();
-    loadSchedules();
-    loadLedger();
-    loadLogs();
+    if (!document.hidden) {
+      startEvents();
+      startStateWatchdog();
+    }
+    var activePanel = document.querySelector('.tab-panel.active');
+    var activeId = activePanel ? activePanel.id : 'tab-overview';
+    if (activeId === 'tab-keys') loadKeys();
+    if (activeId === 'tab-schedule') loadSchedules();
+    if (activeId === 'tab-ledger') loadLedger();
+    if (activeId === 'tab-logs') loadLogs();
   }
 
-  function stopLiveSync() {
-    isUnlocked = false;
-    stopColabInstallPoll();
+  function pauseLiveSync() {
     if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
     if (stateWatchdogTimer) { clearInterval(stateWatchdogTimer); stateWatchdogTimer = null; }
     if (evtSource) { try { evtSource.close(); } catch (_) {} evtSource = null; }
   }
 
+  function stopLiveSync() {
+    isUnlocked = false;
+    stopColabInstallPoll();
+    pauseLiveSync();
+  }
+
   function scheduleEventsReconnect(delayMs) {
-    if (!isUnlocked || sseReconnectTimer) return;
+    if (!isUnlocked || document.hidden || sseReconnectTimer) return;
     sseReconnectTimer = setTimeout(function () {
       sseReconnectTimer = null;
-      syncStateNow(true);
+      if (!document.hidden) syncStateNow(true);
     }, delayMs || 2000);
   }
 
@@ -911,7 +1069,7 @@
     try {
       var st = await api('/api/admin/state');
       renderState(st);
-      if (ensureSse && isUnlocked && (!evtSource || evtSource.readyState === 2)) {
+      if (ensureSse && isUnlocked && !document.hidden && (!evtSource || evtSource.readyState === 2)) {
         startEvents();
       }
     } catch (err) {
@@ -919,7 +1077,7 @@
         stopLiveSync();
         $('app-root').hidden = true;
         $('login-screen').hidden = false;
-      } else if (ensureSse && isUnlocked) {
+      } else if (ensureSse && isUnlocked && !document.hidden) {
         scheduleEventsReconnect(3000);
       }
     } finally {
@@ -930,15 +1088,16 @@
   function startStateWatchdog() {
     if (stateWatchdogTimer) { clearInterval(stateWatchdogTimer); stateWatchdogTimer = null; }
     stateWatchdogTimer = setInterval(function () {
-      if (!isUnlocked) return;
-      if (Date.now() - lastStateSyncAt > 6000 || !evtSource || evtSource.readyState === 2) {
+      if (!isUnlocked || document.hidden) return;
+      // SSE is change-driven; only kick fallback sync if EventSource closed or dead
+      if (!evtSource || evtSource.readyState === 2) {
         syncStateNow(true);
       }
-    }, 3000);
+    }, 5000);
   }
 
   function startEvents() {
-    if (!isUnlocked) return;
+    if (!isUnlocked || document.hidden) return;
     if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
     if (evtSource) { try { evtSource.close(); } catch (_) {} evtSource = null; }
     try {
@@ -1207,22 +1366,167 @@
     refreshAgentModal();
   }
 
+  function fmtMsShort(ms) {
+    if (ms == null || isNaN(Number(ms))) return '--';
+    var v = Number(ms);
+    if (v >= 10000) return (v / 1000).toFixed(1) + 's';
+    if (v >= 1000) return (v / 1000).toFixed(2) + 's';
+    return Math.round(v) + 'ms';
+  }
+
+  function renderInferenceState(st) {
+    var gpu = (st && st.gpu) || {};
+    var gState = String(gpu.state || 'off');
+    var ready = gState.indexOf('ready') === 0;
+    var inf = (st && st.inference) || {};
+    var tunState = String(inf.tunnel_state || gpu.tunnel_state || (ready ? 'ok' : 'off'));
+    var reconn = Number(inf.tunnel_reconnects || gpu.tunnel_reconnects || 0);
+    var act = Number(inf.active || 0);
+    var maxC = Number(inf.max_concurrency || 2);
+    var queued = Number(inf.queued || 0);
+    var maxQ = Number(inf.max_queue || 20);
+
+    var tunChip = $('infer-tunnel-chip');
+    if (tunChip) {
+      if (tunState === 'ok' && ready) {
+        tunChip.textContent = 'SSH 隧道：正常' + (reconn > 0 ? (' (重连 ' + reconn + ')') : '');
+        tunChip.className = 'chip ok';
+      } else if (tunState === 'reconnecting') {
+        tunChip.textContent = 'SSH 隧道：重连中（保留 G4）';
+        tunChip.className = 'chip warn';
+      } else if (tunState === 'session_unknown') {
+        tunChip.textContent = '云端状态未知（保护不误退租）';
+        tunChip.className = 'chip warn';
+      } else if (gState === 'starting') {
+        tunChip.textContent = 'SSH 隧道：等待开机';
+        tunChip.className = 'chip accent';
+      } else {
+        tunChip.textContent = 'SSH 隧道：未连接';
+        tunChip.className = 'chip';
+      }
+    }
+
+    var slotChip = $('infer-slot-chip');
+    if (slotChip) {
+      slotChip.textContent = '槽位 ' + act + '/' + maxC + ' · 队列 ' + queued + '/' + maxQ;
+      slotChip.className = 'chip mono ' + (queued >= maxQ ? 'danger' : (queued > 0 ? 'warn' : (act > 0 ? 'accent' : '')));
+    }
+
+    var slotsEl = $('infer-slots-val');
+    var vm = inf.vm_metrics || null;
+    if (slotsEl) {
+      var vmSlots = vm && vm.slots;
+      var slotTxt = act + '/' + maxC + ' 活跃 · ' + queued + '/' + maxQ + ' 排队';
+      if (vmSlots && vmSlots.total != null) {
+        slotTxt += ' (VM ' + (vmSlots.busy || 0) + '/' + vmSlots.total + ')';
+      }
+      slotsEl.textContent = slotTxt;
+      slotsEl.title = slotTxt;
+    }
+
+    var perfEl = $('infer-perf-val');
+    if (perfEl) {
+      var qTxt = fmtMsShort(inf.avg_queue_ms);
+      var tTxt = fmtMsShort(inf.avg_ttft_ms);
+      var sTxt = (inf.avg_tok_per_s != null && Number(inf.avg_tok_per_s) > 0) ? (Number(inf.avg_tok_per_s).toFixed(1) + ' tok/s') : '--';
+      var pLine = qTxt + ' / ' + tTxt + ' / ' + sTxt;
+      perfEl.textContent = pLine;
+      perfEl.title = '近期均值：排队 ' + qTxt + ' · 首字 TTFT ' + tTxt + ' · 生成速度 ' + sTxt;
+    }
+
+    var gpuEl = $('infer-gpu-val');
+    if (gpuEl) {
+      var g = vm && vm.gpu;
+      if (ready && g && g.mem_total_mib) {
+        var gTxt = (g.util_pct != null ? (Math.round(g.util_pct) + '% · ') : '') +
+          (Number(g.mem_used_mib || 0) / 1024).toFixed(1) + '/' + (Number(g.mem_total_mib) / 1024).toFixed(1) + ' GiB' +
+          (g.temp_c != null ? (' · ' + Math.round(g.temp_c) + '°C') : '');
+        gpuEl.textContent = gTxt;
+        gpuEl.title = gTxt;
+        gpuEl.className = 'infer-val mono';
+      } else {
+        gpuEl.textContent = ready ? '本地统计（需新开机 VM 遥测）' : '待机';
+        gpuEl.title = gpuEl.textContent;
+        gpuEl.className = 'infer-val mono muted';
+      }
+    }
+
+    var cpuEl = $('infer-cpu-val');
+    if (cpuEl) {
+      var c = vm && vm.cpu;
+      if (ready && c && c.mem_total_gib) {
+        var cTxt = (c.util_pct != null ? (Number(c.util_pct).toFixed(0) + '% · ') : '') +
+          Number(c.mem_used_gib || 0).toFixed(1) + '/' + Number(c.mem_total_gib).toFixed(1) + ' GB';
+        cpuEl.textContent = cTxt;
+        cpuEl.title = cTxt;
+        cpuEl.className = 'infer-val mono';
+      } else {
+        cpuEl.textContent = ready ? '本地统计（需新开机 VM 遥测）' : '待机';
+        cpuEl.title = cpuEl.textContent;
+        cpuEl.className = 'infer-val mono muted';
+      }
+    }
+  }
+
+  var OUTCOME_META = {
+    ok: { label: '成功', cls: 'ok' },
+    client_cancelled: { label: '客户端取消', cls: 'warn' },
+    queue_full: { label: '队列已满', cls: 'danger' },
+    queue_timeout: { label: '排队超时', cls: 'danger' },
+    upstream_error: { label: '上游错误', cls: 'danger' },
+    tunnel_error: { label: '隧道中断', cls: 'danger' },
+    cold_start_failed: { label: '冷启失败', cls: 'danger' },
+    cold_start_denied: { label: '禁唤醒', cls: 'warn' }
+  };
+
   async function loadLedger() {
     try {
       var data = await api('/api/admin/ledger');
       var sum = data.summary || {};
-      $('ledger-totals').textContent = '累计 ' + (sum.sessions_count || 0) + ' 次 · 估算 ' + Number(sum.total_estimated_cu || 0).toFixed(2) + ' CU · 实扣 ' + Number(sum.total_balance_delta_cu || 0).toFixed(2) + ' CU';
+      var failCnt = Number(sum.failed_requests_count || 0) + Number(sum.cancelled_requests_count || 0);
+      $('ledger-totals').textContent = '累计 ' + (sum.sessions_count || 0) + ' 次 · 估算 ' + Number(sum.total_estimated_cu || 0).toFixed(2) + ' CU · 实扣 ' + Number(sum.total_balance_delta_cu || 0).toFixed(2) + ' CU' + (failCnt > 0 ? (' · 异常/取消 ' + failCnt) : '');
       var rows = data.sessions || [];
       if (!rows.length) {
         $('ledger-tbody').innerHTML = '<tr><td colspan="7" class="muted">暂无结算记录</td></tr>';
-        return;
+      } else {
+        $('ledger-tbody').innerHTML = rows.map(function (r) {
+          return '<tr><td class="mono">' + esc(fmtTime(r.stopped_at)) + '</td><td>' + esc(r.model_gen + ' · ' + r.engram_mode + (r.images ? ' · 看图' : '')) + '</td>' +
+            '<td class="mono">' + mmss(r.ran_s) + '</td><td class="mono">' + Number(r.estimated_cu || 0).toFixed(2) + '</td>' +
+            '<td class="mono">' + (r.balance_delta_cu != null ? Number(r.balance_delta_cu).toFixed(2) : '--') + '</td>' +
+            '<td class="mono">' + esc(r.requests_served || 0) + '</td><td><span class="chip">' + esc(r.reason || '--') + '</span></td></tr>';
+        }).join('');
       }
-      $('ledger-tbody').innerHTML = rows.map(function (r) {
-        return '<tr><td class="mono">' + esc(fmtTime(r.stopped_at)) + '</td><td>' + esc(r.model_gen + ' · ' + r.engram_mode + (r.images ? ' · 看图' : '')) + '</td>' +
-          '<td class="mono">' + mmss(r.ran_s) + '</td><td class="mono">' + Number(r.estimated_cu || 0).toFixed(2) + '</td>' +
-          '<td class="mono">' + (r.balance_delta_cu != null ? Number(r.balance_delta_cu).toFixed(2) : '--') + '</td>' +
-          '<td class="mono">' + esc(r.requests_served || 0) + '</td><td><span class="chip">' + esc(r.reason || '--') + '</span></td></tr>';
-      }).join('');
+
+      var reqs = data.requests || [];
+      var reqSum = $('ledger-req-summary');
+      if (reqSum) {
+        reqSum.textContent = '近 ' + reqs.length + ' 条' + (sum.avg_ttft_ms ? (' · 均值首字 ' + fmtMsShort(sum.avg_ttft_ms)) : '') + (sum.avg_tok_per_s ? (' · ' + Number(sum.avg_tok_per_s).toFixed(1) + ' tok/s') : '');
+      }
+      var reqTb = $('ledger-req-tbody');
+      if (reqTb) {
+        if (!reqs.length) {
+          reqTb.innerHTML = '<tr><td colspan="8" class="muted">暂无推理请求记录</td></tr>';
+        } else {
+          reqTb.innerHTML = reqs.map(function (q) {
+            var code = Number(q.status || 0);
+            var outKey = q.outcome || (code >= 200 && code < 400 ? 'ok' : (code === 499 ? 'client_cancelled' : 'upstream_error'));
+            var om = OUTCOME_META[outKey] || { label: outKey, cls: (code >= 200 && code < 400 ? 'ok' : 'danger') };
+            var durTxt = (q.duration_s != null ? (Number(q.duration_s).toFixed(1) + 's') : '--') +
+              (q.tok_per_s != null ? (' · ' + Number(q.tok_per_s).toFixed(1) + ' t/s') : '');
+            var rid = q.request_id ? String(q.request_id) : '--';
+            return '<tr>' +
+              '<td class="mono">' + esc(shortHistTime(q.at)) + '</td>' +
+              '<td class="mono muted" title="' + esc(rid) + '">' + esc(rid.length > 14 ? rid.slice(0, 14) : rid) + '</td>' +
+              '<td class="mono">' + esc(q.model || '--') + '</td>' +
+              '<td><span class="chip ' + om.cls + '">' + esc((code || '--') + ' ' + om.label) + '</span></td>' +
+              '<td class="mono">' + esc(fmtMsShort(q.queue_ms)) + '</td>' +
+              '<td class="mono">' + esc(fmtMsShort(q.ttft_ms)) + '</td>' +
+              '<td class="mono">' + esc(durTxt) + '</td>' +
+              '<td class="muted">' + esc(q.cancel_reason || '--') + '</td>' +
+              '</tr>';
+          }).join('');
+        }
+      }
     } catch (_) {}
   }
 
@@ -1243,6 +1547,7 @@
   }
 
   function unlockUI(token) {
+    var wasUnlocked = isUnlocked;
     if (token) csrfToken = token;
     isUnlocked = true;
     $('login-screen').hidden = true;
@@ -1255,7 +1560,9 @@
     };
     clearNavFocus();
     if (window.requestAnimationFrame) requestAnimationFrame(clearNavFocus);
-    loadInitialData();
+    if (!wasUnlocked) {
+      loadInitialData();
+    }
   }
 
   function setCloseModalBusy(mode) {
@@ -1270,13 +1577,45 @@
     });
   }
 
-  window.__DS_AUTO_UNLOCK__ = function (token) { unlockUI(token); };
-  window.__DS_SYNC_NOW__ = function () { if (isUnlocked) syncStateNow(true); };
+  window.__DS_AUTO_UNLOCK__ = function (token) {
+    if (!isUnlocked) unlockUI(token);
+  };
+  window.__DS_DESKTOP_UNLOCK__ = async function (bootToken) {
+    if (bootToken) desktopBootToken = String(bootToken);
+    if (initSessionPromise) {
+      try { await initSessionPromise; } catch (_) {}
+    }
+    if (isUnlocked || !desktopBootToken) return;
+    try {
+      var res = await api('/api/admin/desktop-unlock', {
+        method: 'POST',
+        body: JSON.stringify({ token: desktopBootToken })
+      });
+      if (res && res.ok) {
+        unlockUI(res.csrf_token || '');
+      }
+    } catch (_) {}
+  };
+  window.__DS_SYNC_NOW__ = function () {
+    if (isUnlocked && !document.hidden) {
+      startStateWatchdog();
+      syncStateNow(true);
+    }
+  };
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && isUnlocked) syncStateNow(true);
+    if (!isUnlocked) return;
+    if (document.hidden) {
+      pauseLiveSync();
+    } else {
+      startStateWatchdog();
+      syncStateNow(true);
+    }
   });
   window.addEventListener('focus', function () {
-    if (isUnlocked) syncStateNow(true);
+    if (isUnlocked && !document.hidden && (!evtSource || evtSource.readyState === 2)) {
+      startStateWatchdog();
+      syncStateNow(true);
+    }
   });
   window.__DS_SHOW_CLOSE_DIALOG__ = function (mode) {
     $('close-busy-box').hidden = true;
@@ -1334,7 +1673,7 @@
       $('tab-' + tab).classList.add('active');
       syncStateNow(true);
       if (tab === 'keys') { loadKeys(); refreshColabAuth(false); }
-      if (tab === 'schedule') loadSchedules();
+      if (tab === 'schedule') { if (lastScheduleState) renderScheduleState(lastScheduleState); loadSchedules(); }
       if (tab === 'ledger') loadLedger();
       if (tab === 'logs') loadLogs();
     });
@@ -1408,10 +1747,49 @@
     copyText(txt, '已复制 ' + rows.length + ' 条定时执行记录');
   });
 
+  async function runInitPublicApi(triggerBtn, existingProjectId) {
+    var btns = [$('btn-colab-pubapi-init'), $('btn-colab-pubapi-bind'), $('btn-colab-banner-open')].filter(Boolean);
+    var origMap = btns.map(function (b) { return [b, b.textContent, b.disabled]; });
+    btns.forEach(function (b) { b.disabled = true; });
+    if (triggerBtn) triggerBtn.textContent = '开通中（约 15 秒）…';
+    setColabFeedback('colab-card-feedback', true, '正在通过已授权账号自动准备免费 GCP 配额项目、启用 serviceusage 与 colaboratory API 并验通，请稍候…');
+    try {
+      var res = await api('/api/admin/colab/public-api/init', {
+        method: 'POST',
+        body: JSON.stringify({ existing_project_id: String(existingProjectId || '').trim() })
+      });
+      if (res && res.colab_auth) renderColabAuthState(res.colab_auth);
+      if ($('inp-colab-quota-project')) $('inp-colab-quota-project').value = '';
+      setColabFeedback('colab-card-feedback', true, (res && res.message) || 'Colab Public API 开通成功');
+      showToast('Colab Public API 已开通就绪');
+      syncStateNow(false);
+    } catch (err) {
+      setColabFeedback('colab-card-feedback', false, '开通失败：' + err.message);
+      showToast('开通 Public API 失败：' + err.message);
+    } finally {
+      origMap.forEach(function (it) { it[0].textContent = it[1]; it[0].disabled = it[2]; });
+      if (lastColabAuth) renderColabAuthState(lastColabAuth);
+    }
+  }
+
   // Google Colab CLI onboarding & OAuth2 modal events
   $('btn-colab-banner-open').addEventListener('click', function () {
+    if (this.dataset.action === 'init_pubapi') {
+      runInitPublicApi(this, '');
+      return;
+    }
     openColabAuthModal();
   });
+  if ($('btn-colab-pubapi-init')) {
+    $('btn-colab-pubapi-init').addEventListener('click', function () {
+      runInitPublicApi(this, $('inp-colab-quota-project') ? $('inp-colab-quota-project').value : '');
+    });
+  }
+  if ($('btn-colab-pubapi-bind')) {
+    $('btn-colab-pubapi-bind').addEventListener('click', function () {
+      runInitPublicApi(this, $('inp-colab-quota-project') ? $('inp-colab-quota-project').value : '');
+    });
+  }
   $('btn-colab-card-login').addEventListener('click', async function () {
     if (!lastColabAuth) {
       await refreshColabAuth(false);
@@ -1470,7 +1848,7 @@
     if (ev.target === this) closeColabAuthModal();
   });
   $('btn-colab-copy-install-cmd').addEventListener('click', function () {
-    copyText('uv tool install google-colab-cli==0.7.5', '已复制安装命令');
+    copyText('uv tool install "google-colab-cli>=0.8.1"', '已复制安装命令');
   });
   $('btn-colab-install').addEventListener('click', async function () {
     var btn = this;
@@ -1566,6 +1944,8 @@
     if (ev.key !== 'Escape') return;
     if ($('sch-history-modal') && !$('sch-history-modal').hidden) {
       $('sch-history-modal').hidden = true;
+    } else if ($('admin-key-modal') && !$('admin-key-modal').hidden) {
+      $('admin-key-modal').hidden = true;
     } else if ($('colab-auth-modal') && !$('colab-auth-modal').hidden) {
       closeColabAuthModal();
     } else if ($('agent-modal') && !$('agent-modal').hidden) {
@@ -1848,7 +2228,256 @@
     copyText($('agent-snip-body').textContent, '已复制当前配置片段');
   });
 
-  // Sandbox chat + image upload/paste
+  // Admin Key & Local Loopback Bypass Modal
+  var adminKeyState = { raw_key: '', masked: '', revealed: false, local_bypass: false, env_override: false };
+
+  function renderAdminKeyModal() {
+    var box = $('adm-key-val');
+    if (box) {
+      box.textContent = adminKeyState.revealed ? (adminKeyState.raw_key || '(不可读)') : (adminKeyState.masked || '****');
+      box.title = adminKeyState.revealed ? (adminKeyState.raw_key || '') : '点击右侧「显示」查看完整密钥';
+    }
+    var revBtn = $('btn-adm-reveal');
+    if (revBtn) revBtn.textContent = adminKeyState.revealed ? '隐藏' : '显示';
+    var sw = $('sw-adm-local-bypass');
+    if (sw) sw.setAttribute('aria-checked', String(!!adminKeyState.local_bypass));
+  }
+
+  async function openAdminKeyModal() {
+    $('admin-key-modal').hidden = false;
+    adminKeyState.revealed = false;
+    setAccelFeedback('admin-key-feedback', true, '');
+    try {
+      var info = await api('/api/admin/admin-key');
+      adminKeyState.raw_key = info.raw_key || '';
+      adminKeyState.masked = info.masked || '****';
+      adminKeyState.local_bypass = !!info.local_bypass;
+      adminKeyState.env_override = !!info.env_override;
+      if ($('adm-key-path') && info.file_path) $('adm-key-path').title = info.file_path;
+      renderAdminKeyModal();
+    } catch (err) {
+      setAccelFeedback('admin-key-feedback', false, '读取管理员密钥失败：' + err.message);
+    }
+  }
+
+  if ($('btn-open-admin-key')) $('btn-open-admin-key').addEventListener('click', openAdminKeyModal);
+  if ($('btn-admin-key-close')) $('btn-admin-key-close').addEventListener('click', function () { $('admin-key-modal').hidden = true; });
+  if ($('admin-key-modal')) {
+    $('admin-key-modal').addEventListener('click', function (ev) {
+      if (ev.target === this) $('admin-key-modal').hidden = true;
+    });
+  }
+  if ($('btn-adm-reveal')) {
+    $('btn-adm-reveal').addEventListener('click', function () {
+      adminKeyState.revealed = !adminKeyState.revealed;
+      renderAdminKeyModal();
+    });
+  }
+  if ($('btn-adm-copy')) {
+    $('btn-adm-copy').addEventListener('click', function () {
+      if (!adminKeyState.raw_key) { showToast('当前未读取到管理员密钥'); return; }
+      copyText(adminKeyState.raw_key, '已复制管理员密钥');
+    });
+  }
+  if ($('btn-adm-rotate')) {
+    $('btn-adm-rotate').addEventListener('click', function () {
+      openConfirmDialog(
+        '随机轮换管理员密钥',
+        '确定生成新的随机管理员密钥吗？旧密钥将立即失效并注销其他浏览器会话，当前窗口保持登录状态。',
+        '确认轮换',
+        async function (okBtn) {
+          okBtn.disabled = true; okBtn.textContent = '轮换中…';
+          try {
+            var res = await api('/api/admin/admin-key/update', { method: 'POST', body: JSON.stringify({ action: 'rotate' }) });
+            $('confirm-modal').hidden = true;
+            if (res.admin_key) {
+              adminKeyState.raw_key = res.admin_key.raw_key || '';
+              adminKeyState.masked = res.admin_key.masked || '****';
+              adminKeyState.revealed = true;
+              renderAdminKeyModal();
+            }
+            setAccelFeedback('admin-key-feedback', true, res.message || '已随机轮换管理员密钥');
+            showToast('管理员密钥已轮换');
+          } catch (err) {
+            okBtn.disabled = false; okBtn.textContent = '确认轮换';
+            showToast('轮换失败：' + err.message);
+          }
+        }
+      );
+    });
+  }
+  if ($('btn-adm-set')) {
+    $('btn-adm-set').addEventListener('click', function () {
+      var val = ($('inp-adm-custom') && $('inp-adm-custom').value || '').trim();
+      if (val.length < 12) {
+        setAccelFeedback('admin-key-feedback', false, '自定义管理员密钥长度至少需要 12 个字符');
+        return;
+      }
+      openConfirmDialog(
+        '保存自定义管理员密钥',
+        '确定使用自定义密码替换当前管理员密钥吗？旧密钥将立即失效并同步写入本机 0600 私有文件 state/admin_key。',
+        '确认修改',
+        async function (okBtn) {
+          okBtn.disabled = true; okBtn.textContent = '保存中…';
+          try {
+            var res = await api('/api/admin/admin-key/update', { method: 'POST', body: JSON.stringify({ action: 'set', new_key: val }) });
+            $('confirm-modal').hidden = true;
+            if ($('inp-adm-custom')) $('inp-adm-custom').value = '';
+            if (res.admin_key) {
+              adminKeyState.raw_key = res.admin_key.raw_key || '';
+              adminKeyState.masked = res.admin_key.masked || '****';
+              adminKeyState.revealed = false;
+              renderAdminKeyModal();
+            }
+            setAccelFeedback('admin-key-feedback', true, res.message || '管理员密钥已更新');
+            showToast('自定义管理员密钥已保存');
+          } catch (err) {
+            okBtn.disabled = false; okBtn.textContent = '确认修改';
+            setAccelFeedback('admin-key-feedback', false, '修改失败：' + err.message);
+          }
+        }
+      );
+    });
+  }
+  if ($('sw-adm-local-bypass')) {
+    $('sw-adm-local-bypass').addEventListener('click', async function () {
+      var nextVal = !adminKeyState.local_bypass;
+      try {
+        var res = await api('/api/admin/admin-key/update', { method: 'POST', body: JSON.stringify({ action: 'toggle_bypass', local_bypass: nextVal }) });
+        if (res.admin_key) {
+          adminKeyState.local_bypass = !!res.admin_key.local_bypass;
+          renderAdminKeyModal();
+        }
+        setAccelFeedback('admin-key-feedback', true, res.message || '已更新本机免密策略');
+      } catch (err) {
+        setAccelFeedback('admin-key-feedback', false, '切换失败：' + err.message);
+      }
+    });
+  }
+
+  // Sandbox chat + image upload/paste + benchmark presets + safe SVG preview
+  var SANDBOX_BENCHMARKS = {
+    pelican_bike: 'Generate a clean, colorful, detailed SVG (width="480" height="320" viewBox="0 0 480 320") of a pelican riding a bicycle along a sunny coastal road. Output the complete <svg>...</svg> block.',
+    pelican_plane: 'Generate a clean, colorful, detailed SVG (width="480" height="320" viewBox="0 0 480 320") of a pelican wearing aviator goggles piloting a vintage propeller biplane through fluffy clouds. Output the complete <svg>...</svg> block.',
+    coding_logic: '用 Python 写一个线程安全的无第三方依赖令牌桶限流器（支持突发容量与动态调速），并简述边界条件与时间复杂度。'
+  };
+
+  function extractSafeSvg(text) {
+    if (!text) return '';
+    var m = String(text).match(/<svg\b[\s\S]*?<\/svg>/i);
+    if (!m) return '';
+    var svg = m[0];
+    // Strip any script / foreignObject / inline on* handlers for defense-in-depth
+    svg = svg.replace(/<script\b[\s\S]*?<\/script>/gi, '').replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '');
+    if (svg.indexOf('xmlns=') < 0) {
+      svg = svg.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    return svg;
+  }
+
+  function renderBotReply(bDiv, thinkTxt, sayTxt, metaTxt, finalSvg) {
+    var html = '';
+    if (thinkTxt) html += '<div class="think-box">' + esc(thinkTxt) + '</div>';
+    html += '<div>' + esc(sayTxt || '…') + '</div>';
+    if (finalSvg) {
+      var dataUri = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(finalSvg);
+      html += '<div class="svg-preview-box">' +
+        '<div class="svg-preview-head"><span>SVG 实时渲染预览</span><a class="link-btn" download="deepseek-benchmark.svg" href="' + dataUri + '">下载 SVG</a></div>' +
+        '<img class="svg-preview-img" src="' + dataUri + '" alt="模型生成的 SVG 预览" />' +
+        '</div>';
+    }
+    if (metaTxt) {
+      html += '<div class="msg-meta mono">' + esc(metaTxt) + '</div>';
+    }
+    bDiv.innerHTML = html;
+  }
+
+  async function runSandboxChat(overridePrompt) {
+    var prompt = (overridePrompt !== undefined ? String(overridePrompt) : $('chat-input').value).trim();
+    if (!prompt) return;
+    var logEl = $('chat-log');
+    var empty = logEl.querySelector('.empty-state');
+    if (empty) empty.remove();
+    var uDiv = document.createElement('div'); uDiv.className = 'msg user'; uDiv.textContent = prompt; logEl.appendChild(uDiv);
+    var bDiv = document.createElement('div'); bDiv.className = 'msg bot'; bDiv.textContent = '生成中…'; logEl.appendChild(bDiv);
+    logEl.scrollTop = logEl.scrollHeight;
+    if (overridePrompt === undefined) $('chat-input').value = '';
+    var img = pendingImageUrl; pendingImageUrl = null; $('chat-img-name').textContent = '无图片';
+    var t0 = performance.now();
+    var ttftMs = null;
+    var chunkCount = 0;
+    var usageTokens = null;
+    var reportedTps = null;
+    try {
+      var resp = await fetch('/api/admin/sandbox/chat', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+        body: JSON.stringify({ prompt: prompt, image_data_url: img, max_tokens: 4096 })
+      });
+      if (!resp.ok) {
+        var eObj = await resp.json().catch(function () { return {}; });
+        bDiv.textContent = '错误：' + ((eObj.error && eObj.error.message) || ('HTTP ' + resp.status));
+        return;
+      }
+      var reader = resp.body.getReader();
+      var dec = new TextDecoder();
+      var buf = '', thinkTxt = '', sayTxt = '';
+      var rafId = 0;
+      var scheduleStreamRender = function () {
+        if (rafId) return;
+        var flush = function () {
+          rafId = 0;
+          renderBotReply(bDiv, thinkTxt, sayTxt, '', '');
+          logEl.scrollTop = logEl.scrollHeight;
+        };
+        if (window.requestAnimationFrame) {
+          rafId = requestAnimationFrame(flush);
+        } else {
+          flush();
+        }
+      };
+      while (true) {
+        var step = await reader.read();
+        if (step.done) break;
+        buf += dec.decode(step.value, { stream: true });
+        var lines = buf.split('\n'); buf = lines.pop();
+        var gotDelta = false;
+        for (var k = 0; k < lines.length; k++) {
+          var ln = lines[k].trim();
+          if (ln.indexOf('data: {') !== 0) continue;
+          try {
+            var ev = JSON.parse(ln.slice(6));
+            var d = ev.choices && ev.choices[0] && ev.choices[0].delta;
+            if (d && (d.reasoning_content || d.content)) {
+              if (ttftMs === null) ttftMs = performance.now() - t0;
+              chunkCount += 1;
+              gotDelta = true;
+            }
+            if (d && d.reasoning_content) thinkTxt += d.reasoning_content;
+            if (d && d.content) sayTxt += d.content;
+            if (ev.usage && ev.usage.completion_tokens) usageTokens = Number(ev.usage.completion_tokens);
+            if (ev.timings && ev.timings.predicted_per_second) reportedTps = Number(ev.timings.predicted_per_second);
+          } catch (_) {}
+        }
+        if (gotDelta) scheduleStreamRender();
+      }
+      if (rafId && window.cancelAnimationFrame) { cancelAnimationFrame(rafId); rafId = 0; }
+      var totalS = Math.max(0.05, (performance.now() - t0) / 1000);
+      var genS = Math.max(0.05, ttftMs !== null ? (totalS - ttftMs / 1000) : totalS);
+      var estToks = usageTokens || chunkCount;
+      var tps = reportedTps || (estToks > 2 ? (estToks / genS) : null);
+      var parts = [];
+      if (ttftMs !== null) parts.push('首字 ' + fmtMsShort(ttftMs));
+      if (tps) parts.push(tps.toFixed(1) + ' tok/s');
+      if (estToks) parts.push(estToks + ' tokens');
+      parts.push('总耗时 ' + totalS.toFixed(1) + 's');
+      renderBotReply(bDiv, thinkTxt, sayTxt, parts.join(' · '), extractSafeSvg(sayTxt));
+      logEl.scrollTop = logEl.scrollHeight;
+    } catch (err) {
+      bDiv.textContent = '请求失败：' + err.message;
+    }
+  }
+
   $('chat-img').addEventListener('change', function () {
     var file = this.files && this.files[0];
     if (!file) return;
@@ -1867,68 +2496,59 @@
       }
     }
   });
-  $('btn-send-chat').addEventListener('click', async function () {
-    var prompt = $('chat-input').value.trim();
-    if (!prompt) return;
-    var logEl = $('chat-log');
-    var empty = logEl.querySelector('.empty-state');
-    if (empty) empty.remove();
-    var uDiv = document.createElement('div'); uDiv.className = 'msg user'; uDiv.textContent = prompt; logEl.appendChild(uDiv);
-    var bDiv = document.createElement('div'); bDiv.className = 'msg bot'; bDiv.textContent = '生成中…'; logEl.appendChild(bDiv);
-    logEl.scrollTop = logEl.scrollHeight;
-    $('chat-input').value = '';
-    var img = pendingImageUrl; pendingImageUrl = null; $('chat-img-name').textContent = '无图片';
-    try {
-      var resp = await fetch('/api/admin/sandbox/chat', {
-        method: 'POST', credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-        body: JSON.stringify({ prompt: prompt, image_data_url: img })
-      });
-      if (!resp.ok) {
-        var eObj = await resp.json().catch(function () { return {}; });
-        bDiv.textContent = '错误：' + ((eObj.error && eObj.error.message) || ('HTTP ' + resp.status));
-        return;
-      }
-      var reader = resp.body.getReader();
-      var dec = new TextDecoder();
-      var buf = '', thinkTxt = '', sayTxt = '';
-      while (true) {
-        var step = await reader.read();
-        if (step.done) break;
-        buf += dec.decode(step.value, { stream: true });
-        var lines = buf.split('\n'); buf = lines.pop();
-        for (var k = 0; k < lines.length; k++) {
-          var ln = lines[k].trim();
-          if (ln.indexOf('data: {') !== 0) continue;
-          try {
-            var ev = JSON.parse(ln.slice(6));
-            var d = ev.choices && ev.choices[0] && ev.choices[0].delta;
-            if (d && d.reasoning_content) thinkTxt += d.reasoning_content;
-            if (d && d.content) sayTxt += d.content;
-            bDiv.innerHTML = (thinkTxt ? '<div class="think-box">' + esc(thinkTxt) + '</div>' : '') + esc(sayTxt || '…');
-            logEl.scrollTop = logEl.scrollHeight;
-          } catch (_) {}
-        }
-      }
-    } catch (err) {
-      bDiv.textContent = '请求失败：' + err.message;
+  $('chat-input').addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      runSandboxChat();
     }
   });
+  $('btn-send-chat').addEventListener('click', function () { runSandboxChat(); });
+  document.querySelectorAll('[data-bench]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var key = btn.getAttribute('data-bench');
+      if (SANDBOX_BENCHMARKS[key]) runSandboxChat(SANDBOX_BENCHMARKS[key]);
+    });
+  });
+  if ($('btn-clear-chat')) {
+    $('btn-clear-chat').addEventListener('click', function () {
+      $('chat-log').innerHTML = '<div class="empty-state">发送消息或点击上方基准测试验证实时流式解码、`&lt;think&gt;` 思考过程、SVG 绘图与看图写代码（需 G4 处于运行中）。</div>';
+    });
+  }
 
   var lastCacheLocalPath = '';
+  var feedbackTimers = {};
 
   function setAccelFeedback(elId, ok, text) {
     var el = $(elId);
     if (!el) return;
+    if (feedbackTimers[elId]) {
+      clearTimeout(feedbackTimers[elId]);
+      delete feedbackTimers[elId];
+    }
     if (!text) {
       el.hidden = true;
-      el.textContent = '';
+      el.innerHTML = '';
       el.className = 'accel-feedback';
       return;
     }
     el.hidden = false;
-    el.textContent = text;
     el.className = 'accel-feedback ' + (ok ? 'ok' : 'err');
+    el.innerHTML = '<span class="accel-fb-text">' + esc(text) + '</span>' +
+      '<button type="button" class="accel-fb-close" aria-label="关闭提示" title="关闭">×</button>';
+    var closeBtn = el.querySelector('.accel-fb-close');
+    if (closeBtn) {
+      closeBtn.addEventListener('click', function () {
+        setAccelFeedback(elId, true, '');
+      });
+    }
+    // Auto-dismiss transient green success notices after 6s (keep progress "…" and red errors visible)
+    var str = String(text);
+    var isProgress = str.slice(-1) === '…' || str.indexOf('请稍候') >= 0;
+    if (ok && !isProgress) {
+      feedbackTimers[elId] = setTimeout(function () {
+        setAccelFeedback(elId, true, '');
+      }, 6000);
+    }
   }
 
   function renderAccelState(accel) {
@@ -1995,6 +2615,11 @@
         cInp.value = bc.remote_url || '';
       }
       if (cClr) cClr.disabled = !bc.remote_url;
+      var cUp = $('btn-cache-drive-upload');
+      if (cUp) {
+        var hasLocalFile = Boolean(bc.local_valid || (bc.local_size_bytes && bc.local_size_bytes > 0));
+        cUp.disabled = !hasLocalFile;
+      }
     }
   }
 
@@ -2082,6 +2707,28 @@
       btn.disabled = false; btn.textContent = '保存直链';
     }
   });
+
+  if ($('btn-cache-drive-upload')) {
+    $('btn-cache-drive-upload').addEventListener('click', async function () {
+      var btn = this;
+      var oldTxt = btn.textContent;
+      btn.disabled = true; btn.textContent = '上传中…';
+      setAccelFeedback('cache-url-feedback', true, '正在通过已登录 Google 账号上传本机编译缓存至 Google 云盘并设为链接只读，请稍候…');
+      try {
+        var res = await api('/api/admin/accel/cache-upload', { method: 'POST', body: '{}' });
+        if (res.url && $('inp-cache-url')) $('inp-cache-url').value = res.url;
+        if (res.build_cache) renderAccelState({ build_cache: res.build_cache });
+        setAccelFeedback('cache-url-feedback', true, res.message || '已上传 Google 云盘并自动保存直链');
+        showToast('已一键上传至 Google 云盘并保存直链');
+        syncStateNow(false);
+      } catch (err) {
+        setAccelFeedback('cache-url-feedback', false, '一键上传失败：' + err.message);
+      } finally {
+        btn.textContent = oldTxt;
+        if (appState && appState.accel) renderAccelState(appState.accel);
+      }
+    });
+  }
 
   $('btn-cache-url-test').addEventListener('click', async function () {
     var btn = this;
@@ -2186,7 +2833,7 @@
   });
 
   // Check initial session
-  (async function init() {
+  initSessionPromise = (async function init() {
     try {
       var s = await api('/api/admin/session');
       if (s.authenticated) {

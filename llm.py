@@ -4,7 +4,7 @@ import sys
 
 if sys.version_info < (3, 9):
     sys.exit('llm.py needs Python 3.9 or newer (this is %d.%d)' % sys.version_info[:2])
-import hmac, http.client, io, json, os, re, secrets, shlex, shutil, signal, socket, socketserver, subprocess, tarfile
+import hmac, http.client, io, json, os, queue, re, secrets, shlex, shutil, signal, socket, socketserver, subprocess, tarfile
 import threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -21,6 +21,7 @@ from core import auth as auth_mod
 from core import colab_auth as colab_auth_mod
 from core import gateway as admin_gw
 from core import headless_keyring
+from core import inference_queue as iq_mod
 from core import ledger as ledger_mod
 from core import power_guard
 from core import scheduler as scheduler_mod
@@ -217,7 +218,13 @@ TUNNEL_PORT = int(os.environ.get('LLM_TUNNEL_PORT', '0'))
 POLL_S = float(os.environ.get('LLM_POLL_S', '15'))
 HEALTH_S = min(1.0, POLL_S)
 BOOT_TIMEOUT, FAIL_COOLDOWN, KEEPALIVE_S, MAX_BODY, UPSTREAM_TIMEOUT = 1500, 60, 5, 64 << 20, 3600
-COLAB_CLI = 'google-colab-cli==0.7.5'
+MAX_CONCURRENCY = max(1, int(os.environ.get('LLM_MAX_CONCURRENCY', '2')))
+MAX_QUEUE = max(0, int(os.environ.get('LLM_MAX_QUEUE', '20')))
+INFER_QUEUE_TIMEOUT_S = max(5.0, float(os.environ.get('LLM_INFER_QUEUE_TIMEOUT_S', '1200')))
+SSE_KEEPALIVE_DELAY_S = max(0.0, float(os.environ.get('LLM_SSE_KEEPALIVE_DELAY_S', '8')))
+SSE_KEEPALIVE_INTERVAL_S = max(1.0, float(os.environ.get('LLM_SSE_KEEPALIVE_INTERVAL_S', '15')))
+INFERENCE_PATHS = ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/responses')
+COLAB_CLI = 'google-colab-cli>=0.8.1'
 G4_CU_PER_HOUR = 8.9
 # Preserved default layout table (1017 baseline; active generation layouts live in vm/models.py)
 LAYOUTS = {
@@ -702,6 +709,16 @@ def colab(args, timeout=120, input=None):
     return run(COLAB + args, timeout, input)
 
 
+_REAL_COLAB_FN = colab
+
+
+def _public_api_colab_py():
+    """Return colab Python path for Public API helpers when not under CLI mock overrides."""
+    if os.environ.get('LLM_COLAB') or colab is not _REAL_COLAB_FN:
+        return None
+    return g4_allocator.find_colab_python(COLAB[0] if COLAB else None)
+
+
 def vmx(cmd, timeout=100):
     code = ('import subprocess\nr = subprocess.run(%s, shell=True, capture_output=True, text=True, timeout=%d)\n'
             'print(r.stdout[-20000:] + r.stderr[-4000:])\n') % (json.dumps(cmd), timeout)
@@ -715,12 +732,28 @@ def usage():
     return (float(bal.group(1)) if bal else None), (float(rate.group(1)) if rate else None)
 
 
+def probe_session_state(name=NAME, timeout=90):
+    """Return strict 3-state cloud session probe: 'alive' | 'gone' | 'unknown' (Public API first)."""
+    colab_py = _public_api_colab_py()
+    if colab_py:
+        res = g4_allocator.run_list_runtimes_subprocess(colab_py, session_name=name, timeout=min(45, int(timeout)))
+        if res.get('ok'):
+            return 'alive' if res.get('session_alive') else 'gone'
+        return 'unknown'
+    rc, out = colab(['sessions'], timeout)
+    return wd_mod.classify_colab_session_probe(rc, out, name)
+
+
 def session_alive(name=NAME):
-    rc, out = colab(['sessions'], 90)
-    return ('[%s]' % name) in out
+    return probe_session_state(name) == 'alive'
 
 
 def list_orphans():
+    colab_py = _public_api_colab_py()
+    if colab_py:
+        res = g4_allocator.run_list_runtimes_subprocess(colab_py, session_name=NAME, timeout=45)
+        if res.get('ok'):
+            return list(res.get('orphans') or [])
     rc, out = colab(['sessions'], 60)
     if rc != 0:
         return []
@@ -975,14 +1008,28 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False):
         return False
     if session_alive():
         vmx('rm -rf /content/secrets; echo CLEANED', 30)
+        colab_py = _public_api_colab_py()
         for _ in range(3):
-            colab(['stop', '-s', NAME], 120)
+            if colab_py:
+                g4_allocator.run_stop_session_subprocess(
+                    colab_py,
+                    NAME,
+                    runtime_name=str(s.get('runtime_name') or ''),
+                    endpoint=str(s.get('endpoint') or ''),
+                )
+            else:
+                colab(['stop', '-s', NAME], 120)
             if not session_alive():
                 break
+            if colab_py:
+                colab(['stop', '-s', NAME], 120)
+                if not session_alive():
+                    break
             time.sleep(5)
     still = session_alive()
     bal, rate = usage()
-    eff_rate = rate if (rate and rate > 0) else G4_CU_PER_HOUR
+    obs_rate = float(s.get('observed_rate_cu_per_hour') or 0.0)
+    eff_rate = rate if (rate and rate > 0) else (obs_rate if obs_rate > 0 else G4_CU_PER_HOUR)
     ran = time.time() - s['t0'] if (s.get('t0') and was_allocated) else None
     cu = ran / 3600 * eff_rate if ran is not None else None
     log('down (%s): session %s, balance %s CU%s' % (
@@ -1097,17 +1144,52 @@ def boot_env():
     return ' '.join("%s='%s'" % (k, v) for k, v in boot_vars().items())
 
 
+def harden_ssh_key_permissions(path):
+    """Restrict SSH private key permissions so OpenSSH accepts it (0600 on POSIX, owner+SYSTEM ACL on Windows)."""
+    if not path or not os.path.exists(path):
+        return False
+    if not IS_WIN:
+        try:
+            os.chmod(path, 0o600)
+            return True
+        except OSError:
+            return False
+    user = ''
+    try:
+        rc_w, out_w = run(['whoami'], 10)
+        if rc_w == 0 and (out_w or '').strip():
+            user = out_w.strip().splitlines()[0].strip()
+    except Exception:
+        pass
+    if not user:
+        user = os.environ.get('USERNAME') or ''
+    if not user:
+        return False
+    try:
+        rc, out = run(
+            ['icacls', path, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '/grant:r', '%s:(F)' % user],
+            15,
+        )
+        if rc != 0:
+            log('harden ssh key ACL warning (%s): %s' % (path, (out or '').strip()[-200:]), echo=False)
+            return False
+        return True
+    except Exception as exc:
+        log('harden ssh key ACL error: %r' % exc, echo=False)
+        return False
+
+
 def boot_cmd(envs):
     return ('cd /content && umask 077 && tar xzf bundle.tgz && rm -f bundle.tgz && chmod 700 secrets && chmod 600 secrets/* && '
             'gcc -shared -fPIC -O2 -o vm/libpin.so vm/pin.c -ldl -lpthread && '
-            'mkdir -p res && (%s setsid nohup bash vm/boot.sh > res/boot.out 2>&1 < /dev/null &) && echo BOOT_STARTED' % envs)
+            'mkdir -p res && rm -f res/timeline.txt res/build.txt && (%s setsid nohup bash vm/boot.sh > res/boot.out 2>&1 < /dev/null &) && echo BOOT_STARTED' % envs)
 
 
 def ssh_cmd(port, win=IS_WIN):
     proxy = join_cmd(COLAB + ['ssh', '--proxy-mode', '-s', NAME, '-i', SSH_KEY], win).replace('%', '%%')
     base = split_cmd(os.environ['LLM_SSH_CMD'], win) if os.environ.get('LLM_SSH_CMD') else [find_tool('ssh')]
     null = 'NUL' if win else '/dev/null'
-    return base + ['-N', '-F', null, '-o', 'ProxyCommand=' + proxy, '-o', 'User=root', '-i', SSH_KEY, '-o', 'IdentitiesOnly=yes',
+    return base + ['-N', '-F', null, '-o', 'ControlMaster=no', '-o', 'ProxyCommand=' + proxy, '-o', 'User=root', '-i', SSH_KEY, '-o', 'IdentitiesOnly=yes',
                    '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=' + null, '-o', 'LogLevel=ERROR', '-o', 'BatchMode=yes',
                    '-o', 'ServerAliveInterval=20', '-o', 'ServerAliveCountMax=3', '-o', 'ExitOnForwardFailure=yes',
                    '-L', '127.0.0.1:%d:127.0.0.1:%d' % (port, VM_PORT), NAME]
@@ -1144,6 +1226,35 @@ def tunnel_health(port, timeout=10):
         return ok
     except (OSError, http.client.HTTPException):
         return False
+
+
+def tunnel_liveness(port, timeout=5):
+    """Lightweight SSH tunnel check hitting gate.py /healthz (never blocked by saturated llama-server slots)."""
+    if not port:
+        return False
+    try:
+        conn, r = http_call(port, 'GET', '/healthz', headers={}, timeout=timeout)
+        ok = r.status == 200 and b'ok' in r.read()
+        conn.close()
+        return ok
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def fetch_vm_metrics(port, timeout=2.5):
+    """Fetch read-only /_gate/metrics via existing SSH tunnel (zero Colab API calls)."""
+    if not port or not os.path.exists(KEY_FILE):
+        return None
+    try:
+        conn, r = http_call(port, 'GET', '/_gate/metrics', headers={'Authorization': 'Bearer ' + api_key()}, timeout=timeout)
+        raw = r.read()
+        conn.close()
+        if r.status == 200 and raw:
+            obj = json.loads(raw.decode('utf-8', 'replace'))
+            return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return None
 
 
 def spawn_detached(args, out=None):
@@ -1187,9 +1298,22 @@ def watchdog(name, t0, deadline):
             log('watchdog %s: %s, stopping the VM' % (name, why))
             kill_rec((s or {}).get('tunnel'))
             for _ in range(3):
-                colab(['stop', '-s', name], 120)
+                colab_py = _public_api_colab_py()
+                if colab_py:
+                    g4_allocator.run_stop_session_subprocess(
+                        colab_py,
+                        name,
+                        runtime_name=str((s or {}).get('runtime_name') or ''),
+                        endpoint=str((s or {}).get('endpoint') or ''),
+                    )
+                else:
+                    colab(['stop', '-s', name], 120)
                 if not session_alive(name):
                     break
+                if colab_py:
+                    colab(['stop', '-s', name], 120)
+                    if not session_alive(name):
+                        break
                 time.sleep(5)
             log('watchdog %s: session %s' % (name, 'STILL ACTIVE' if session_alive(name) else 'stopped'))
             return
@@ -1219,6 +1343,10 @@ class Manager:
         self.last_vm_poll = 0.0
         self.last_balance = None
         self.last_balance_ts = 0.0
+        self.live_balance = None
+        self.live_cu_rate = None
+        self._rate_samples = []
+        self._last_usage_poll = 0.0
         self.orphans = []
         self.cancel_event = threading.Event()
         self.tunnel, self.port, self.tunnel_ok, self.repairing = None, None, False, False
@@ -1244,6 +1372,22 @@ class Manager:
         self._cloud_scan_started_at = 0.0
         self._initial_cloud_scan_done = threading.Event()
         self._notified_external_g4_eps = set()
+        self.queue = iq_mod.InferenceQueue(
+            max_concurrency=MAX_CONCURRENCY,
+            max_queue=MAX_QUEUE,
+            queue_timeout_s=INFER_QUEUE_TIMEOUT_S,
+        )
+        self.tunnel_state = 'off'  # off | ok | reconnecting | session_unknown | down
+        self.tunnel_reconnects = 0
+        self.last_session_probe = ''
+        self._tunnel_health_fails = 0
+        self._last_tunnel_check = 0.0
+        self._last_metrics_poll = 0.0
+        self._last_token_refresh = 0.0
+        self.vm_metrics = None
+        self._repair_backoffs = (2.0, 4.0, 8.0, 15.0, 20.0)
+        self._repair_steady_s = 30.0
+        self._repair_gone_confirm_s = 3.0
 
     def _emit_notify(self, kind, title, message):
         cb = self.on_notify
@@ -1389,6 +1533,17 @@ class Manager:
 
         def _probe():
             try:
+                colab_py = _public_api_colab_py()
+                if colab_py:
+                    res = g4_allocator.run_list_runtimes_subprocess(colab_py, session_name=NAME, timeout=45)
+                    if res.get('ok'):
+                        self.orphans = list(res.get('orphans') or [])
+                        self._last_orphan_scan = time.time()
+                        self._notify_new_external_g4()
+                        if res.get('session_alive') and self.state == 'off':
+                            log('discovered live cloud session %s on startup (Public API), adopting it' % NAME)
+                            self.adopt()
+                        return
                 rc, out = colab(['sessions'], 45)
                 if rc == 0:
                     self.orphans = wd_mod.find_orphan_sessions(out, NAME)
@@ -1438,8 +1593,16 @@ class Manager:
         return False
 
     def refresh_orphans(self, timeout=30):
-        """Query `colab sessions` and refresh `self.orphans`."""
+        """Query cloud sessions (Public API first, fallback CLI) and refresh `self.orphans`."""
         try:
+            colab_py = _public_api_colab_py()
+            if colab_py:
+                res = g4_allocator.run_list_runtimes_subprocess(colab_py, session_name=NAME, timeout=timeout)
+                if res.get('ok'):
+                    self.orphans = list(res.get('orphans') or [])
+                    self._last_orphan_scan = time.time()
+                    self._notify_new_external_g4()
+                    return list(self.orphans)
             rc, out = colab(['sessions'], timeout)
             if rc == 0:
                 self.orphans = wd_mod.find_orphan_sessions(out, NAME)
@@ -1475,12 +1638,22 @@ class Manager:
 
         cleaned = []
         unnamed_eps = []
+        rt_map = {}
+        colab_py = _public_api_colab_py()
         for o in targets:
             oname = str(o.get('name') or '?')
             oep = str(o.get('endpoint') or '').strip()
+            ort = str(o.get('runtime_name') or '').strip()
+            if oep and ort:
+                rt_map[oep] = ort
             if oname != '?':
-                rc, _ = colab(['stop', '-s', oname], 60)
-                if rc == 0:
+                ok_stop = False
+                if colab_py:
+                    ok_stop = g4_allocator.run_stop_session_subprocess(colab_py, oname, runtime_name=ort, endpoint=oep)
+                if not ok_stop:
+                    rc, _ = colab(['stop', '-s', oname], 60)
+                    ok_stop = (rc == 0)
+                if ok_stop:
                     cleaned.append(oep or oname)
                 elif oep:
                     unnamed_eps.append(oep)
@@ -1489,9 +1662,9 @@ class Manager:
 
         if unnamed_eps and not os.environ.get('LLM_COLAB'):
             colab_exe = COLAB[0] if COLAB else None
-            colab_py = g4_allocator.find_colab_python(colab_exe)
-            if colab_py:
-                unassigned = g4_allocator.run_unassign_endpoints_subprocess(colab_py, unnamed_eps)
+            cp = colab_py or g4_allocator.find_colab_python(colab_exe)
+            if cp:
+                unassigned = g4_allocator.run_unassign_endpoints_subprocess(cp, unnamed_eps, runtime_names=rt_map)
                 cleaned.extend(unassigned)
 
         cleaned_set = set(cleaned)
@@ -1555,8 +1728,15 @@ class Manager:
             if ok and not self.stop_reason:
                 now_ts = time.time()
                 self.state, self.tunnel_ok, self.last_activity, self.queue_status = 'ready', True, now_ts, ''
+                self.tunnel_state = 'ok'
+                self._tunnel_health_fails = 0
                 self.last_heartbeat = now_ts
                 self.ready_ts = now_ts
+                self.live_cu_rate = None
+                self.live_balance = None
+                self._rate_samples = []
+                # Trigger first live CU/h rate sample ~45s after ready, then every 5 min
+                self._last_usage_poll = now_ts - 255.0
                 if self._pending_warmup_min > 0:
                     self.scheduled_hold_until = now_ts + self._pending_warmup_min * 60.0
                     self.scheduled_first_req_seen = False
@@ -1658,6 +1838,9 @@ class Manager:
             log('stop failed: %r' % e)
         with self.cond:
             self.state, self.tunnel_ok, self.sess, self.extra_idle_s = 'off', False, None, 0.0
+            self.tunnel_state = 'off'
+            self.vm_metrics = None
+            self._tunnel_health_fails = 0
             self.scheduled_hold_until = 0.0
             self.scheduled_first_req_seen = False
             self.ready_ts = 0.0
@@ -1677,6 +1860,7 @@ class Manager:
         with self.tlock:
             self.no_tunnel = True
             self._kill_tunnel()
+        self.queue.cancel_all_queued('vm_stopped')
         try:
             s = load_session()
             if s:
@@ -1691,6 +1875,9 @@ class Manager:
             log('detach adopted external error: %r' % exc, echo=False)
         with self.cond:
             self.state, self.tunnel_ok, self.sess, self.extra_idle_s = 'off', False, None, 0.0
+            self.tunnel_state = 'off'
+            self.vm_metrics = None
+            self._tunnel_health_fails = 0
             self.scheduled_hold_until = 0.0
             self.scheduled_first_req_seen = False
             self.ready_ts = 0.0
@@ -1771,6 +1958,7 @@ class Manager:
         nbh_path = os.path.join(STATE, 'allocator_nbh.json')
         vram_info = 'G4'
         adopted_ep = str(endpoint or '').strip()
+        adopted_rt_name = ''
         if not os.environ.get('LLM_COLAB'):
             blocked = g4_allocator.find_inaccessible_colab_locks()
             if blocked:
@@ -1790,6 +1978,7 @@ class Manager:
                 raise StartError(str(exc))
             self.queue_status = ''
             adopted_ep = str(res.get('endpoint') or adopted_ep)
+            adopted_rt_name = str(res.get('runtime_name') or '')
             vram_info = str(res.get('vram_info') or 'G4')
         else:
             if not session_alive() and not adopted_ep:
@@ -1816,6 +2005,7 @@ class Manager:
                 'adopted': True,
                 'adopted_external': True,
                 'endpoint': adopted_ep,
+                'runtime_name': adopted_rt_name,
                 'serve': me(),
                 'choice': list(choice()),
                 'model_gen': active_model_gen(),
@@ -1838,6 +2028,7 @@ class Manager:
             'stages': {'allocated': 0.0},
             'adopted_external': True,
             'endpoint': adopted_ep,
+            'runtime_name': adopted_rt_name,
             'serve': me(),
             'choice': list(choice()),
             'model_gen': active_model_gen(),
@@ -2010,13 +2201,18 @@ class Manager:
         log('up: %s, balance %.2f CU, hard stop after %.1f h, idle stop after %.1f min' % (
             describe(*choice()), bal, MAX_HOURS, IDLE_MIN
         ))
-        self._allocate_g4(bal)
+        alloc_res = self._allocate_g4(bal)
         self._check_stop()
         alloc_s = round(time.time() - queue_t0, 1)
         t_vm = time.time()
         s['t0'] = t_vm
         s['started'] = time_utils.format_beijing()
         s['stages']['allocated'] = alloc_s
+        if isinstance(alloc_res, dict):
+            if alloc_res.get('endpoint'):
+                s['endpoint'] = str(alloc_res['endpoint'])
+            if alloc_res.get('runtime_name'):
+                s['runtime_name'] = str(alloc_res['runtime_name'])
         save_session(s)
         s['watchdog'] = spawn_watchdog(t_vm)
         save_session(s)
@@ -2100,6 +2296,8 @@ class Manager:
         return max(seen, len(lines))
 
     def _spawn_tunnel(self, s):
+        if not os.environ.get('LLM_SSH_CMD'):
+            harden_ssh_key_permissions(SSH_KEY)
         port = pick_port()
         with self.tlock:
             if self.no_tunnel:
@@ -2132,7 +2330,7 @@ class Manager:
         self._spawn_tunnel(s)
         t1 = time.time()
         while time.time() - t1 < 60:
-            if tunnel_health(self.port):
+            if tunnel_liveness(self.port, timeout=4) or tunnel_health(self.port, timeout=5):
                 return True
             if self.tunnel is None or self.tunnel.poll() is not None:
                 break
@@ -2141,33 +2339,77 @@ class Manager:
         self._kill_tunnel()
         return False
 
+    def _sleep_while_ready(self, seconds):
+        end_t = time.time() + max(0.0, float(seconds))
+        while time.time() < end_t:
+            with self.cond:
+                if self.state != 'ready' or self.closing or self.stop_reason:
+                    return False
+                self.cond.wait(min(0.5, max(0.05, end_t - time.time())))
+        with self.cond:
+            return self.state == 'ready' and not self.closing and not self.stop_reason
+
     def _repair(self):
         try:
-            log('tunnel exited, checking the session')
+            log('tunnel exited, checking cloud session state')
             s = self.sess or load_session() or {'name': NAME}
-            reason = 'session gone'
-            if session_alive():
-                reason = 'tunnel failed 3 times'
-                for _ in range(3):
-                    if self.state != 'ready':
+            attempt = 0
+            while True:
+                with self.cond:
+                    if self.state != 'ready' or self.closing or self.stop_reason:
                         return
-                    if self._tunnel_up(s):
-                        with self.cond:
-                            self.tunnel_ok = True
-                            self.cond.notify_all()
-                        log('tunnel restored')
+                probe = probe_session_state()
+                self.last_session_probe = probe
+                if probe == 'gone':
+                    log('tunnel repair: cloud session appears gone, confirming with second probe')
+                    if not self._sleep_while_ready(self._repair_gone_confirm_s):
                         return
-            log('gpu vm unreachable (%s)' % reason)
-            self.request_stop(reason)
+                    probe2 = probe_session_state()
+                    self.last_session_probe = probe2
+                    if probe2 == 'gone':
+                        self.tunnel_state = 'down'
+                        log('gpu vm confirmed gone (2 consecutive probes), settling local state')
+                        self.request_stop('session gone')
+                        return
+                    probe = probe2
+
+                if probe != 'alive':
+                    self.tunnel_state = 'session_unknown'
+                    wait_s = self._repair_backoffs[min(attempt, len(self._repair_backoffs) - 1)] if attempt < len(self._repair_backoffs) else self._repair_steady_s
+                    log('tunnel repair: session state unknown (network/API error), preserving G4 and retrying in %.0fs' % wait_s)
+                    attempt += 1
+                    if not self._sleep_while_ready(wait_s):
+                        return
+                    continue
+
+                # probe == 'alive': reconnect SSH with progressive backoff; NEVER auto-destroy alive G4
+                self.tunnel_state = 'reconnecting'
+                if self._tunnel_up(s):
+                    with self.cond:
+                        self.tunnel_ok = True
+                        self.tunnel_state = 'ok'
+                        self.tunnel_reconnects += 1
+                        self._tunnel_health_fails = 0
+                        self.cond.notify_all()
+                    log('tunnel restored (reconnect #%d)' % self.tunnel_reconnects)
+                    return
+                wait_s = self._repair_backoffs[min(attempt, len(self._repair_backoffs) - 1)] if attempt < len(self._repair_backoffs) else self._repair_steady_s
+                log('tunnel repair: cloud G4 is alive but SSH reconnect attempt #%d failed; preserving G4, retrying in %.0fs' % (attempt + 1, wait_s))
+                attempt += 1
+                if not self._sleep_while_ready(wait_s):
+                    return
         except Exception as e:
-            log('tunnel repair failed: %r' % e)
-            self.request_stop('tunnel repair failed')
+            self.tunnel_state = 'session_unknown'
+            log('tunnel repair error (preserving G4): %r' % e)
         finally:
             self.repairing = False
 
-    def tunnel_failed(self):
+    def tunnel_failed(self, force_probe=False):
         p = self.tunnel
-        if p is None or p.poll() is None:
+        dead = (p is not None and p.poll() is not None)
+        if not dead and force_probe and self.port:
+            dead = not tunnel_liveness(self.port, timeout=3)
+        if not dead:
             return False
         self._start_repair()
         t0 = time.time()
@@ -2181,6 +2423,7 @@ class Manager:
             if self.state != 'ready' or self.repairing:
                 return
             self.repairing, self.tunnel_ok = True, False
+            self.tunnel_state = 'reconnecting'
         threading.Thread(target=self._repair, daemon=True).start()
 
     def monitor(self):
@@ -2231,6 +2474,60 @@ class Manager:
                     self.request_stop('idle %.1f min' % (idle_lim_s / 60.0), only_idle=True)
                 if p is not None and p.poll() is not None:
                     self._start_repair()
+                elif self.tunnel_ok and self.port and not os.environ.get('LLM_COLAB'):
+                    # Detect half-open zombie SSH tunnels via gate.py /healthz (never blocked by llama-server)
+                    if now - self._last_tunnel_check >= 20.0:
+                        self._last_tunnel_check = now
+                        if tunnel_liveness(self.port, timeout=4):
+                            self._tunnel_health_fails = 0
+                        else:
+                            self._tunnel_health_fails += 1
+                            if self._tunnel_health_fails >= 3:
+                                log('tunnel liveness /healthz failed 3 times consecutively, triggering reconnect')
+                                self._kill_tunnel()
+                                self._start_repair()
+                    if self.tunnel_ok and now - self._last_metrics_poll >= 6.0:
+                        self._last_metrics_poll = now
+                        m = fetch_vm_metrics(self.port, timeout=2.0)
+                        if m is not None:
+                            self.vm_metrics = m
+                    # Proactively refresh sessions.json runtime proxy token via Public API every 30 min
+                    # so colab ssh / exec on 0.8.1 always see a fresh token without hitting legacy /tun/m/assignments.
+                    if now - self._last_token_refresh >= 1800.0:
+                        self._last_token_refresh = now
+                        cp = _public_api_colab_py()
+                        if cp:
+                            threading.Thread(
+                                target=g4_allocator.run_list_runtimes_subprocess,
+                                args=(cp, NAME, 30),
+                                daemon=True,
+                            ).start()
+                    # Sample live Google Colab consumption rate (CU/h) & balance every 5 min while running
+                    if now - self._last_usage_poll >= 300.0:
+                        self._last_usage_poll = now
+                        def _poll_usage():
+                            try:
+                                bal_u, rate_u = usage()
+                                with self.cond:
+                                    if bal_u is not None:
+                                        self.last_balance = bal_u
+                                        self.last_balance_ts = time.time()
+                                        self.live_balance = bal_u
+                                    if rate_u is not None and rate_u > 0.2:
+                                        self.live_cu_rate = float(rate_u)
+                                        self._rate_samples.append(float(rate_u))
+                                        if len(self._rate_samples) > 120:
+                                            self._rate_samples = self._rate_samples[-120:]
+                                        avg_r = round(sum(self._rate_samples) / len(self._rate_samples), 2)
+                                        if self.sess is not None:
+                                            self.sess['observed_rate_cu_per_hour'] = avg_r
+                                            try:
+                                                save_session(self.sess)
+                                            except Exception:
+                                                pass
+                            except Exception:
+                                pass
+                        threading.Thread(target=_poll_usage, daemon=True).start()
             elif st == 'off' and os.path.exists(SESSION) and now - self.last_retry > 60:
                 self.last_retry = now
                 self.request_stop('retrying the stop')
@@ -2269,6 +2566,18 @@ class Manager:
             qt0 = s.get('queue_t0')
             ran = (time.time() - t0) if (t0 and self.state != 'off') else None
             queue_s = (time.time() - qt0) if (qt0 and self.state == 'starting' and not allocated) else None
+            obs_rate = float(s.get('observed_rate_cu_per_hour') or 0.0)
+            bal_start = s.get('balance_start')
+            bal_delta = (
+                round(max(0.0, float(bal_start) - float(self.live_balance)), 4)
+                if (allocated and self.state != 'off' and bal_start is not None and self.live_balance is not None and float(self.live_balance) <= float(bal_start))
+                else None
+            )
+            implied_rate = (bal_delta / (ran / 3600.0)) if (bal_delta is not None and bal_delta > 0.05 and ran and ran >= 600.0) else 0.0
+            eff_rate = float(self.live_cu_rate or obs_rate or implied_rate or G4_CU_PER_HOUR)
+            rate_live = bool(self.live_cu_rate or obs_rate > 0 or implied_rate > 0)
+            cu_val = bal_delta if (bal_delta is not None and bal_delta > 0) else (ran / 3600 * eff_rate if ran is not None else None)
+            cu_source = 'balance_delta' if (bal_delta is not None and bal_delta > 0) else ('observed_rate' if rate_live else 'estimated')
             return {
                 'state': state,
                 'allocated': allocated,
@@ -2277,8 +2586,15 @@ class Manager:
                 'session': NAME,
                 'active': self.active,
                 'served': self.served,
+                'tunnel_ok': bool(self.tunnel_ok),
+                'tunnel_state': self.tunnel_state,
+                'tunnel_reconnects': self.tunnel_reconnects,
+                'last_session_probe': self.last_session_probe,
                 'ran': ran,
-                'cu': ran / 3600 * G4_CU_PER_HOUR if ran is not None else None,
+                'cu': cu_val,
+                'cu_rate': round(eff_rate, 2),
+                'cu_rate_live': rate_live,
+                'cu_source': cu_source,
                 'last_stop': self.last_stop,
                 'idle_s': round(time.time() - self.last_activity),
                 'idle_enabled': effective_idle_min() > 0,
@@ -2313,7 +2629,7 @@ def error_obj(code, msg, kind='unavailable_error'):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
-    timeout = 900
+    timeout = 1800
     disable_nagle_algorithm = True
     server_version, sys_version = 'llm-proxy', ''
 
@@ -2327,17 +2643,20 @@ class Handler(BaseHTTPRequestHandler):
     def chunk(self, data):
         self.wfile.write(b'%x\r\n%s\r\n' % (len(data), data))
 
-    def send_json(self, code, obj):
+    def send_json(self, code, obj, extra_headers=None):
         data = json.dumps(obj).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
         for k, v in auth_mod.security_headers(is_html=False).items():
             self.send_header(k, v)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
-    def start_chunked(self, ctype):
+    def start_chunked(self, ctype, extra_headers=None):
         self.send_response(200)
         self.send_header('Content-Type', ctype)
         self.send_header('Cache-Control', 'no-cache')
@@ -2345,15 +2664,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Transfer-Encoding', 'chunked')
         for k, v in auth_mod.security_headers(is_html=False).items():
             self.send_header(k, v)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
 
-    def fail(self, code, msg, sse=False, obj=None):
+    def fail(self, code, msg, sse=False, obj=None, extra_headers=None):
         obj = obj or error_obj(code, msg)
         if not sse:
-            return self.send_json(code, obj)
+            return self.send_json(code, obj, extra_headers=extra_headers)
         try:
             self.chunk(b'data: ' + json.dumps(obj).encode() + b'\n\n')
             self.wfile.write(b'0\r\n\r\n')
+            self.wfile.flush()
         except OSError:
             pass
         self.close_connection = True
@@ -2507,12 +2830,22 @@ class Handler(BaseHTTPRequestHandler):
             'read_logs': _read_logs,
             'clear_logs': clear_logs,
             'get_accel_status': get_accel_status,
+            'build_cache_tgz': BUILD_CACHE_TGZ,
+            'get_inference_status': lambda: dict(
+                mgr.queue.snapshot(),
+                tunnel_ok=bool(mgr.tunnel_ok),
+                tunnel_state=mgr.tunnel_state,
+                tunnel_reconnects=mgr.tunnel_reconnects,
+                last_session_probe=mgr.last_session_probe,
+                vm_metrics=mgr.vm_metrics,
+            ),
             'colab_auth': get_colab_auth(mgr),
             'get_colab_auth_status': lambda: get_colab_auth(mgr).get_cached_status(),
             'save_hf_token': lambda tok: accel_mod.save_hf_token(STATE, tok),
             'test_hf_token': lambda tok='': accel_mod.test_hf_token(tok, state_dir=STATE),
             'test_cache_url': lambda url='': accel_mod.test_cache_url(url or str(SETTINGS.get('build_cache_url') or '')),
             'desktop_mode': bool(getattr(self.server, 'desktop_mode', False)),
+            'desktop_unlock_token': str(getattr(self.server, 'desktop_unlock_token', '') or ''),
             'on_window_show': getattr(self.server, 'on_window_show', None),
             'on_close_decision': getattr(self.server, 'on_close_decision', None),
         }
@@ -2559,14 +2892,49 @@ class Handler(BaseHTTPRequestHandler):
         if body is not None and path.startswith('/v1/'):
             key_rec = self.authed()
             if key_rec:
+                req_id = iq_mod.make_request_id(self.headers.get('X-Request-Id') or self.headers.get('Idempotency-Key'))
+                model_name = iq_mod.extract_model_from_body(body)
                 if mgr.state == 'off' and not key_rec.get('allow_cold_start', True):
-                    return self.fail(503, 'GPU is offline and this API key is not permitted to trigger cold start',
-                                     obj=error_obj(503, 'cold start disabled for this API key', 'permission_error'))
+                    self.fail(
+                        503,
+                        'GPU is offline and this API key is not permitted to trigger cold start',
+                        obj=error_obj(503, 'cold start disabled for this API key', 'permission_error'),
+                        extra_headers={'X-Request-Id': req_id},
+                    )
+                    log('%s %s status=503 outcome=cold_start_denied req=%s dur=0.0s (key=%s)' % (
+                        self.command, path, req_id, key_rec.get('id', 'local')
+                    ), echo=False)
+                    get_ledger().record_request(
+                        key_rec.get('id', 'local'), model_name, path, 0.0, 503,
+                        outcome='cold_start_denied', cancel_reason='cold_start_disabled', request_id=req_id,
+                    )
+                    return
                 t0 = time.time()
-                self.held(body, key_id=key_rec.get('id', 'local'))
+                use_queue = (self.command == 'POST' and path in INFERENCE_PATHS)
+                meta = self.held(body, key_id=key_rec.get('id', 'local'), req_id=req_id, model=model_name, use_queue=use_queue)
                 dur = time.time() - t0
-                log('%s %s done in %.1f s (key=%s)' % (self.command, path, dur, key_rec.get('id', 'local')), echo=False)
-                get_ledger().record_request(key_rec.get('id', 'local'), '', path, dur, 200)
+                ttft_part = (' ttft=%.0fms' % meta['ttft_ms']) if meta.get('ttft_ms') is not None else ''
+                tps_part = (' %.1ftok/s' % meta['tok_per_s']) if meta.get('tok_per_s') is not None else ''
+                reason_part = (' reason=%s' % meta['reason']) if meta.get('reason') else ''
+                log('%s %s status=%d outcome=%s req=%s dur=%.1fs queue=%.0fms%s%s%s (key=%s)' % (
+                    self.command, path, int(meta.get('status') or 0), meta.get('outcome') or 'unknown',
+                    req_id, dur, float(meta.get('queue_ms') or 0.0), ttft_part, tps_part, reason_part,
+                    key_rec.get('id', 'local'),
+                ), echo=False)
+                get_ledger().record_request(
+                    key_rec.get('id', 'local'),
+                    meta.get('model') or model_name,
+                    path,
+                    dur,
+                    int(meta.get('status') or 0),
+                    tokens=meta.get('tokens'),
+                    tok_per_s=meta.get('tok_per_s'),
+                    ttft_ms=meta.get('ttft_ms'),
+                    queue_ms=meta.get('queue_ms'),
+                    outcome=meta.get('outcome') or 'unknown',
+                    cancel_reason=meta.get('reason') or '',
+                    request_id=req_id,
+                )
             return
 
         if body is None and path in ('/', '/index.html', '/styles.css', '/app.js', '/favicon.ico') and os.path.isfile(os.path.join(admin_gw.UI_DIR, 'index.html')):
@@ -2583,54 +2951,258 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(503, dict(error_obj(503, 'gpu vm %s' % mgr.state), status=mgr.state))
         self.fail(503, 'gpu vm %s; a POST to /v1/... starts it' % mgr.state)
 
-    def held(self, body, key_id='local'):
+    def _make_meta(self, status, outcome, req_id='', model='', queue_ms=0.0, ttft_ms=None, tokens=None, tok_per_s=None, reason=''):
+        return {
+            'status': int(status),
+            'outcome': str(outcome),
+            'request_id': str(req_id or ''),
+            'model': str(model or ''),
+            'queue_ms': round(float(queue_ms or 0.0), 1),
+            'ttft_ms': round(float(ttft_ms), 1) if ttft_ms is not None else None,
+            'tokens': int(tokens) if tokens is not None else None,
+            'tok_per_s': round(float(tok_per_s), 2) if tok_per_s is not None else None,
+            'reason': str(reason or ''),
+        }
+
+    def _emit_delayed_sse_beat(self, stream, sse_state, label, req_id):
+        if not stream or sse_state is None:
+            return
+        now_b = time.time()
+        elapsed_b = now_b - sse_state['wait_t0']
+        if not sse_state['started']:
+            if elapsed_b < SSE_KEEPALIVE_DELAY_S:
+                return
+            self.start_chunked('text/event-stream', extra_headers={'X-Request-Id': req_id} if req_id else None)
+            sse_state['started'] = True
+            sse_state['last_beat'] = now_b
+            self.chunk((': %s\n\n' % label).encode('utf-8'))
+            self.wfile.flush()
+            return
+        if (now_b - sse_state['last_beat']) >= SSE_KEEPALIVE_INTERVAL_S:
+            sse_state['last_beat'] = now_b
+            self.chunk((': %s\n\n' % label).encode('utf-8'))
+            self.wfile.flush()
+
+    def held(self, body, key_id='local', req_id='', model='', use_queue=True):
         mgr = self.server.mgr
-        if mgr.enter():
-            try:
-                return self.forward(body)
-            finally:
-                mgr.leave()
+        req_id = req_id or iq_mod.make_request_id(self.headers.get('X-Request-Id') or self.headers.get('Idempotency-Key'))
         stream = False
         try:
             stream = bool(json.loads(body).get('stream')) if body else False
         except (ValueError, AttributeError):
             pass
-        if not stream:
-            err = mgr.acquire()
-            if err:
-                return self.fail(503, err)
-        else:
-            self.start_chunked('text/event-stream')
-            tick = lambda n: self.chunk(b': starting gpu vm (%d s)\n\n' % n)
-            try:
-                tick(0)
-                err = mgr.acquire(tick)
-            except OSError:
-                self.close_connection = True
-                return
-            if err:
-                return self.fail(503, err, sse=True)
-        try:
-            self.forward(body, sse=stream)
-        finally:
-            mgr.leave()
 
-    def forward(self, body, sse=False):
+        sse_started = False
+        entered = mgr.enter()
+        if not entered:
+            if not stream:
+                err = mgr.acquire()
+                if err:
+                    self.fail(503, err, extra_headers={'X-Request-Id': req_id})
+                    return self._make_meta(503, 'cold_start_failed', req_id=req_id, model=model, reason=err[:120])
+            else:
+                self.start_chunked('text/event-stream', extra_headers={'X-Request-Id': req_id})
+                sse_started = True
+                def _boot_tick(n):
+                    self.chunk(b': starting gpu vm (%d s)\n\n' % n)
+                    self.wfile.flush()
+                try:
+                    _boot_tick(0)
+                    err = mgr.acquire(_boot_tick)
+                except OSError:
+                    self.close_connection = True
+                    return self._make_meta(499, 'client_cancelled', req_id=req_id, model=model, reason='client_disconnected_cold_start')
+                if err:
+                    self.fail(503, err, sse=True)
+                    return self._make_meta(503, 'cold_start_failed', req_id=req_id, model=model, reason=err[:120])
+
+        sse_state = {'started': sse_started, 'last_beat': time.time(), 'wait_t0': time.time()}
+        if not use_queue:
+            try:
+                return self.forward(body, sse=sse_started, stream=stream, sse_state=sse_state, req_id=req_id, model=model)
+            finally:
+                mgr.leave()
+
+        ireq = iq_mod.InferenceRequest(req_id, key_id=key_id, path=self.path.split('?', 1)[0], model=model, stream=stream)
+        q_state, q_val = mgr.queue.acquire(
+            ireq,
+            check_cancelled_fn=lambda: iq_mod.is_client_socket_disconnected(self.connection),
+            on_wait_tick=lambda pos, ws: self._emit_delayed_sse_beat(
+                stream, sse_state, 'queued pos=%d wait=%ds req=%s' % (pos, int(ws), req_id), req_id
+            ),
+            poll_interval=0.2,
+            tick_interval=1.0,
+        )
+        if q_state == 'full':
+            mgr.leave(served=0)
+            retry_after = max(5, int(q_val or 15))
+            msg = 'inference queue full (%d/%d active, %d/%d queued, req=%s); retry after %ds' % (
+                mgr.queue.snapshot()['active'], mgr.queue.max_concurrency,
+                mgr.queue.snapshot()['queued'], mgr.queue.max_queue, req_id, retry_after,
+            )
+            self.fail(
+                429, msg, sse=sse_state['started'],
+                obj=error_obj(429, msg, 'queue_full_error'),
+                extra_headers={'Retry-After': str(retry_after), 'X-Request-Id': req_id},
+            )
+            return self._make_meta(429, 'queue_full', req_id=req_id, model=model, reason='queue_full')
+        if q_state == 'cancelled':
+            mgr.leave(served=0)
+            self.close_connection = True
+            return self._make_meta(499, 'client_cancelled', req_id=req_id, model=model, reason=str(q_val or 'client_disconnected_in_queue'))
+        if q_state == 'timeout':
+            mgr.leave(served=0)
+            msg = 'timed out waiting in inference queue after %ds (req=%s)' % (int(mgr.queue.queue_timeout_s), req_id)
+            self.fail(
+                504, msg, sse=sse_state['started'],
+                obj=error_obj(504, msg, 'queue_timeout_error'),
+                extra_headers={'X-Request-Id': req_id},
+            )
+            return self._make_meta(504, 'queue_timeout', req_id=req_id, model=model, queue_ms=mgr.queue.queue_timeout_s * 1000.0, reason='queue_timeout')
+
+        queue_ms = float(q_val or 0.0)
+        meta = self._make_meta(500, 'internal_error', req_id=req_id, model=model, queue_ms=queue_ms)
+        try:
+            meta = self.forward(
+                body, sse=sse_state['started'], stream=stream, sse_state=sse_state,
+                ireq=ireq, req_id=req_id, model=model, queue_ms=queue_ms,
+            )
+            return meta
+        finally:
+            mgr.queue.release(
+                ireq,
+                outcome=meta.get('outcome') or 'error',
+                queue_ms=queue_ms,
+                ttft_ms=meta.get('ttft_ms'),
+                tok_per_s=meta.get('tok_per_s'),
+            )
+            mgr.leave(served=1 if meta.get('outcome') == 'ok' else 0)
+
+    def _abort_upstream(self, conn=None, up_sock=None, resp=None):
+        """Forcefully shut down and close upstream TCP socket so gate.py/llama-server abort immediately."""
+        sock = up_sock
+        if sock is None and conn is not None:
+            sock = getattr(conn, 'sock', None)
+        if sock is None and resp is not None:
+            fp = getattr(resp, 'fp', None)
+            raw = getattr(fp, 'raw', None) if fp is not None else None
+            sock = getattr(raw, '_sock', None) if raw is not None else None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def forward(self, body, sse=False, stream=False, sse_state=None, ireq=None, req_id='', model='', queue_ms=0.0):
         mgr = self.server.mgr
+        if sse_state is None:
+            sse_state = {'started': bool(sse), 'last_beat': time.time(), 'wait_t0': time.time()}
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        if req_id:
+            headers['X-Request-Id'] = req_id
         # Rewrite upstream Authorization to VM master key so multi-client sk-* keys work cleanly
         if os.path.exists(KEY_FILE):
             headers['Authorization'] = 'Bearer ' + api_key()
+
+        req_hdrs = {'X-Request-Id': req_id} if req_id else None
+        conn = None
+        up_sock = None
         for attempt in range(2):
+            conn = http.client.HTTPConnection('127.0.0.1', mgr.port, timeout=UPSTREAM_TIMEOUT)
             try:
-                conn, resp = http_call(mgr.port, self.command, self.path, body, headers, UPSTREAM_TIMEOUT)
+                conn.connect()
+                up_sock = conn.sock
+            except OSError as e:
+                conn.close()
+                conn = None
+                up_sock = None
+                # 0 bytes ever sent upstream -> safe to wait for tunnel reconnect and retry once
+                if attempt == 0 and mgr.tunnel_failed(force_probe=True):
+                    continue
+                self.fail(502, 'upstream connect failed (%s)' % e.__class__.__name__, sse_state['started'], extra_headers=req_hdrs)
+                return self._make_meta(502, 'tunnel_error', req_id=req_id, model=model, queue_ms=queue_ms, reason='connect:' + e.__class__.__name__)
+            try:
+                conn.request(self.command, self.path, body=body, headers=headers)
                 break
             except (OSError, http.client.HTTPException) as e:
-                if attempt == 0 and mgr.tunnel_failed():
-                    continue
-                return self.fail(502, 'upstream unreachable (%s)' % e.__class__.__name__, sse)
+                self._abort_upstream(conn, up_sock)
+                conn = None
+                up_sock = None
+                # Request bytes may already have reached upstream -> NEVER auto-resubmit POST
+                self.fail(
+                    502,
+                    'upstream connection interrupted while sending request (%s, not retried)' % e.__class__.__name__,
+                    sse_state['started'],
+                    extra_headers=req_hdrs,
+                )
+                return self._make_meta(502, 'tunnel_error', req_id=req_id, model=model, queue_ms=queue_ms, reason='send:' + e.__class__.__name__)
+
+        t_sent = time.time()
+        resp_box, err_box = [], []
+        done_evt = threading.Event()
+
+        def _get_resp():
+            try:
+                resp_box.append(conn.getresponse())
+            except BaseException as exc:
+                err_box.append(exc)
+            finally:
+                done_evt.set()
+
+        threading.Thread(target=_get_resp, daemon=True).start()
+        while not done_evt.wait(0.2):
+            if (ireq is not None and ireq.cancel_event.is_set()) or iq_mod.is_client_socket_disconnected(self.connection):
+                self._abort_upstream(conn, up_sock)
+                self.close_connection = True
+                return self._make_meta(499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms, reason='client_disconnected_prefill')
+            if stream:
+                try:
+                    self._emit_delayed_sse_beat(
+                        True, sse_state, 'prefill wait=%ds req=%s' % (int(time.time() - sse_state['wait_t0']), req_id), req_id
+                    )
+                except OSError:
+                    self._abort_upstream(conn, up_sock)
+                    self.close_connection = True
+                    return self._make_meta(499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms, reason='client_disconnected_prefill')
+
+        if err_box:
+            e = err_box[0]
+            self._abort_upstream(conn, up_sock)
+            # Request WAS ALREADY SENT -> NEVER resubmit!
+            is_to = isinstance(e, (socket.timeout, TimeoutError))
+            code = 504 if is_to else 502
+            if not is_to:
+                threading.Thread(target=lambda: mgr.tunnel_failed(force_probe=True), daemon=True).start()
+            self.fail(
+                code,
+                'upstream %s after request accepted (%s, not retried)' % ('timeout' if is_to else 'disconnected', e.__class__.__name__),
+                sse_state['started'],
+                extra_headers=req_hdrs,
+            )
+            return self._make_meta(
+                code,
+                'upstream_timeout' if is_to else 'tunnel_error',
+                req_id=req_id, model=model, queue_ms=queue_ms,
+                reason=('timeout:' if is_to else 'disconnected:') + e.__class__.__name__,
+            )
+
+        resp = resp_box[0]
         try:
-            if sse:
+            if sse_state['started']:
                 if resp.status != 200:
                     raw = resp.read()
                     try:
@@ -2639,28 +3211,177 @@ class Handler(BaseHTTPRequestHandler):
                         obj = None
                     if not isinstance(obj, dict) or 'error' not in obj:
                         obj = error_obj(resp.status, raw.decode('utf-8', 'replace')[:500], 'upstream_error')
-                    return self.fail(resp.status, '', True, obj)
-                self.pipe(resp, True)
-                return
+                    self.fail(resp.status, '', True, obj)
+                    return self._make_meta(resp.status, 'upstream_error', req_id=req_id, model=model, queue_ms=queue_ms, reason='upstream_http_%d' % resp.status)
+                return self.pipe_stream(resp, conn, True, stream=True, sse_state=sse_state, ireq=ireq, req_id=req_id, model=model, queue_ms=queue_ms, t_sent=t_sent, up_sock=up_sock)
+
             self.send_response(resp.status, resp.reason)
             for k, v in resp.getheaders():
                 if k.lower() not in HOP:
                     self.send_header(k, v)
             for k, v in auth_mod.security_headers(is_html=False).items():
                 self.send_header(k, v)
+            if req_id:
+                self.send_header('X-Request-Id', req_id)
             n = resp.getheader('Content-Length')
             if n is not None and not resp.chunked:
                 self.send_header('Content-Length', n)
                 self.end_headers()
-                self.pipe(resp, False)
+                raw_out = self._pipe_fixed(resp, conn)
+                ttft_ms = (time.time() - t_sent) * 1000.0
+                tokens, tps = iq_mod.extract_usage_from_payload(raw_out) if resp.status == 200 else (None, None)
+                out_ok = 200 <= resp.status < 400
+                return self._make_meta(
+                    resp.status,
+                    'ok' if out_ok else 'upstream_error',
+                    req_id=req_id, model=model, queue_ms=queue_ms,
+                    ttft_ms=ttft_ms if out_ok else None,
+                    tokens=tokens, tok_per_s=tps,
+                    reason='' if out_ok else ('upstream_http_%d' % resp.status),
+                )
             else:
                 self.send_header('Transfer-Encoding', 'chunked')
                 self.end_headers()
-                self.pipe(resp, True)
-        except (OSError, http.client.HTTPException):
+                sse_state['started'] = True
+                return self.pipe_stream(resp, conn, True, stream=stream, sse_state=sse_state, ireq=ireq, req_id=req_id, model=model, queue_ms=queue_ms, t_sent=t_sent, up_sock=up_sock)
+        except (OSError, http.client.HTTPException) as e:
+            self._abort_upstream(conn, up_sock, resp)
             self.close_connection = True
+            return self._make_meta(499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms, reason='client_io:' + e.__class__.__name__)
         finally:
-            conn.close()
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _pipe_fixed(self, resp, conn):
+        tail = bytearray()
+        while True:
+            data = resp.read(65536)
+            if not data:
+                break
+            self.wfile.write(data)
+            if len(tail) < 16384:
+                tail.extend(data[:16384 - len(tail)])
+            else:
+                tail = tail[-8192:] + data[-8192:]
+        self.wfile.flush()
+        return bytes(tail)
+
+    def pipe_stream(self, resp, conn, chunked, stream=False, sse_state=None, ireq=None, req_id='', model='', queue_ms=0.0, t_sent=None, up_sock=None):
+        """Stream upstream chunks verbatim with active client-disconnect propagation & delayed SSE keepalive."""
+        t_sent = t_sent or time.time()
+        q_chunks = queue.Queue(maxsize=32)
+
+        def _reader():
+            try:
+                while True:
+                    data = resp.read1(65536) if chunked else resp.read(65536)
+                    if not data:
+                        q_chunks.put(('eof', None))
+                        return
+                    q_chunks.put(('data', data))
+            except BaseException as exc:
+                q_chunks.put(('err', exc))
+
+        threading.Thread(target=_reader, daemon=True).start()
+        ttft_ms = None
+        tail = bytearray()
+        stream_active = False
+
+        while True:
+            try:
+                kind, payload = q_chunks.get(timeout=0.25)
+            except queue.Empty:
+                if (ireq is not None and ireq.cancel_event.is_set()) or iq_mod.is_client_socket_disconnected(self.connection):
+                    self._abort_upstream(conn, up_sock, resp)
+                    self.close_connection = True
+                    return self._make_meta(
+                        499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms,
+                        ttft_ms=ttft_ms, reason='client_disconnected_streaming' if stream_active else 'client_disconnected_prefill',
+                    )
+                if stream and sse_state is not None:
+                    now_b = time.time()
+                    elapsed_b = now_b - sse_state['wait_t0']
+                    need_beat = (
+                        (not stream_active and elapsed_b >= SSE_KEEPALIVE_DELAY_S and (now_b - sse_state['last_beat']) >= SSE_KEEPALIVE_INTERVAL_S)
+                        or (not stream_active and elapsed_b >= SSE_KEEPALIVE_DELAY_S and sse_state['last_beat'] <= sse_state['wait_t0'] + 0.1)
+                        or (stream_active and (now_b - sse_state['last_beat']) >= SSE_KEEPALIVE_INTERVAL_S)
+                    )
+                    if need_beat:
+                        sse_state['last_beat'] = now_b
+                        phase_lbl = 'keepalive' if stream_active else 'prefill'
+                        try:
+                            self.chunk((': %s wait=%ds req=%s\n\n' % (phase_lbl, int(elapsed_b), req_id)).encode('utf-8'))
+                            self.wfile.flush()
+                        except OSError:
+                            self._abort_upstream(conn, up_sock, resp)
+                            self.close_connection = True
+                            return self._make_meta(
+                                499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms,
+                                ttft_ms=ttft_ms, reason='client_disconnected_streaming' if stream_active else 'client_disconnected_prefill',
+                            )
+                continue
+
+            if kind == 'eof':
+                if chunked:
+                    self.wfile.write(b'0\r\n\r\n')
+                    self.wfile.flush()
+                tokens, tps = iq_mod.extract_usage_from_payload(bytes(tail))
+                if tps is None and tokens and ttft_ms is not None:
+                    gen_s = max(0.05, (time.time() - t_sent) - ttft_ms / 1000.0)
+                    if gen_s > 0.1 and tokens > 2:
+                        tps = round(tokens / gen_s, 2)
+                out_ok = 200 <= resp.status < 400
+                return self._make_meta(
+                    resp.status,
+                    'ok' if out_ok else 'upstream_error',
+                    req_id=req_id, model=model, queue_ms=queue_ms,
+                    ttft_ms=ttft_ms, tokens=tokens, tok_per_s=tps,
+                    reason='' if out_ok else ('upstream_http_%d' % resp.status),
+                )
+
+            if kind == 'err':
+                self.close_connection = True
+                err_name = payload.__class__.__name__
+                if chunked and stream:
+                    try:
+                        err_ev = error_obj(502, 'upstream stream interrupted (%s, req=%s)' % (err_name, req_id), 'upstream_error')
+                        self.chunk(b'data: ' + json.dumps(err_ev).encode('utf-8') + b'\n\n')
+                        self.wfile.write(b'0\r\n\r\n')
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                return self._make_meta(
+                    502, 'tunnel_error', req_id=req_id, model=model, queue_ms=queue_ms,
+                    ttft_ms=ttft_ms, reason='stream_err:' + err_name,
+                )
+
+            # kind == 'data'
+            if not stream_active:
+                stream_active = True
+                ttft_ms = (time.time() - t_sent) * 1000.0
+                if ireq is not None:
+                    self.server.mgr.queue.mark_streaming(ireq)
+            if sse_state is not None:
+                sse_state['last_beat'] = time.time()
+            if len(tail) + len(payload) <= 16384:
+                tail.extend(payload)
+            else:
+                tail = (tail + payload)[-16384:]
+            try:
+                if chunked:
+                    self.chunk(payload)
+                else:
+                    self.wfile.write(payload)
+                self.wfile.flush()
+            except OSError:
+                self._abort_upstream(conn, up_sock, resp)
+                self.close_connection = True
+                return self._make_meta(
+                    499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms,
+                    ttft_ms=ttft_ms, reason='client_disconnected_streaming',
+                )
 
     def pipe(self, resp, chunked):
         while True:
@@ -3012,6 +3733,7 @@ def ensure_local_state():
             rc, out = run([keygen, '-q', '-t', 'ed25519', '-N', '', '-C', 'llm-ds41', '-f', SSH_KEY], 30)
             if rc:
                 log('ssh-keygen warning: ' + out[-200:], echo=False)
+    harden_ssh_key_permissions(SSH_KEY)
     try:
         write_opencode()
     except Exception:
@@ -3094,6 +3816,7 @@ def setup():
         rc, out = run([find_tool('ssh-keygen'), '-q', '-t', 'ed25519', '-N', '', '-C', 'llm-ds41', '-f', SSH_KEY], 30)
         if rc:
             sys.exit('ssh-keygen failed: ' + out)
+    harden_ssh_key_permissions(SSH_KEY)
     write_opencode()
     return bal
 

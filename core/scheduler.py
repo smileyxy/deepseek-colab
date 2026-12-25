@@ -18,9 +18,9 @@ TIME_RE = re.compile(r'^([01]\d|2[0-3]):([0-5]\d)$')
 VALID_REPEATS = ('daily', 'workdays', 'weekends', 'custom', 'once')
 VALID_BACKOFF_PROFILES = ('gentle', 'balanced', 'fast')
 BACKOFF_LABELS = {
-    'gentle': '温和 (90–150s)',
-    'balanced': '均衡 (20–35s)',
-    'fast': '极速 (8–15s)',
+    'gentle': '温和 (35–55s / 90–150s，连503渐缓至240s)',
+    'balanced': '均衡 (20–35s，连503渐缓至90s)',
+    'fast': '极速 (8–15s，连503渐缓至45s)',
 }
 STALE_IN_PROGRESS_STATUSES = (
     '正在排队抢卡',

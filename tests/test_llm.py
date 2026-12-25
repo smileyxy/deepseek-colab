@@ -527,12 +527,20 @@ class UnitTests(unittest.TestCase):
         old = dict(os.environ)
         os.environ.update(LLM_STATE=state, LLM_VM_DIR=VM_DIR, LLM_COLAB=FAKE_COLAB, LLM_SESSION='unit')
         os.environ.pop('LLM_SSH_CMD', None)
+        cls._prev_llm = sys.modules.pop('llm', None)
         try:
             sys.path.insert(0, ROOT)
             cls.llm = importlib.import_module('llm')
         finally:
             os.environ.clear()
             os.environ.update(old)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._prev_llm is not None:
+            sys.modules['llm'] = cls._prev_llm
+        else:
+            sys.modules.pop('llm', None)
 
     def test_setup_outputs(self):
         L = self.llm

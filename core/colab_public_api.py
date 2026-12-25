@@ -1,0 +1,915 @@
+"""Colab Public API (colaboratory.googleapis.com) LRO adapter & zero-gcloud free GCP quota project setup.
+
+Aligned with googlecolab/google-colab-cli PR #260 (Public API assign/list/get/unassign) and
+PR #368 (quota_project settings), providing:
+- Full asynchronous LRO runtime creation (`POST /v1beta/runtimes` + `GET /v1/operations/...:wait`),
+  eliminating the ~30s synchronous gateway timeout HTTP 503 on legacy `POST /tun/m/assign`.
+- Structured gRPC-to-HTTP error mapping (429 RESOURCE_EXHAUSTED, 412 FAILED_PRECONDITION, etc.).
+- Full lifecycle on Public API: list (`GET /v1beta/runtimes`), get/refresh (`GET /v1beta/{name}`),
+  and delete (`DELETE /v1beta/{name}?allowMissing=true`).
+- Forward compatibility with future google-colab-cli 1.0.0: auto-delegates when the installed
+  `colab_cli.client.Client` natively implements `_assign_public` + `quota_project`.
+- Zero-gcloud, zero-billing-card free GCP quota project initialization using the existing
+  Colab OAuth2 token (`cloud-platform` + `colaboratory` scopes).
+"""
+import datetime as dt
+import json
+import os
+import re
+import secrets
+import time
+import uuid
+from urllib.parse import urljoin, urlparse
+
+PUBLIC_API_BASE = 'https://colaboratory.googleapis.com'
+CRM_API_BASE = 'https://cloudresourcemanager.googleapis.com'
+SERVICE_USAGE_BASE = 'https://serviceusage.googleapis.com'
+COLAB_SERVICE_NAME = 'colaboratory.googleapis.com'
+DRIVE_SERVICE_NAME = 'drive.googleapis.com'
+CLIENT_AGENT = 'colab-cli'
+PROJECT_PREFIX = 'colab-cli-public-api-'
+
+# Exact gRPC code -> HTTP status mapping matching google-colab-cli PR #260
+GRPC_TO_HTTP_STATUS = {
+    3: 400,   # INVALID_ARGUMENT
+    4: 504,   # DEADLINE_EXCEEDED
+    5: 404,   # NOT_FOUND
+    6: 409,   # ALREADY_EXISTS
+    7: 403,   # PERMISSION_DENIED
+    8: 429,   # RESOURCE_EXHAUSTED
+    9: 412,   # FAILED_PRECONDITION
+    13: 500,  # INTERNAL
+    14: 503,  # UNAVAILABLE
+    16: 401,  # UNAUTHENTICATED
+}
+
+_PROJECT_ID_RE = re.compile(r'^[a-z][a-z0-9-]{4,28}[a-z0-9]$')
+
+
+def default_colab_config_dir():
+    return os.path.expanduser(os.path.join('~', '.config', 'colab-cli'))
+
+
+def default_public_api_config_path():
+    return os.path.join(default_colab_config_dir(), 'public_api.json')
+
+
+def default_cli_settings_path():
+    return os.path.join(default_colab_config_dir(), 'settings.json')
+
+
+def validate_project_id(project_id):
+    pid = str(project_id or '').strip()
+    if not pid or not _PROJECT_ID_RE.match(pid):
+        raise ValueError(
+            'GCP 项目 ID 格式无效（需为 6–30 位小写字母、数字或连字符，以小写字母开头且不以连字符结尾）'
+        )
+    return pid
+
+
+def _atomic_write_json(path, obj):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = '%s.%d.tmp' % (path, os.getpid())
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)
+    fd = os.open(tmp, flags, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write((json.dumps(obj, indent=2, ensure_ascii=False) + '\n').encode('utf-8'))
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _cli_supports_native_quota_project():
+    """Return True when installed google-colab-cli (>= 1.0) natively supports Settings.quota_project."""
+    try:
+        from colab_cli.state import Settings
+        fields = getattr(Settings, 'model_fields', None) or getattr(Settings, '__fields__', {})
+        return 'quota_project' in fields
+    except Exception:
+        return False
+
+
+def load_public_api_config(config_path=None, cli_settings_path=None):
+    """Load persisted Public API quota_project config, falling back to official CLI settings.json."""
+    cfg_path = config_path or default_public_api_config_path()
+    cli_path = cli_settings_path or default_cli_settings_path()
+    out = {
+        'quota_project': '',
+        'enabled': True,
+        'public_api_supported': None,
+        'verified_at': '',
+    }
+    # Check official CLI settings.json first (e.g. if user ran future CLI 1.0 `colab init-gcp-project`)
+    if cli_path and os.path.isfile(cli_path):
+        try:
+            with open(cli_path, 'r', encoding='utf-8') as f:
+                cobj = json.load(f)
+            if isinstance(cobj, dict):
+                qp = str(cobj.get('quota_project') or '').strip()
+                if qp:
+                    out['quota_project'] = qp
+                if cobj.get('public_api_supported') is not None:
+                    out['public_api_supported'] = bool(cobj['public_api_supported'])
+        except (OSError, ValueError):
+            pass
+
+    # Overlay dedicated public_api.json (not stripped by colab-cli 0.8.1 update-check saves)
+    if cfg_path and os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, 'r', encoding='utf-8') as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                qp = str(obj.get('quota_project') or '').strip()
+                if qp:
+                    out['quota_project'] = qp
+                if 'enabled' in obj:
+                    out['enabled'] = bool(obj['enabled'])
+                if obj.get('public_api_supported') is not None:
+                    out['public_api_supported'] = bool(obj['public_api_supported'])
+                if obj.get('verified_at'):
+                    out['verified_at'] = str(obj['verified_at'])
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def save_public_api_config(
+    quota_project,
+    enabled=True,
+    public_api_supported=True,
+    verified_at='',
+    config_path=None,
+    cli_settings_path=None,
+):
+    """Persist Public API quota_project safely for 0.8.1 and forward-compatibly for 1.0.0."""
+    qp = str(quota_project or '').strip()
+    if qp:
+        qp = validate_project_id(qp)
+    cfg_path = config_path or default_public_api_config_path()
+    cli_path = cli_settings_path or default_cli_settings_path()
+    payload = {
+        'quota_project': qp,
+        'enabled': bool(enabled),
+        'public_api_supported': public_api_supported,
+        'verified_at': verified_at or dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+    }
+    _atomic_write_json(cfg_path, payload)
+
+    # Forward-compatible sync into ~/.config/colab-cli/settings.json:
+    # Only set use_public_api=True in CLI's own settings.json when installed CLI natively supports
+    # quota_project (1.0.0+), because 0.8.1 doesn't send x-goog-user-project and would 403 on plain CLI calls.
+    try:
+        cli_obj = {}
+        if cli_path and os.path.isfile(cli_path):
+            with open(cli_path, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cli_obj = loaded
+        if qp:
+            cli_obj['quota_project'] = qp
+        if public_api_supported is not None:
+            cli_obj['public_api_supported'] = bool(public_api_supported)
+        if _cli_supports_native_quota_project():
+            cli_obj['use_public_api'] = bool(enabled and qp)
+        if cli_path:
+            _atomic_write_json(cli_path, cli_obj)
+    except Exception:
+        pass
+    return payload
+
+
+def normalize_proxy_url(url):
+    return url.rstrip('/') if isinstance(url, str) else ''
+
+
+def _parse_expire_seconds(expire_time_str):
+    if not expire_time_str:
+        return 3600
+    try:
+        parsed = dt.datetime.fromisoformat(str(expire_time_str).replace('Z', '+00:00'))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return max(0, int((parsed - dt.datetime.now(dt.timezone.utc)).total_seconds()))
+    except Exception:
+        return 3600
+
+
+def _map_public_spec(spec):
+    """Map Public API runtimeSpec dict to (variant_name, accelerator_str, shape_name)."""
+    spec = spec if isinstance(spec, dict) else {}
+    v_raw = str(spec.get('variant') or 'VARIANT_CPU').upper()
+    if 'GPU' in v_raw:
+        variant = 'GPU'
+    elif 'TPU' in v_raw:
+        variant = 'TPU'
+    else:
+        variant = 'DEFAULT'
+    acc = str(spec.get('accelerator') or 'NONE').upper()
+    if not acc:
+        acc = 'NONE'
+    s_raw = str(spec.get('shape') or 'SHAPE_STANDARD').upper()
+    shape = 'HIGH_RAM' if 'HIGHMEM' in s_raw or 'HIGH_RAM' in s_raw else 'STANDARD'
+    return variant, acc, shape
+
+
+class _EnumLike:
+    def __init__(self, name, value=None):
+        self.name = str(name)
+        self.value = self.name if value is None else value
+
+    def __str__(self):
+        return str(self.value)
+
+
+class PublicProxyInfo:
+    """Duck-type compatible with colab_cli.client.RuntimeProxyInfo."""
+
+    def __init__(self, url, token, token_expires_in_seconds=3600):
+        self.url = str(url or '')
+        self.token = str(token or '')
+        self.token_expires_in_seconds = int(token_expires_in_seconds or 3600)
+
+    def expires_at(self):
+        return dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=self.token_expires_in_seconds)
+
+
+class PublicListedAssignment:
+    """Duck-type compatible with colab_cli.client.ListedAssignment (+ PR #260 .name)."""
+
+    def __init__(self, name, endpoint, accelerator, variant_name, shape_name, proxy_info):
+        self.name = str(name or '')
+        # Fallback to runtime_id when COLAB_INTERNAL connectionInfo.endpoint is omitted
+        self.endpoint = str(endpoint or '') or self.name.replace('runtimes/', '', 1)
+        self.accelerator = _EnumLike(accelerator, accelerator)
+        v_int = {'DEFAULT': 0, 'GPU': 1, 'TPU': 2}.get(variant_name, 0)
+        self.variant = _EnumLike(variant_name, v_int)
+        s_int = 1 if shape_name == 'HIGH_RAM' else 0
+        self.machine_shape = _EnumLike(shape_name, s_int)
+        self.runtime_proxy_info = proxy_info
+
+
+class PublicAssignResult:
+    """Duck-type compatible with colab_cli.client.PostAssignmentResponse / Assignment."""
+
+    def __init__(self, runtime_name, endpoint, accelerator, variant_name, proxy_info):
+        self.runtime_name = str(runtime_name or '')
+        self.endpoint = str(endpoint or '') or self.runtime_name.replace('runtimes/', '', 1)
+        self.accelerator = _EnumLike(accelerator, accelerator)
+        v_int = {'DEFAULT': 0, 'GPU': 1, 'TPU': 2}.get(variant_name, 0)
+        self.variant = _EnumLike(variant_name, v_int)
+        self.runtime_proxy_info = proxy_info
+
+
+def _build_scoped_session(base_session, quota_project):
+    """Return an AuthorizedSession pinned to `quota_project` without mutating the base session."""
+    if not quota_project or base_session is None:
+        return base_session
+    creds = getattr(base_session, 'credentials', None)
+    if creds is not None and hasattr(creds, 'with_quota_project'):
+        try:
+            from google.auth.transport.requests import AuthorizedSession
+            return AuthorizedSession(creds.with_quota_project(quota_project))
+        except Exception:
+            pass
+    return base_session
+
+
+class PublicApiError(Exception):
+    """HTTP/gRPC error raised by PublicApiClient, duck-compatible with ColabRequestError."""
+
+    def __init__(self, message, status_code=500, grpc_code=None, response=None, response_body=''):
+        super().__init__(message)
+        self.status_code = int(status_code or 500)
+        self.grpc_code = grpc_code
+        self.response = response
+        self.response_body = str(response_body or '')
+
+
+class PublicApiClient:
+    """Official Colab Public API (colaboratory.googleapis.com) client compatible with 0.8.1 and 1.0.0."""
+
+    def __init__(
+        self,
+        session,
+        quota_project,
+        legacy_client=None,
+        base_url=PUBLIC_API_BASE,
+        too_many_exc_cls=None,
+        request_exc_cls=None,
+        clock_fn=time.time,
+        sleep_fn=time.sleep,
+        log_fn=None,
+    ):
+        self.quota_project = str(quota_project or '').strip()
+        self.base_url = str(base_url or PUBLIC_API_BASE).rstrip('/')
+        self.base_session = session
+        self.session = _build_scoped_session(session, self.quota_project)
+        self.legacy_client = legacy_client
+        self._too_many_exc_cls = too_many_exc_cls
+        self._request_exc_cls = request_exc_cls
+        self._clock = clock_fn
+        self._sleep = sleep_fn
+        self._log = log_fn or (lambda msg: None)
+        self.use_public_api = True
+
+        # Auto-detect future google-colab-cli 1.0.0 native Public API implementation
+        self._native_v1 = bool(
+            legacy_client is not None
+            and hasattr(legacy_client, '_assign_public')
+            and hasattr(legacy_client, '_unassign_public')
+            and getattr(legacy_client, 'use_public_api', False)
+            and getattr(legacy_client, 'quota_project', None)
+        )
+
+    def _raise_too_many(self, msg):
+        if self._too_many_exc_cls is not None:
+            raise self._too_many_exc_cls(msg)
+        try:
+            from colab_cli.client import TooManyAssignmentsError
+            raise TooManyAssignmentsError(msg)
+        except ImportError:
+            raise PublicApiError(msg, status_code=412, grpc_code=9)
+
+    def _raise_request_error(self, msg, status_code, response=None, response_body='', grpc_code=None):
+        if response is None:
+            try:
+                import requests
+                response = requests.Response()
+                response.status_code = int(status_code or 500)
+                response.reason = msg[:200]
+            except Exception:
+                response = type('_Resp', (), {'status_code': int(status_code or 500), 'headers': {}, 'text': str(response_body or msg)})()
+        if self._request_exc_cls is not None:
+            try:
+                err = self._request_exc_cls(msg, request=None, response=response, response_body=response_body)
+            except TypeError:
+                err = self._request_exc_cls(msg)
+                err.response = response
+                err.status_code = int(status_code or 500)
+                err.response_body = response_body
+            err.grpc_code = grpc_code
+            raise err
+        try:
+            from colab_cli.client import ColabRequestError
+            err = ColabRequestError(msg, request=None, response=response, response_body=response_body)
+            err.grpc_code = grpc_code
+            raise err
+        except ImportError:
+            raise PublicApiError(msg, status_code=status_code, grpc_code=grpc_code, response=response, response_body=response_body)
+
+    def _request_json(self, method, path, params=None, json_body=None, timeout=60.0):
+        url = urljoin(self.base_url + '/', path.lstrip('/'))
+        headers = {
+            'Accept': 'application/json',
+            'X-Colab-Client-Agent': CLIENT_AGENT,
+        }
+        if self.quota_project:
+            headers['x-goog-user-project'] = self.quota_project
+        kwargs = {'headers': headers, 'params': params, 'timeout': float(timeout)}
+        if json_body is not None:
+            kwargs['json'] = json_body
+        elif method.upper() == 'POST':
+            kwargs['data'] = b'{}'
+
+        resp = self.session.request(method.upper(), url, **kwargs)
+        text = getattr(resp, 'text', '') or ''
+        ok = bool(getattr(resp, 'ok', False))
+        status_code = int(getattr(resp, 'status_code', 500) or 500)
+        if not ok:
+            reason = getattr(resp, 'reason', '') or ('HTTP %d' % status_code)
+            detail = reason
+            try:
+                err_obj = json.loads(text).get('error') if text else None
+                if isinstance(err_obj, dict) and err_obj.get('message'):
+                    detail = '%s: %s' % (err_obj.get('status') or reason, err_obj['message'])
+            except Exception:
+                pass
+            if status_code == 412:
+                self._raise_too_many(detail)
+            self._raise_request_error(
+                'Public API %s %s failed (%s): %s' % (method.upper(), path, status_code, detail),
+                status_code=status_code,
+                response=resp,
+                response_body=text,
+            )
+        if not text.strip():
+            return {}
+        return json.loads(text)
+
+    def _parse_runtime(self, rt_obj):
+        rt = rt_obj if isinstance(rt_obj, dict) else {}
+        name = str(rt.get('name') or '')
+        conn = rt.get('connectionInfo') or rt.get('connection_info') or {}
+        spec = rt.get('runtimeSpec') or rt.get('runtime_spec') or {}
+        variant_name, acc, shape_name = _map_public_spec(spec)
+        proxy = PublicProxyInfo(
+            url=conn.get('url') or '',
+            token=conn.get('token') or '',
+            token_expires_in_seconds=_parse_expire_seconds(conn.get('expireTime') or conn.get('expire_time')),
+        )
+        ep = str(conn.get('endpoint') or '').strip()
+        return name, ep, acc, variant_name, shape_name, proxy
+
+    def get_consumption_user_info(self):
+        """CCU balance endpoint remains on /tun/m/ccu-info even in official CLI 1.0."""
+        if self.legacy_client is not None and hasattr(self.legacy_client, 'get_consumption_user_info'):
+            return self.legacy_client.get_consumption_user_info()
+        raise RuntimeError('consumption info client unavailable')
+
+    def list_assignments(self):
+        if self._native_v1:
+            return self.legacy_client.list_assignments()
+        data = self._request_json('GET', '/v1beta/runtimes', timeout=30.0)
+        items = data.get('runtimes') or []
+        out = []
+        for r in items:
+            name, ep, acc, variant_name, shape_name, proxy = self._parse_runtime(r)
+            out.append(PublicListedAssignment(name, ep, acc, variant_name, shape_name, proxy))
+        return out
+
+    def get_runtime(self, runtime_name):
+        """Fetch a single Runtime by resource name (`runtimes/r-...` or `r-...`)."""
+        target = str(runtime_name or '').strip()
+        if not target:
+            return None
+        if not target.startswith('runtimes/'):
+            target = 'runtimes/' + target
+        if self._native_v1 and hasattr(self.legacy_client, 'get_runtime'):
+            return self.legacy_client.get_runtime(target)
+        data = self._request_json('GET', '/v1beta/' + target, timeout=30.0)
+        name, ep, acc, variant_name, shape_name, proxy = self._parse_runtime(data)
+        return PublicAssignResult(name, ep, acc, variant_name, proxy)
+
+    def _get_assignment(self, notebook_hash, variant=None, accelerator=None, shape=None):
+        """Ownership reconciliation probe matching allocator's GET /tun/m/assign?nbh=... contract."""
+        runtime_id = 'r-%s' % notebook_hash
+        try:
+            return self.get_runtime('runtimes/' + runtime_id)
+        except Exception as exc:
+            code = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+            if code == 404:
+                return None
+            raise
+
+    def assign(
+        self,
+        notebook_hash,
+        variant=None,
+        accelerator=None,
+        shape=None,
+        cancel_event=None,
+        lro_timeout_s=180.0,
+    ):
+        """Allocate a runtime via Colab Public API asynchronous LRO (`POST /v1beta/runtimes`)."""
+        if self._native_v1:
+            return self.legacy_client.assign(
+                notebook_hash, variant=variant, accelerator=accelerator, shape=shape
+            )
+
+        runtime_id = 'r-%s' % notebook_hash
+        request_id = str(uuid.uuid4())
+        v_str = str(getattr(variant, 'value', variant) or 'DEFAULT').upper()
+        if 'GPU' in v_str:
+            pub_variant = 'VARIANT_GPU'
+        elif 'TPU' in v_str:
+            pub_variant = 'VARIANT_TPU'
+        else:
+            pub_variant = 'VARIANT_CPU'
+
+        pub_acc = str(getattr(accelerator, 'value', accelerator) or 'NONE').upper()
+        s_str = str(getattr(shape, 'name', getattr(shape, 'value', shape)) or 'STANDARD').upper()
+        pub_shape = 'SHAPE_HIGHMEM' if ('HIGH' in s_str or s_str == '1') else 'SHAPE_STANDARD'
+
+        op = self._request_json(
+            'POST',
+            '/v1beta/runtimes',
+            params={'runtimeId': runtime_id, 'requestId': request_id},
+            json_body={
+                'runtimeSpec': {
+                    'variant': pub_variant,
+                    'accelerator': pub_acc,
+                    'shape': pub_shape,
+                }
+            },
+            timeout=45.0,
+        )
+
+        # Poll LRO Operation until done (eliminates the ~30s synchronous gateway cutoff!)
+        op_name = str(op.get('name') or '').lstrip('/')
+        poll_deadline = self._clock() + max(30.0, float(lro_timeout_s))
+        use_wait_suffix = True
+        while not op.get('done'):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError('Public API LRO cancelled by user')
+            if not op_name:
+                break
+            rem = poll_deadline - self._clock()
+            if rem <= 0:
+                self._raise_request_error(
+                    'Timed out waiting for Public API runtime LRO %s' % op_name,
+                    status_code=504,
+                    grpc_code=4,
+                    response_body=json.dumps(op, ensure_ascii=False),
+                )
+            wait_sec = max(5, min(30, int(rem)))
+            try:
+                if use_wait_suffix:
+                    op = self._request_json(
+                        'GET',
+                        '/v1/%s:wait' % op_name,
+                        params={'timeout': '%ds' % wait_sec},
+                        timeout=wait_sec + 15.0,
+                    )
+                else:
+                    self._sleep(min(3.0, max(0.5, rem)))
+                    op = self._request_json('GET', '/v1/%s' % op_name, timeout=30.0)
+            except Exception as poll_exc:
+                pcode = getattr(poll_exc, 'status_code', None) or getattr(getattr(poll_exc, 'response', None), 'status_code', None)
+                if use_wait_suffix and pcode in (404, 405, 501):
+                    use_wait_suffix = False
+                    continue
+                raise
+
+        err = op.get('error')
+        if isinstance(err, dict) and err:
+            gcode = int(err.get('code') or 13)
+            gmsg = str(err.get('message') or 'Public API runtime creation failed')
+            if gcode == 9:
+                self._raise_too_many(gmsg)
+            if gcode == 6:
+                # ALREADY_EXISTS -> idempotent recovery of our exact runtimeId!
+                rt_res = self.get_runtime('runtimes/' + runtime_id)
+                if rt_res is not None:
+                    return rt_res
+            http_code = GRPC_TO_HTTP_STATUS.get(gcode, 503)
+            self._raise_request_error(
+                'Public API LRO failed (gRPC %d / HTTP %d): %s' % (gcode, http_code, gmsg),
+                status_code=http_code,
+                grpc_code=gcode,
+                response_body=json.dumps(op, ensure_ascii=False),
+            )
+
+        rt_dict = op.get('response') if isinstance(op.get('response'), dict) else {}
+        if not rt_dict:
+            # Defensive fallback: fetch by runtimeId if LRO finished with empty response envelope
+            rt_res = self.get_runtime('runtimes/' + runtime_id)
+            if rt_res is not None:
+                return rt_res
+            self._raise_request_error(
+                'Public API LRO completed without runtime payload',
+                status_code=503,
+                response_body=json.dumps(op, ensure_ascii=False),
+            )
+
+        name, ep, acc, variant_name, _shape, proxy = self._parse_runtime(rt_dict)
+        return PublicAssignResult(name, ep, acc, variant_name, proxy)
+
+    def unassign(self, endpoint='', runtime_name=None, url=None):
+        """Delete a runtime via `DELETE /v1beta/{runtime_name}?allowMissing=true`."""
+        if self._native_v1:
+            return self.legacy_client.unassign(endpoint, runtime_name=runtime_name, url=url)
+
+        target = str(runtime_name or '').strip()
+        ep = str(endpoint or '').strip()
+        norm_url = normalize_proxy_url(url)
+
+        if not target:
+            if ep.startswith('runtimes/'):
+                target = ep
+            elif ep.startswith('r-'):
+                target = 'runtimes/' + ep
+            elif ep or norm_url:
+                cur = self.list_assignments()
+                by_ep = {a.endpoint: a.name for a in cur if a.endpoint and a.name}
+                by_url = {
+                    normalize_proxy_url(a.runtime_proxy_info.url): a.name
+                    for a in cur
+                    if a.name and normalize_proxy_url(getattr(a.runtime_proxy_info, 'url', ''))
+                }
+                target = by_ep.get(ep) or by_url.get(norm_url) or ''
+                if not target:
+                    # Already gone on server
+                    return None
+
+        if not target:
+            return None
+        if not target.startswith('runtimes/'):
+            target = 'runtimes/' + target
+        return self._request_json('DELETE', '/v1beta/' + target, params={'allowMissing': 'true'}, timeout=30.0)
+
+
+def probe_public_api_status(creds, config_path=None, cli_settings_path=None, session=None):
+    """Read-only check of Public API readiness & configured free GCP quota project (0 CU, no VM created)."""
+    cfg = load_public_api_config(config_path=config_path, cli_settings_path=cli_settings_path)
+    qp = str(cfg.get('quota_project') or '').strip()
+    out = {
+        'configured': bool(qp),
+        'enabled': bool(cfg.get('enabled', True)),
+        'ready': False,
+        'quota_project': qp,
+        'http_status': None,
+        'runtimes_count': None,
+        'error': '',
+    }
+    if not qp:
+        return out
+    if session is None and creds is not None:
+        from google.auth.transport.requests import AuthorizedSession
+        session = AuthorizedSession(creds)
+    if session is None:
+        return out
+    scoped = _build_scoped_session(session, qp)
+    try:
+        r = scoped.get(
+            PUBLIC_API_BASE + '/v1beta/runtimes',
+            headers={
+                'Accept': 'application/json',
+                'X-Colab-Client-Agent': CLIENT_AGENT,
+                'x-goog-user-project': qp,
+            },
+            timeout=15.0,
+        )
+        out['http_status'] = int(getattr(r, 'status_code', 0) or 0)
+        if getattr(r, 'ok', False):
+            data = json.loads(r.text) if (getattr(r, 'text', '') or '').strip() else {}
+            out['ready'] = True
+            out['runtimes_count'] = len(data.get('runtimes') or [])
+            return out
+        err_msg = getattr(r, 'reason', '') or ('HTTP %s' % out['http_status'])
+        try:
+            em = (json.loads(r.text).get('error') or {}).get('message')
+            if em:
+                err_msg = em
+        except Exception:
+            pass
+        out['error'] = str(err_msg)[:220]
+    except Exception as exc:
+        out['error'] = str(exc)[:220]
+    return out
+
+
+def _poll_gcp_operation(session, base_url, op_name, headers=None, timeout_s=60.0, sleep_fn=time.sleep, clock_fn=time.time):
+    op_path = str(op_name or '').lstrip('/')
+    if not op_path:
+        return {'done': True}
+    url = base_url.rstrip('/') + '/v1/' + op_path
+    deadline = clock_fn() + float(timeout_s)
+    last = {}
+    while clock_fn() < deadline:
+        r = session.get(url, headers=headers or {}, timeout=20.0)
+        if getattr(r, 'ok', False):
+            last = json.loads(r.text) if (r.text or '').strip() else {}
+            if last.get('done'):
+                return last
+        sleep_fn(1.5)
+    return last
+
+
+def list_active_gcp_projects(session):
+    """Return list of {'project_id', 'name'} for active GCP projects visible to the OAuth user."""
+    r = session.get(
+        CRM_API_BASE + '/v1/projects',
+        params={'filter': 'lifecycleState:ACTIVE'},
+        headers={'Accept': 'application/json'},
+        timeout=20.0,
+    )
+    if not getattr(r, 'ok', False):
+        return []
+    data = json.loads(r.text) if (r.text or '').strip() else {}
+    projects = []
+    for p in data.get('projects') or []:
+        pid = str(p.get('projectId') or '').strip()
+        if pid:
+            projects.append({'project_id': pid, 'name': str(p.get('name') or pid)})
+    return projects
+
+
+def init_free_quota_project(
+    creds,
+    existing_project_id='',
+    config_path=None,
+    cli_settings_path=None,
+    base_session=None,
+    sleep_fn=time.sleep,
+    clock_fn=time.time,
+    log_fn=None,
+):
+    """One-click zero-gcloud setup of a free GCP quota project with colaboratory.googleapis.com enabled.
+
+    Idempotent:
+    1. If `existing_project_id` is given, validates and binds it.
+    2. Otherwise reuses an existing active `colab-cli-public-api-*` project if present.
+    3. Otherwise creates `colab-cli-public-api-<8 hex>` (free, no billing account required).
+    4. Enables `colaboratory.googleapis.com` via Service Usage API.
+    5. Verifies read-only `GET /v1beta/runtimes` returns HTTP 200.
+    6. Persists config to `~/.config/colab-cli/public_api.json` (+ forward-compat `settings.json`).
+    """
+    log = log_fn or (lambda msg: None)
+    if base_session is None:
+        from google.auth.transport.requests import AuthorizedSession
+        base_session = AuthorizedSession(creds)
+
+    pid = str(existing_project_id or '').strip()
+    created = False
+    reused = False
+
+    if pid:
+        pid = validate_project_id(pid)
+        reused = True
+        log('public-api init: using specified GCP project %s' % pid)
+    else:
+        projects = list_active_gcp_projects(base_session)
+        existing_dedicated = [p for p in projects if p['project_id'].startswith(PROJECT_PREFIX)]
+        if existing_dedicated:
+            pid = existing_dedicated[0]['project_id']
+            reused = True
+            log('public-api init: reusing existing dedicated project %s' % pid)
+        else:
+            pid = PROJECT_PREFIX + secrets.token_hex(4)
+            log('public-api init: creating free GCP quota project %s' % pid)
+            r_create = base_session.post(
+                CRM_API_BASE + '/v1/projects',
+                headers={'Accept': 'application/json', 'Content-Type': 'application/json'},
+                json={'projectId': pid, 'name': 'Colab CLI Public API'},
+                timeout=30.0,
+            )
+            if not getattr(r_create, 'ok', False):
+                err_txt = getattr(r_create, 'text', '') or ''
+                msg = getattr(r_create, 'reason', '') or ('HTTP %s' % getattr(r_create, 'status_code', ''))
+                try:
+                    em = (json.loads(err_txt).get('error') or {}).get('message')
+                    if em:
+                        msg = em
+                except Exception:
+                    pass
+                avail = [p['project_id'] for p in projects[:5]]
+                hint = ('（可尝试填已有项目 ID：%s）' % ', '.join(avail)) if avail else ''
+                raise RuntimeError('自动创建免费 GCP 项目失败：%s%s' % (msg, hint))
+            op_create = json.loads(r_create.text) if (r_create.text or '').strip() else {}
+            if not op_create.get('done') and op_create.get('name'):
+                op_create = _poll_gcp_operation(
+                    base_session, CRM_API_BASE, op_create['name'], timeout_s=60.0, sleep_fn=sleep_fn, clock_fn=clock_fn
+                )
+            if isinstance(op_create.get('error'), dict) and op_create['error']:
+                raise RuntimeError('创建 GCP 项目失败：%s' % op_create['error'].get('message', op_create['error']))
+            created = True
+            # Brief propagation pause for freshly created GCP project before enabling Service Usage
+            sleep_fn(2.0)
+
+    # Enable BOTH serviceusage.googleapis.com and colaboratory.googleapis.com on the project.
+    # Google's x-goog-user-project quota check requires serviceusage.googleapis.com to be enabled
+    # on the quota project in addition to colaboratory.googleapis.com!
+    for svc_name in ('serviceusage.googleapis.com', COLAB_SERVICE_NAME):
+        ensure_service_enabled(base_session, pid, svc_name, sleep_fn=sleep_fn, clock_fn=clock_fn)
+
+    scoped_sess = _build_scoped_session(base_session, pid)
+
+    # Verify read-only GET /v1beta/runtimes (retry briefly for API enablement propagation)
+    probe_res = None
+    for attempt in range(5):
+        r_chk = scoped_sess.get(
+            PUBLIC_API_BASE + '/v1beta/runtimes',
+            headers={
+                'Accept': 'application/json',
+                'X-Colab-Client-Agent': CLIENT_AGENT,
+                'x-goog-user-project': pid,
+            },
+            timeout=15.0,
+        )
+        if getattr(r_chk, 'ok', False):
+            data = json.loads(r_chk.text) if (r_chk.text or '').strip() else {}
+            probe_res = {
+                'configured': True,
+                'enabled': True,
+                'ready': True,
+                'quota_project': pid,
+                'http_status': int(getattr(r_chk, 'status_code', 200)),
+                'runtimes_count': len(data.get('runtimes') or []),
+                'error': '',
+            }
+            break
+        err_txt = getattr(r_chk, 'text', '') or ''
+        p_err = getattr(r_chk, 'reason', '') or ('HTTP %s' % getattr(r_chk, 'status_code', ''))
+        try:
+            em = (json.loads(err_txt).get('error') or {}).get('message')
+            if em:
+                p_err = em
+        except Exception:
+            pass
+        probe_res = {
+            'configured': True,
+            'enabled': True,
+            'ready': False,
+            'quota_project': pid,
+            'http_status': int(getattr(r_chk, 'status_code', 0) or 0),
+            'runtimes_count': None,
+            'error': p_err,
+        }
+        if attempt < 4:
+            sleep_fn(3.0)
+
+    if not probe_res.get('ready'):
+        raise RuntimeError(
+            '项目 %s 已启用 %s，但只读验通仍失败 (HTTP %s)：%s'
+            % (pid, COLAB_SERVICE_NAME, probe_res.get('http_status'), probe_res.get('error'))
+        )
+
+    save_public_api_config(
+        quota_project=pid,
+        enabled=True,
+        public_api_supported=True,
+        config_path=config_path,
+        cli_settings_path=cli_settings_path,
+    )
+    action_txt = '已自动创建免费 GCP 配额项目' if created else '已绑定免费 GCP 配额项目'
+    return {
+        'ok': True,
+        'quota_project': pid,
+        'created': created,
+        'reused': reused,
+        'verified': True,
+        'runtimes_count': probe_res.get('runtimes_count', 0),
+        'public_api': probe_res,
+        'message': '%s %s 并启用 Colab Public API，只读连通验通 (HTTP 200)。' % (action_txt, pid),
+    }
+
+
+def ensure_service_enabled(base_session, project_id, service_name, sleep_fn=time.sleep, clock_fn=time.time):
+    """Enable a free Google API service (e.g. colaboratory.googleapis.com / drive.googleapis.com) on a GCP project."""
+    pid = validate_project_id(project_id)
+    scoped_sess = _build_scoped_session(base_session, pid)
+    base_hdrs = {'Accept': 'application/json', 'Content-Type': 'application/json'}
+    scoped_hdrs = {'Accept': 'application/json', 'Content-Type': 'application/json', 'x-goog-user-project': pid}
+    enable_url = '%s/v1/projects/%s/services/%s:enable' % (SERVICE_USAGE_BASE, pid, service_name)
+    last_en_err = ''
+    use_scoped_for_enable = False
+    for attempt in range(8):
+        cur_sess = scoped_sess if use_scoped_for_enable else base_session
+        cur_hdrs = scoped_hdrs if use_scoped_for_enable else base_hdrs
+        r_en = cur_sess.post(enable_url, headers=cur_hdrs, json={}, timeout=30.0)
+        if getattr(r_en, 'ok', False):
+            op_en = json.loads(r_en.text) if (r_en.text or '').strip() else {}
+            if not op_en.get('done') and op_en.get('name'):
+                op_en = _poll_gcp_operation(
+                    cur_sess,
+                    SERVICE_USAGE_BASE,
+                    op_en['name'],
+                    headers={'Accept': 'application/json', **({'x-goog-user-project': pid} if use_scoped_for_enable else {})},
+                    timeout_s=60.0,
+                    sleep_fn=sleep_fn,
+                    clock_fn=clock_fn,
+                )
+            if isinstance(op_en.get('error'), dict) and op_en['error']:
+                last_en_err = str(op_en['error'].get('message') or op_en['error'])
+            else:
+                return True
+        else:
+            err_txt = getattr(r_en, 'text', '') or ''
+            last_en_err = getattr(r_en, 'reason', '') or ('HTTP %s' % getattr(r_en, 'status_code', ''))
+            try:
+                em = (json.loads(err_txt).get('error') or {}).get('message')
+                if em:
+                    last_en_err = em
+            except Exception:
+                pass
+            if (not use_scoped_for_enable) and ('quota project' in last_en_err.lower() or 'x-goog-user-project' in last_en_err.lower()):
+                use_scoped_for_enable = True
+                continue
+        if attempt < 7:
+            sleep_fn(3.0)
+    raise RuntimeError(
+        '项目 %s 启用 %s 失败：%s（也可在 Google Cloud Console 手动启用后重试）'
+        % (pid, service_name, last_en_err)
+    )
+
+
+def wrap_state_for_public_api(state_obj, config_path=None, cli_settings_path=None, require_public_api=True, log_fn=None):
+    """Wrap `colab_cli.common.state` so `.client` uses PublicApiClient when configured.
+
+    When `require_public_api=True` and `LLM_COLAB_ALLOW_LEGACY_ASSIGN != '1'`, raises a clear
+    RuntimeError if no free GCP quota project is configured yet (preventing silent fallback
+    into the broken 30s-timeout legacy `/tun/m/assign` HTTP 503 path).
+    """
+    allow_legacy = os.environ.get('LLM_COLAB_ALLOW_LEGACY_ASSIGN', '').strip() == '1'
+    cfg = load_public_api_config(config_path=config_path, cli_settings_path=cli_settings_path)
+    qp = str(cfg.get('quota_project') or '').strip()
+    if not qp or not cfg.get('enabled', True):
+        if require_public_api and not allow_legacy:
+            raise RuntimeError(
+                'Colab Public API 尚未初始化免费 GCP 配额项目（已拦截旧 /tun/m/assign 30s-503 通道）。'
+                '请在控制台「密钥 → Google Colab CLI 账号授权」点击「一键开通 Public API」完成免费配置。'
+            )
+        return state_obj, False
+
+    base_client = state_obj.client
+    pub_client = PublicApiClient(
+        session=base_client.session,
+        quota_project=qp,
+        legacy_client=base_client,
+        log_fn=log_fn,
+    )
+    state_obj._client = pub_client
+    return state_obj, True

@@ -9,7 +9,7 @@ pyw = repoRoot & "\desktop\.venv\Scripts\pythonw.exe"
 app = repoRoot & "\desktop\win_app.py"
 sh.CurrentDirectory = repoRoot
 If fso.FileExists(pyw) Then
-    sh.Run """" & pyw & """ """ & app & """", 0, False
+    sh.Run """" & pyw & """ """ & app & """", 1, False
 Else
     psCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ""Set-Location -LiteralPath '" & repoRoot & "'; & '.\desktop\setup_desktop.ps1'; & '.\desktop\create_shortcut.ps1'; Start-Process -FilePath '.\desktop\.venv\Scripts\pythonw.exe' -ArgumentList '.\desktop\win_app.py' -WorkingDirectory '" & repoRoot & "'"""
     sh.Run psCmd, 1, False

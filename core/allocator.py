@@ -92,11 +92,19 @@ def _acc_value(obj):
     return str(getattr(raw, 'value', raw) or '').upper()
 
 
-def _safe_unassign(client, endpoints, log_fn):
+def _safe_unassign(client, endpoints, log_fn, runtime_names=None):
+    rt_map = dict(runtime_names or {})
     for ep in list(endpoints):
+        rt = rt_map.get(ep) or ''
         try:
-            client.unassign(ep)
-            log_fn('allocator: unassigned endpoint %s' % ep)
+            if rt:
+                try:
+                    client.unassign(ep, runtime_name=rt)
+                except TypeError:
+                    client.unassign(ep)
+            else:
+                client.unassign(ep)
+            log_fn('allocator: unassigned endpoint %s%s' % (ep, (' (%s)' % rt) if rt else ''))
         except Exception as exc:
             log_fn('allocator warn: unassign %s failed: %r' % (ep, exc))
 
@@ -425,6 +433,7 @@ def grab_with_client(
                 'ok': True,
                 'adopted': True,
                 'endpoint': getattr(existing, 'endpoint', ''),
+                'runtime_name': getattr(live, 'name', '') or getattr(existing, 'runtime_name', '') or '',
                 'balance': balance,
                 'vram_info': gpu,
                 'attempts': 0,
@@ -514,6 +523,7 @@ def grab_with_client(
                             'ok': True,
                             'adopted': True,
                             'endpoint': getattr(ex2, 'endpoint', ''),
+                            'runtime_name': getattr(live2, 'name', '') or getattr(ex2, 'runtime_name', '') or '',
                             'balance': balance,
                             'vram_info': gpu,
                             'attempts': attempt - 1,
@@ -556,12 +566,21 @@ def grab_with_client(
                 nbh_history.append(str(nbh))
                 on_status('requesting %s (attempt #%d, waited %ds)' % (gpu, attempt, int(clock_fn() - start_t)))
                 try:
-                    res = state_obj.client.assign(
-                        nbh,
-                        variant=variant_enum.GPU,
-                        accelerator=target_acc,
-                        shape=shape,
-                    )
+                    assign_kw = {
+                        'variant': variant_enum.GPU,
+                        'accelerator': target_acc,
+                        'shape': shape,
+                    }
+                    if getattr(state_obj.client, 'use_public_api', False) and cancel_event is not None:
+                        try:
+                            res = state_obj.client.assign(nbh, cancel_event=cancel_event, **assign_kw)
+                        except TypeError:
+                            res = state_obj.client.assign(nbh, **assign_kw)
+                    else:
+                        res = state_obj.client.assign(nbh, **assign_kw)
+                except InterruptedError:
+                    safe_clear = _inspect_after_cancel()
+                    raise AllocationError('allocation cancelled', code=130, safe_to_clear_nbh=safe_clear)
                 except exc_too_many:
                     consecutive_503 = 0
                     cur_list = state_obj.client.list_assignments()
@@ -589,6 +608,14 @@ def grab_with_client(
                     code = status_code_fn(exc) if status_code_fn else getattr(exc, 'status_code', None)
                     if code == 400:
                         raise AllocationError('no entitlement or quota for %s (HTTP 400)' % gpu, code=6, safe_to_clear_nbh=True)
+                    if code in (401, 403):
+                        snippet = _extract_error_snippet(exc)
+                        note = (' | ' + snippet) if snippet else ''
+                        raise AllocationError(
+                            'Colab API 鉴权或配额项目受拒 (HTTP %s)%s — 请检查登录授权或「一键开通 Public API」' % (code, note),
+                            code=6,
+                            safe_to_clear_nbh=True,
+                        )
                     if code in (429, 500, 502, 503, 504):
                         snippet = _extract_error_snippet(exc)
                         note = (' | ' + snippet) if snippet else ''
@@ -659,19 +686,22 @@ def grab_with_client(
             consecutive_503 = 0
 
             assigned_ep = res.endpoint
+            assigned_rt_name = str(getattr(res, 'runtime_name', '') or getattr(res, 'name', '') or '')
             assigned_acc = _acc_value(res)
             if not assigned_acc:
                 try:
                     for a in state_obj.client.list_assignments():
-                        if a.endpoint == assigned_ep:
+                        if a.endpoint == assigned_ep or (assigned_rt_name and getattr(a, 'name', '') == assigned_rt_name):
                             assigned_acc = _acc_value(a)
+                            if not assigned_rt_name:
+                                assigned_rt_name = str(getattr(a, 'name', '') or '')
                             break
                 except Exception:
                     pass
 
             if assigned_acc and assigned_acc != gpu:
                 log('allocator: downgrade detected (%s != %s), unassigning %s immediately' % (assigned_acc, gpu, assigned_ep))
-                _safe_unassign(state_obj.client, {assigned_ep}, log)
+                _safe_unassign(state_obj.client, {assigned_ep}, log, runtime_names={assigned_ep: assigned_rt_name})
                 nbh = rotate_nbh(nbh_file, session) if nbh_file else uuid.uuid4()
                 delay = jitter_delay(attempt, rng=rng, backoff_profile=backoff_profile, now_ts=clock_fn())
                 err_obj = AllocationError('received downgraded GPU %s instead of %s' % (assigned_acc, gpu), code=9)
@@ -696,7 +726,7 @@ def grab_with_client(
             if exp_at.tzinfo is None:
                 exp_at = exp_at.replace(tzinfo=dt.timezone.utc)
 
-            sess_state = session_state_cls(
+            sess_kw = dict(
                 name=session,
                 token=token,
                 url=url,
@@ -706,6 +736,13 @@ def grab_with_client(
                 accelerator=target_acc.value,
                 machine_shape=shape_enum.HIGH_RAM.name if shape == shape_enum.HIGH_RAM else shape_enum.STANDARD.name,
             )
+            if assigned_rt_name:
+                try:
+                    sess_state = session_state_cls(runtime_name=assigned_rt_name, **sess_kw)
+                except TypeError:
+                    sess_state = session_state_cls(**sess_kw)
+            else:
+                sess_state = session_state_cls(**sess_kw)
             state_obj.store.add(sess_state)
 
             # Live nvidia-smi verification (structured verdict; NEVER regex-parse error text!)
@@ -714,7 +751,7 @@ def grab_with_client(
                 vram_status, vram_info = _parse_vram_result(verify_vram_fn(session))
                 if vram_status == 'downgrade':
                     log('allocator: confirmed VRAM downgrade (%s), unassigning %s immediately' % (vram_info, assigned_ep))
-                    _safe_unassign(state_obj.client, {assigned_ep}, log)
+                    _safe_unassign(state_obj.client, {assigned_ep}, log, runtime_names={assigned_ep: assigned_rt_name})
                     try:
                         state_obj.store.remove(session)
                     except Exception:
@@ -738,11 +775,14 @@ def grab_with_client(
                         code=10,
                     )
 
-            log('allocator: %s ready (%s, endpoint=%s)' % (gpu, vram_info, assigned_ep))
+            log('allocator: %s ready (%s, endpoint=%s%s)' % (
+                gpu, vram_info, assigned_ep, (', runtime=%s' % assigned_rt_name) if assigned_rt_name else ''
+            ))
             return {
                 'ok': True,
                 'adopted': False,
                 'endpoint': assigned_ep,
+                'runtime_name': assigned_rt_name,
                 'balance': balance,
                 'vram_info': vram_info,
                 'attempts': attempt,
@@ -824,9 +864,17 @@ def run_allocator_subprocess(
         'sys.path.insert(0, %r)\n'
         'from colab_cli.common import state as state_obj\n'
         'from core.allocator import grab_with_client, AllocationError\n'
+        'from core.colab_public_api import wrap_state_for_public_api\n'
         'colab_bin = %r\n'
         'def _emit(tag, msg):\n'
         '    print(tag + str(msg), flush=True)\n'
+        'try:\n'
+        '    _, _using_pub = wrap_state_for_public_api(state_obj, require_public_api=True, log_fn=lambda m: _emit("ALLOC_LOG=", m))\n'
+        '    if _using_pub:\n'
+        '        _emit("ALLOC_LOG=", "allocator: using Colab Public API (colaboratory.googleapis.com LRO, quota_project=" + str(getattr(state_obj.client, "quota_project", "")) + ")")\n'
+        'except RuntimeError as _pub_err:\n'
+        '    print("ALLOC_ERR=" + json.dumps({"message": str(_pub_err), "code": 6, "safe_to_clear_nbh": True}, ensure_ascii=False), flush=True)\n'
+        '    sys.exit(6)\n'
         'def verify_vram(sess):\n'
         '    code = "import json, subprocess\\nr=subprocess.run([\'nvidia-smi\',\'--query-gpu=name,memory.total\',\'--format=csv,noheader,nounits\'],capture_output=True,text=True)\\nif r.returncode==0:\\n    for ln in r.stdout.splitlines():\\n        if \',\' in ln:\\n            p=[x.strip() for x in ln.split(\',\')]\\n            try:\\n                mib=int(float(p[-1]))\\n                print(\'VRAM_JSON=\' + json.dumps({\'name\': p[0], \'mib\': mib}))\\n                break\\n            except ValueError: pass\\nelse:\\n    print(r.stderr.strip() or r.stdout.strip())"\n'
         '    last_err = "nvidia-smi no output"\n'
@@ -940,9 +988,11 @@ def run_allocator_subprocess(
             'sys.path.insert(0, %r)\n'
             'from colab_cli.common import state as state_obj\n'
             'from core.allocator import _acc_value\n'
+            'from core.colab_public_api import wrap_state_for_public_api\n'
             'had_baseline = %r\n'
             'baseline = set(%r)\n'
             'try:\n'
+            '    wrap_state_for_public_api(state_obj, require_public_api=False)\n'
             '    cur = list(state_obj.client.list_assignments())\n'
             '    found = [{"endpoint": getattr(a, "endpoint", ""), "accelerator": _acc_value(a)} for a in cur]\n'
             '    print("CANCEL_CLOUD=" + json.dumps(found), flush=True)\n'
@@ -1010,7 +1060,9 @@ def adopt_external_assignment(
     target = None
     if endpoint:
         for a in assignments:
-            if getattr(a, 'endpoint', '') == endpoint:
+            a_ep = getattr(a, 'endpoint', '')
+            a_name = getattr(a, 'name', '') or ''
+            if a_ep == endpoint or a_name == endpoint or a_name == ('runtimes/' + endpoint):
                 target = a
                 break
         if target is None:
@@ -1075,12 +1127,14 @@ def adopt_external_assignment(
             raise AllocationError('接管实例显存验真失败（未释放你的云端实例）：%s' % vram_info, code=10)
 
     clear_persisted_nbh(nbh_file)
+    rt_name = str(getattr(target, 'name', '') or '')
     log('allocator: adopted external %s assignment %s (%s) as session [%s]' % (gpu, target.endpoint, vram_info, session))
     return {
         'ok': True,
         'adopted': True,
         'adopted_external': True,
         'endpoint': target.endpoint,
+        'runtime_name': rt_name,
         'accelerator': actual_acc,
         'machine_shape': str(shape_str).upper(),
         'vram_info': vram_info,
@@ -1104,6 +1158,8 @@ def run_adopt_subprocess(
         'sys.path.insert(0, %r)\n'
         'from colab_cli.common import state as state_obj\n'
         'from core.allocator import adopt_external_assignment, AllocationError\n'
+        'from core.colab_public_api import wrap_state_for_public_api\n'
+        'wrap_state_for_public_api(state_obj, require_public_api=False)\n'
         'colab_bin = %r\n'
         'def _emit(tag, msg):\n'
         '    print(tag + str(msg), flush=True)\n'
@@ -1176,20 +1232,174 @@ def run_adopt_subprocess(
     raise AllocationError('adopt subprocess failed (%s): %s' % (proc.returncode, (proc.stdout or '')[-300:]), code=proc.returncode or 1)
 
 
-def run_unassign_endpoints_subprocess(colab_py, endpoints):
-    """Unassign one or more cloud endpoints (including unmanaged [?] web runtimes) cleanly via OAuth2 API."""
-    eps = [str(e).strip() for e in (endpoints or []) if str(e).strip()]
-    if not eps or not colab_py:
-        return []
+def run_list_runtimes_subprocess(colab_py, session_name='llm', timeout=30):
+    """List active cloud runtimes via Public API first (fallback legacy), refreshing local proxy token.
+
+    Returns dict:
+      {'ok': bool, 'via_public_api': bool, 'session_alive': bool, 'matched_endpoint': str,
+       'matched_runtime_name': str, 'orphans': list[dict], 'assignments': list[dict], 'error': str}
+    """
+    if not colab_py:
+        return {'ok': False, 'error': 'colab python not found'}
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     helper_code = (
         'import json, sys\n'
+        'sys.path.insert(0, %r)\n'
+        'from colab_cli.common import state as state_obj, _apply_proxy_info\n'
+        'from core.allocator import _acc_value\n'
+        'from core.colab_public_api import wrap_state_for_public_api, normalize_proxy_url\n'
+        'sess_name = %r\n'
+        'try:\n'
+        '    _, via_pub = wrap_state_for_public_api(state_obj, require_public_api=False)\n'
+        '    local_s = state_obj.store.list()\n'
+        '    assignments = list(state_obj.client.list_assignments())\n'
+        '    by_ep = {getattr(s, "endpoint", ""): (n, s) for n, s in local_s.items() if getattr(s, "endpoint", "")}\n'
+        '    by_url = {normalize_proxy_url(getattr(s, "url", "")): (n, s) for n, s in local_s.items() if normalize_proxy_url(getattr(s, "url", ""))}\n'
+        '    out_items = []\n'
+        '    orphans = []\n'
+        '    matched_ep = ""\n'
+        '    matched_rt = ""\n'
+        '    sess_alive = False\n'
+        '    for a in assignments:\n'
+        '        ep = str(getattr(a, "endpoint", "") or "")\n'
+        '        rt_name = str(getattr(a, "name", "") or "")\n'
+        '        acc = _acc_value(a)\n'
+        '        raw_v = getattr(a, "variant", None)\n'
+        '        var_s = str(getattr(raw_v, "name", raw_v) or "GPU").upper()\n'
+        '        raw_sh = getattr(a, "machine_shape", None)\n'
+        '        sh_s = str(getattr(raw_sh, "name", raw_sh) or "STANDARD")\n'
+        '        rpi = getattr(a, "runtime_proxy_info", None)\n'
+        '        a_url = normalize_proxy_url(getattr(rpi, "url", "") if rpi else "")\n'
+        '        hit = by_ep.get(ep) or (by_url.get(a_url) if a_url else None)\n'
+        '        local_name = hit[0] if hit else "?"\n'
+        '        if hit and rpi is not None:\n'
+        '            try:\n'
+        '                _apply_proxy_info(hit[1], rpi)\n'
+        '                if ep and (not hit[1].endpoint or ep.startswith("m-s-")):\n'
+        '                    hit[1].endpoint = ep\n'
+        '                state_obj.store.add(hit[1])\n'
+        '            except Exception:\n'
+        '                pass\n'
+        '        if local_name == sess_name:\n'
+        '            sess_alive = True\n'
+        '            matched_ep = ep\n'
+        '            matched_rt = rt_name\n'
+        '        else:\n'
+        '            label_ep = ep or rt_name\n'
+        '            disp = f"{acc} ({label_ep})" if acc and label_ep else (label_ep or acc or local_name)\n'
+        '            orphans.append({\n'
+        '                "name": local_name,\n'
+        '                "endpoint": ep or rt_name,\n'
+        '                "runtime_name": rt_name,\n'
+        '                "accelerator": acc,\n'
+        '                "shape": sh_s,\n'
+        '                "variant": var_s,\n'
+        '                "adoptable": acc == "G4",\n'
+        '                "display": disp,\n'
+        '                "raw": f"[{local_name}] {label_ep} | Hardware: {acc} | Shape: {sh_s}",\n'
+        '                "orphan": local_name == "?",\n'
+        '            })\n'
+        '        out_items.append({"name": local_name, "endpoint": ep, "runtime_name": rt_name, "accelerator": acc})\n'
+        '    print("RUNTIMES_JSON=" + json.dumps({"ok": True, "via_public_api": via_pub, "session_alive": sess_alive, "matched_endpoint": matched_ep, "matched_runtime_name": matched_rt, "orphans": orphans, "assignments": out_items}, ensure_ascii=False), flush=True)\n'
+        'except Exception as exc:\n'
+        '    print("RUNTIMES_JSON=" + json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)\n'
+    ) % (repo_root, str(session_name or 'llm'))
+    sub_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+    try:
+        proc = subprocess.run(
+            [colab_py, '-u', '-c', helper_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=int(timeout),
+            env=sub_env,
+            creationflags=_win_no_window_flags(),
+        )
+        for raw in reversed((proc.stdout or '').splitlines()):
+            if raw.startswith('RUNTIMES_JSON='):
+                return json.loads(raw[14:])
+    except Exception as exc:
+        return {'ok': False, 'error': str(exc)}
+    return {'ok': False, 'error': 'no output from list helper'}
+
+
+def run_stop_session_subprocess(colab_py, session_name, runtime_name='', endpoint='', timeout=45):
+    """Stop & unassign a managed Colab session via Public API first (fallback legacy) and remove local state."""
+    if not colab_py:
+        return False
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    helper_code = (
+        'import json, sys\n'
+        'sys.path.insert(0, %r)\n'
         'from colab_cli.common import state as state_obj\n'
+        'from core.colab_public_api import wrap_state_for_public_api\n'
+        'sname, rt_hint, ep_hint = %r, %r, %r\n'
+        'try:\n'
+        '    wrap_state_for_public_api(state_obj, require_public_api=False)\n'
+        '    s = state_obj.store.get(sname)\n'
+        '    ep = (getattr(s, "endpoint", "") if s else "") or ep_hint\n'
+        '    rt = (getattr(s, "runtime_name", "") if s else "") or rt_hint\n'
+        '    url = getattr(s, "url", "") if s else ""\n'
+        '    if ep or rt or url:\n'
+        '        try:\n'
+        '            state_obj.client.unassign(ep, runtime_name=rt or None, url=url or None)\n'
+        '        except TypeError:\n'
+        '            if ep:\n'
+        '                state_obj.client.unassign(ep)\n'
+        '    try:\n'
+        '        state_obj.store.remove(sname)\n'
+        '    except Exception:\n'
+        '        pass\n'
+        '    print("STOP_OK=1", flush=True)\n'
+        'except Exception as exc:\n'
+        '    print("STOP_ERR=" + str(exc), flush=True)\n'
+    ) % (repo_root, str(session_name or 'llm'), str(runtime_name or ''), str(endpoint or ''))
+    sub_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+    try:
+        proc = subprocess.run(
+            [colab_py, '-u', '-c', helper_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=int(timeout),
+            env=sub_env,
+            creationflags=_win_no_window_flags(),
+        )
+        return 'STOP_OK=1' in (proc.stdout or '')
+    except Exception:
+        return False
+
+
+def run_unassign_endpoints_subprocess(colab_py, endpoints, runtime_names=None):
+    """Unassign one or more cloud endpoints/runtimes cleanly via Public API first (fallback legacy)."""
+    eps = [str(e).strip() for e in (endpoints or []) if str(e).strip()]
+    rt_map = {str(k).strip(): str(v).strip() for k, v in (runtime_names or {}).items() if str(k).strip() and str(v).strip()}
+    if (not eps and not rt_map) or not colab_py:
+        return []
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    helper_code = (
+        'import json, sys\n'
+        'sys.path.insert(0, %r)\n'
+        'from colab_cli.common import state as state_obj\n'
+        'from core.colab_public_api import wrap_state_for_public_api\n'
+        'wrap_state_for_public_api(state_obj, require_public_api=False)\n'
         'targets = set(%r)\n'
+        'rt_map = %r\n'
         'done = []\n'
         'local_s = state_obj.store.list()\n'
         'for ep in list(targets):\n'
+        '    rt = rt_map.get(ep) or ""\n'
         '    try:\n'
-        '        state_obj.client.unassign(ep)\n'
+        '        try:\n'
+        '            state_obj.client.unassign(ep, runtime_name=rt or None)\n'
+        '        except TypeError:\n'
+        '            state_obj.client.unassign(ep)\n'
         '        done.append(ep)\n'
         '    except Exception:\n'
         '        pass\n'
@@ -1200,7 +1410,7 @@ def run_unassign_endpoints_subprocess(colab_py, endpoints):
         '        except Exception:\n'
         '            pass\n'
         'print("UNASSIGNED=" + json.dumps(done), flush=True)\n'
-    ) % (eps,)
+    ) % (repo_root, eps, rt_map)
     sub_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
     try:
         proc = subprocess.run(

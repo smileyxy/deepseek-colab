@@ -129,7 +129,9 @@ class AuthManager:
                 except (OSError, ValueError):
                     data = None
             if not isinstance(data, dict):
-                data = {'admin_key_hash': '', 'client_keys': []}
+                data = {'admin_key_hash': '', 'client_keys': [], 'local_admin_bypass': True}
+            if 'local_admin_bypass' not in data:
+                data['local_admin_bypass'] = True
             if not data.get('admin_key_hash'):
                 adm = self.admin_key_override or self._read_or_create_admin_key()
                 data['admin_key_hash'] = sha256_hex(adm)
@@ -231,7 +233,57 @@ class AuthManager:
                 return ''
         return ''
 
-    def rotate_admin_key(self):
+    def get_local_admin_bypass(self):
+        self._ensure_loaded()
+        with self._lock:
+            return bool(self._data.get('local_admin_bypass', True))
+
+    def set_local_admin_bypass(self, enabled):
+        self._ensure_loaded()
+        with self._lock:
+            val = bool(enabled)
+            self._data['local_admin_bypass'] = val
+            self._save_locked()
+            self._record_event('ADMIN-BYPASS', 'local', '/', 'local loopback bypass=%s' % val)
+            return val
+
+    def get_admin_key_info(self, include_raw=True):
+        self._ensure_loaded()
+        raw = self.get_admin_key_value()
+        with self._lock:
+            out = {
+                'masked': mask_secret(raw) if raw else str(self._data.get('admin_key_masked') or '****'),
+                'local_bypass': bool(self._data.get('local_admin_bypass', False)),
+                'file_path': self.admin_key_file,
+                'env_override': bool(self.admin_key_override),
+            }
+            if include_raw:
+                out['raw_key'] = raw
+            return out
+
+    def set_admin_key(self, new_key, keep_sid=None):
+        """Set a custom admin key (>=12 chars, no whitespace), writing 0600 state/admin_key."""
+        val = str(new_key or '').strip()
+        if len(val) < 12 or len(val) > 128:
+            raise ValueError('管理员密钥长度须在 12–128 个字符之间')
+        if any(ch.isspace() or ord(ch) < 32 for ch in val):
+            raise ValueError('管理员密钥不能包含空格、换行或控制字符')
+        self._ensure_loaded()
+        with self._lock:
+            self.admin_key_override = None
+            self._write_private_text(self.admin_key_file, val + '\n')
+            self._data['admin_key_hash'] = sha256_hex(val)
+            self._data['admin_key_masked'] = mask_secret(val)
+            if keep_sid and keep_sid in self._sessions:
+                kept = self._sessions[keep_sid]
+                self._sessions = {keep_sid: kept}
+            else:
+                self._sessions.clear()
+            self._save_locked()
+            self._record_event('ADMIN-SET', 'local', '/', 'admin key updated')
+            return val
+
+    def rotate_admin_key(self, keep_sid=None):
         self._ensure_loaded()
         with self._lock:
             val = 'adm-ds41-' + secrets.token_hex(24)
@@ -239,7 +291,11 @@ class AuthManager:
             self._write_private_text(self.admin_key_file, val + '\n')
             self._data['admin_key_hash'] = sha256_hex(val)
             self._data['admin_key_masked'] = mask_secret(val)
-            self._sessions.clear()
+            if keep_sid and keep_sid in self._sessions:
+                kept = self._sessions[keep_sid]
+                self._sessions = {keep_sid: kept}
+            else:
+                self._sessions.clear()
             self._save_locked()
             self._record_event('ADMIN-ROTATE', 'local', '/', 'admin key rotated')
             return val

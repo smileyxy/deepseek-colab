@@ -81,9 +81,12 @@ def _run_py_json(colab_py, code, payload=None, timeout=45):
 
 _STATUS_HELPER_CODE = r"""
 import base64, json, os, sys
-from importlib import resources
+from importlib import metadata as importlib_metadata, resources
 req = json.loads(sys.stdin.read() or '{}')
 verify_remote = bool(req.get('verify_remote', True))
+repo_root = str(req.get('repo_root') or '')
+if repo_root and repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
 def _jwt_email(tok):
     parts = str(tok or '').split('.')
@@ -95,6 +98,12 @@ def _jwt_email(tok):
     except Exception:
         return ''
 
+cli_ver = ''
+try:
+    cli_ver = importlib_metadata.version('google-colab-cli')
+except Exception:
+    pass
+
 res = {
     'logged_in': False,
     'state': 'logged_out',
@@ -102,6 +111,8 @@ res = {
     'balance': None,
     'eligible_gpus': [],
     'has_g4': False,
+    'cli_version': cli_ver,
+    'public_api': {'configured': False, 'ready': False, 'quota_project': '', 'http_status': None, 'error': ''},
     'error': '',
 }
 try:
@@ -208,9 +219,27 @@ try:
                 res['logged_in'] = True
                 res['state'] = 'authenticated'
                 res['error'] = '凭据有效，但拉取余额暂时失败 (%s)' % type(exc).__name__
+        try:
+            from core import colab_public_api as pub_api
+            res['public_api'] = pub_api.probe_public_api_status(creds, session=sess)
+        except Exception:
+            pass
     else:
         res['logged_in'] = True
         res['state'] = 'authenticated'
+        try:
+            from core import colab_public_api as pub_api
+            cfg = pub_api.load_public_api_config()
+            res['public_api'] = {
+                'configured': bool(cfg.get('quota_project')),
+                'enabled': bool(cfg.get('enabled', True)),
+                'ready': bool(cfg.get('quota_project') and cfg.get('public_api_supported')),
+                'quota_project': str(cfg.get('quota_project') or ''),
+                'http_status': None,
+                'error': '',
+            }
+        except Exception:
+            pass
 except Exception as exc:
     res['state'] = 'error'
     res['error'] = str(exc)
@@ -332,6 +361,202 @@ print('COLAB_AUTH_JSON=' + json.dumps({'ok': True, 'deleted': deleted}, ensure_a
 """
 
 
+_INIT_PUBLIC_API_HELPER_CODE = r"""
+import json, os, sys
+req = json.loads(sys.stdin.read() or '{}')
+repo_root = str(req.get('repo_root') or '')
+existing_project_id = str(req.get('existing_project_id') or '').strip()
+if repo_root and repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+
+try:
+    from colab_cli import auth as cauth
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from core import colab_public_api as pub_api
+
+    raw_tok = cauth._get_token_from_keyring()
+    if not raw_tok and os.path.exists(cauth.LEGACY_TOKEN_PATH):
+        with open(cauth.LEGACY_TOKEN_PATH, 'r', encoding='utf-8') as f:
+            raw_tok = f.read()
+    if not raw_tok:
+        raise RuntimeError('请先登录 Google Colab 账号，再初始化 Public API 配额项目')
+    tok_obj = json.loads(raw_tok)
+    creds = Credentials.from_authorized_user_info(tok_obj, cauth.PUBLIC_SCOPES)
+    if not creds.valid and creds.refresh_token:
+        creds.refresh(Request())
+        try:
+            cauth._save_token_to_keyring(creds.to_json())
+        except Exception:
+            pass
+    out = pub_api.init_free_quota_project(creds, existing_project_id=existing_project_id)
+    print('COLAB_AUTH_JSON=' + json.dumps(out, ensure_ascii=False))
+except Exception as exc:
+    print('COLAB_AUTH_JSON=' + json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
+"""
+
+
+_UPLOAD_CACHE_DRIVE_HELPER_CODE = r"""
+import json, os, sys, time
+req = json.loads(sys.stdin.read() or '{}')
+cache_path = str(req.get('cache_path') or '').strip()
+drive_name = str(req.get('drive_name') or 'deepseek-colab-llama-cache.tgz').strip()
+repo_root = str(req.get('repo_root') or '').strip()
+if repo_root and repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+
+try:
+    if not cache_path or not os.path.isfile(cache_path):
+        raise RuntimeError('未找到本机编译缓存文件，请先完成一次开机编译生成本机缓存')
+    file_size = os.path.getsize(cache_path)
+    if file_size < 1024:
+        raise RuntimeError('本机编译缓存文件损坏或为空')
+
+    from colab_cli import auth as cauth
+    from google.auth.transport.requests import AuthorizedSession, Request
+    from google.oauth2.credentials import Credentials
+    from core import colab_public_api as pub_api
+
+    raw_tok = cauth._get_token_from_keyring()
+    if not raw_tok and os.path.exists(cauth.LEGACY_TOKEN_PATH):
+        with open(cauth.LEGACY_TOKEN_PATH, 'r', encoding='utf-8') as f:
+            raw_tok = f.read()
+    if not raw_tok:
+        raise RuntimeError('请先登录 Google Colab 账号（需使用其内置 Google 云盘 drive.file 权限）')
+    tok_obj = json.loads(raw_tok)
+    creds = Credentials.from_authorized_user_info(tok_obj, cauth.PUBLIC_SCOPES)
+    if not creds.valid and creds.refresh_token:
+        creds.refresh(Request())
+        try:
+            cauth._save_token_to_keyring(creds.to_json())
+        except Exception:
+            pass
+
+    base_sess = AuthorizedSession(creds)
+
+    # Resolve free GCP quota project (required by drive.googleapis.com for ADC credentials)
+    cfg = pub_api.load_public_api_config()
+    qp = str(cfg.get('quota_project') or '').strip()
+    if not qp:
+        projects = pub_api.list_active_gcp_projects(base_sess)
+        dedicated = [p for p in projects if str(p.get('project_id', '')).startswith(pub_api.PROJECT_PREFIX)]
+        if dedicated:
+            qp = str(dedicated[0]['project_id'])
+        elif projects:
+            qp = str(projects[0]['project_id'])
+    if not qp:
+        raise RuntimeError('未配置免费 GCP 配额项目，请先在上方「Google Colab CLI 账号授权」卡片点击「一键开通 Public API」后再上传云盘')
+
+    sess = pub_api._build_scoped_session(base_sess, qp)
+    qp_hdrs = {'x-goog-user-project': qp}
+    drive_enabled_tried = [False]
+
+    def _is_drive_api_disabled(resp):
+        if getattr(resp, 'status_code', None) != 403:
+            return False
+        txt = (getattr(resp, 'text', '') or '').lower()
+        return (
+            'accessnotconfigured' in txt
+            or 'has not been used in project' in txt
+            or 'is disabled' in txt
+            or 'api has not been used' in txt
+        )
+
+    def _drive_call(method, url, **kwargs):
+        hdrs = dict(qp_hdrs)
+        hdrs.update(kwargs.pop('headers', None) or {})
+        fn = getattr(sess, method)
+        resp = fn(url, headers=hdrs, **kwargs)
+        if _is_drive_api_disabled(resp) and not drive_enabled_tried[0]:
+            drive_enabled_tried[0] = True
+            pub_api.ensure_service_enabled(base_sess, qp, pub_api.DRIVE_SERVICE_NAME)
+            # Brief propagation retry after freshly enabling drive.googleapis.com
+            for wait_s in (2.0, 3.0, 4.0):
+                time.sleep(wait_s)
+                resp = fn(url, headers=hdrs, **kwargs)
+                if not _is_drive_api_disabled(resp):
+                    break
+        return resp
+
+    # 1. Check if an app-owned file with the same name already exists (idempotent reuse)
+    existing_id = ''
+    safe_q_name = drive_name.replace("'", "\\'")
+    r_list = _drive_call(
+        'get',
+        'https://www.googleapis.com/drive/v3/files',
+        params={
+            'q': "name = '%s' and trashed = false" % safe_q_name,
+            'fields': 'files(id,name,size)',
+            'pageSize': '5',
+        },
+        timeout=20,
+    )
+    if r_list.ok:
+        files = (r_list.json() or {}).get('files') or []
+        if files:
+            existing_id = str(files[0].get('id') or '')
+
+    # 2. Initiate resumable upload (update existing file in-place or create fresh)
+    init_headers = {
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': 'application/gzip',
+        'X-Upload-Content-Length': str(file_size),
+    }
+    if existing_id:
+        init_url = 'https://www.googleapis.com/upload/drive/v3/files/%s?uploadType=resumable' % existing_id
+        r_init = _drive_call('patch', init_url, headers=init_headers, json={'name': drive_name}, timeout=30)
+    else:
+        init_url = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable'
+        r_init = _drive_call('post', init_url, headers=init_headers, json={'name': drive_name}, timeout=30)
+    if not r_init.ok:
+        raise RuntimeError('初始化 Google 云盘上传会话失败 (HTTP %s): %s' % (r_init.status_code, (r_init.text or '')[:220]))
+    upload_uri = r_init.headers.get('Location') or r_init.headers.get('location') or ''
+    if not upload_uri:
+        raise RuntimeError('Google 云盘未返回续传地址 (Location)')
+
+    # 3. Stream file bytes to resumable session
+    with open(cache_path, 'rb') as fp:
+        r_up = sess.put(
+            upload_uri,
+            data=fp,
+            headers={'Content-Type': 'application/gzip', 'Content-Length': str(file_size), 'x-goog-user-project': qp},
+            timeout=300,
+        )
+    if not r_up.ok:
+        raise RuntimeError('上传编译缓存到 Google 云盘失败 (HTTP %s): %s' % (r_up.status_code, (r_up.text or '')[:220]))
+    up_obj = r_up.json() if (r_up.text or '').strip() else {}
+    file_id = str(up_obj.get('id') or existing_id or '').strip()
+    if not file_id:
+        raise RuntimeError('上传完成但未返回文件 ID')
+
+    # 4. Set link-readable permission so Colab VM can pull anonymously (zero Drive token sent to VM)
+    r_perm = _drive_call(
+        'post',
+        'https://www.googleapis.com/drive/v3/files/%s/permissions' % file_id,
+        json={'type': 'anyone', 'role': 'reader'},
+        timeout=25,
+    )
+    if not r_perm.ok:
+        raise RuntimeError(
+            '文件已上传（ID: %s），但自动设为「知道链接可查看」被拒绝 (HTTP %s，可能受企业 Workspace 策略限制)，请到 Google 云盘手动开启链接分享'
+            % (file_id, r_perm.status_code)
+        )
+
+    share_url = 'https://drive.google.com/file/d/%s/view?usp=sharing' % file_id
+    print('COLAB_AUTH_JSON=' + json.dumps({
+        'ok': True,
+        'file_id': file_id,
+        'share_url': share_url,
+        'size_bytes': file_size,
+        'drive_name': drive_name,
+        'quota_project': qp,
+        'updated_existing': bool(existing_id),
+    }, ensure_ascii=False))
+except Exception as exc:
+    print('COLAB_AUTH_JSON=' + json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
+"""
+
+
 class ColabAuthManager:
     """Thread-safe controller for Colab CLI presence, non-blocking OAuth2 sign-in, and status caching."""
 
@@ -369,6 +594,8 @@ class ColabAuthManager:
             'balance': None,
             'eligible_gpus': [],
             'has_g4': False,
+            'cli_version': '',
+            'public_api': {'configured': False, 'ready': False, 'quota_project': '', 'http_status': None, 'error': ''},
             'colab_exe': '',
             'checked_at': '',
             'error': '',
@@ -446,11 +673,12 @@ class ColabAuthManager:
                 self._last_checked_ts = time.time()
             return self.get_cached_status()
 
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         try:
             data = self._py_runner_fn(
                 colab_py,
                 _STATUS_HELPER_CODE,
-                {'verify_remote': bool(verify_remote)},
+                {'verify_remote': bool(verify_remote), 'repo_root': repo_root},
                 timeout=35,
             )
         except Exception as exc:
@@ -461,6 +689,8 @@ class ColabAuthManager:
                 'balance': None,
                 'eligible_gpus': [],
                 'has_g4': False,
+                'cli_version': '',
+                'public_api': {'configured': False, 'ready': False, 'quota_project': '', 'http_status': None, 'error': ''},
                 'error': '检测 Colab CLI 登录状态失败：%s' % exc,
             }
 
@@ -472,6 +702,10 @@ class ColabAuthManager:
             'balance': data.get('balance'),
             'eligible_gpus': list(data.get('eligible_gpus') or []),
             'has_g4': bool(data.get('has_g4')),
+            'cli_version': str(data.get('cli_version') or ''),
+            'public_api': data.get('public_api') if isinstance(data.get('public_api'), dict) else {
+                'configured': False, 'ready': False, 'quota_project': '', 'http_status': None, 'error': ''
+            },
             'colab_exe': exe,
             'checked_at': checked_at,
             'error': str(data.get('error') or ''),
@@ -578,10 +812,53 @@ class ColabAuthManager:
             })
         return {'ok': True, 'status': self.get_cached_status()}
 
+    def init_public_api(self, existing_project_id=''):
+        """One-click zero-gcloud creation/binding of a free GCP quota project for Colab Public API."""
+        exe, colab_py = self._resolve_colab_env()
+        if not colab_py:
+            raise ValueError('未检测到 google-colab-cli，请先安装并登录 Google 账号')
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        res = self._py_runner_fn(
+            colab_py,
+            _INIT_PUBLIC_API_HELPER_CODE,
+            {'repo_root': repo_root, 'existing_project_id': str(existing_project_id or '').strip()},
+            timeout=140,
+        )
+        if not res.get('ok'):
+            raise ValueError(str(res.get('error') or '初始化 Public API 失败'))
+        with self._lock:
+            self._last_checked_ts = 0.0
+        st = self.check_status(force=True, verify_remote=True)
+        self._log_fn('colab_auth: Public API ready (quota_project=%s)' % (res.get('quota_project') or ''))
+        return dict(res, colab_auth=st)
+
+    def upload_build_cache_to_drive(self, cache_path, fingerprint=''):
+        """Upload local slim llama.cpp build cache .tgz to user's Google Drive using drive.file scope."""
+        if not cache_path or not os.path.isfile(cache_path):
+            raise ValueError('本机尚未生成编译缓存文件，请先完成一次开机编译后再一键上传')
+        exe, colab_py = self._resolve_colab_env()
+        if not colab_py:
+            raise ValueError('未检测到 google-colab-cli，请先安装并登录 Google 账号')
+        fp_tag = str(fingerprint or '').strip()[:12] or 'latest'
+        drive_name = 'deepseek-colab-llama-%s.tgz' % fp_tag
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        res = self._py_runner_fn(
+            colab_py,
+            _UPLOAD_CACHE_DRIVE_HELPER_CODE,
+            {'cache_path': os.path.abspath(cache_path), 'drive_name': drive_name, 'repo_root': repo_root},
+            timeout=360,
+        )
+        if not res.get('ok'):
+            raise ValueError(str(res.get('error') or '上传 Google 云盘失败'))
+        self._log_fn('colab_auth: uploaded build cache to Google Drive (%s, %.1f MB)' % (
+            drive_name, float(res.get('size_bytes') or 0) / (1024 * 1024)
+        ))
+        return res
+
     def start_install_async(self):
         """Kick off non-interactive google-colab-cli installation in a background thread."""
         if not self._install_fn:
-            raise ValueError('当前环境不支持自动安装，请在终端执行 uv tool install google-colab-cli==0.7.5')
+            raise ValueError('当前环境不支持自动安装，请在终端执行 uv tool install google-colab-cli>=0.8.1')
         with self._lock:
             if self._installing:
                 return {'ok': True, 'installing': True, 'status': self.get_cached_status()}
@@ -598,7 +875,7 @@ class ColabAuthManager:
                     except Exception:
                         pass
                 else:
-                    err_msg = '自动安装 google-colab-cli 失败，请检查网络或在终端手动运行 uv tool install google-colab-cli==0.7.5'
+                    err_msg = '自动安装 google-colab-cli 失败，请检查网络或在终端手动运行 uv tool install google-colab-cli>=0.8.1'
             except Exception as exc:
                 err_msg = '安装异常：%s' % exc
             finally:

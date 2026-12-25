@@ -12,6 +12,7 @@ Design invariants:
 """
 import json
 import os
+import secrets
 import sys
 import threading
 import time
@@ -176,7 +177,7 @@ def _center_win32_window(win, title=APP_TITLE):
 
 
 def _bring_window_to_front(win, title=APP_TITLE):
-    """Restore and bring the Win32 window to the foreground when reopened from tray."""
+    """Ensure the Win32 window is shown (even if launched from SW_HIDE) and brought to the foreground."""
     if os.name != 'nt':
         return False
     try:
@@ -187,11 +188,22 @@ def _bring_window_to_front(win, title=APP_TITLE):
         if not hwnd:
             return False
         user32 = ctypes.windll.user32
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
         user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
         user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
         user32.SetForegroundWindow.argtypes = [wintypes.HWND]
         user32.SetForegroundWindow.restype = wintypes.BOOL
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        # SW_RESTORE (9) if minimized, otherwise SW_SHOWNORMAL (1) to undo any inherited SW_HIDE
+        user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 1)
+        # Brief topmost pulse reliably raises window above Explorer under Win32 foreground lock
+        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0003)  # HWND_TOPMOST | SWP_NOMOVE | SWP_NOSIZE
+        user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0003)  # HWND_NOTOPMOST | SWP_NOMOVE | SWP_NOSIZE
         user32.SetForegroundWindow(hwnd)
         return True
     except Exception:
@@ -342,6 +354,8 @@ def main():
     srv.mgr = llm.Manager()
     llm.ACTIVE_MGR[0] = srv.mgr
     srv.desktop_mode = True
+    desktop_unlock_token = secrets.token_hex(32)
+    srv.desktop_unlock_token = desktop_unlock_token
     window_holder = {
         'win': None, 'allow_close': False, 'exiting': False,
         'tray': None, 'icons': [], 'centered_once': False, 'tray_hint_shown': False,
@@ -428,8 +442,8 @@ def main():
     srv.mgr.discover_cloud_async()
     llm.get_colab_auth(srv.mgr).refresh_async(force=True)
 
-    # Pre-mint a local Admin session cookie for the embedded WebView2 owner window
-    sid, csrf = llm.get_auth().create_session('127.0.0.1')
+    # Memory-only boot token lets native WebView2 obtain a real HttpOnly session cookie without clobbering CSRF
+    _ = llm.get_auth().ensure_initialized()
 
     def _toggle_tunnel():
         tm = llm.get_tunnel()
@@ -525,15 +539,12 @@ def main():
         if not window_holder['centered_once']:
             if _center_win32_window(win, APP_TITLE):
                 window_holder['centered_once'] = True
+        _bring_window_to_front(win, APP_TITLE)
 
     def on_loaded():
         _apply_win32_window_icon(win, icon_file, APP_TITLE, window_holder['icons'])
         try:
-            js = (
-                "document.cookie = 'ds_admin_sess=%s; Path=/; SameSite=Strict';"
-                "window.__DS_CSRF__ = %s;"
-                "if (window.__DS_AUTO_UNLOCK__) window.__DS_AUTO_UNLOCK__(%s);"
-            ) % (sid, json.dumps(csrf), json.dumps(csrf))
+            js = "if (window.__DS_DESKTOP_UNLOCK__) window.__DS_DESKTOP_UNLOCK__(%s);" % json.dumps(desktop_unlock_token)
             win.evaluate_js(js)
         except Exception:
             pass

@@ -16,7 +16,7 @@ export CPU_RE=$(python3 -c "print(r'blk\.(%s)\.ffn_(up|gate|down)_exps\.weight=C
 
 M=/mnt/ram/m; R=/content/res; V=/content/vm
 mkdir -p "$R" /mnt/ram /content/model /content/llama
-rm -f "$R/resident.txt" "$R/READY" "$R/activity.json"
+rm -f "$R/resident.txt" "$R/READY" "$R/activity.json" "$R/timeline.txt" "$R/build.txt"
 date +%s > "$R/host_heartbeat"
 eval "$(python3 "$V/models.py" env "$MODEL_GEN" "$UNCENSOR" "$ENGRAM_MODE")"
 

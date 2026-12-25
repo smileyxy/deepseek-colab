@@ -140,7 +140,9 @@
           <div class="preset-chips" role="group" aria-label="空闲退租预设">
             <button type="button" class="mini-chip" data-idle-preset="10">10m</button>
             <button type="button" class="mini-chip" data-idle-preset="30">30m</button>
-            <button type="button" class="mini-chip" data-idle-preset="60">60m</button>
+            <button type="button" class="mini-chip" data-idle-preset="60">1h</button>
+            <button type="button" class="mini-chip" data-idle-preset="120">2h</button>
+            <button type="button" class="mini-chip" data-idle-preset="180">3h</button>
           </div>
           <div class="num-unit">
             <input id="inp-idle-min" type="number" min="1" max="720" step="1" class="input input-compact mono" value="10" aria-label="空闲自动退租分钟数" />
@@ -216,7 +218,7 @@
           <div class="kpi-sub tabnum" id="kpi-ran">未运行 · 8.9 CU/h</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">安全与活跃调用</div>
+          <div class="kpi-label">推理调度与安全</div>
           <div class="kpi-val mono" id="kpi-reqs">0 <span class="kpi-unit">请求</span></div>
           <div class="kpi-sub tabnum" id="kpi-bans">活跃封禁 0 IP</div>
         </div>
@@ -264,6 +266,34 @@
                 <span class="leg-item"><span class="swatch" style="background:var(--seg-eng)"></span><span id="leg-eng">Engram 110.6 GB (满血)</span></span>
                 <span class="leg-item"><span class="swatch" style="background:var(--seg-cold)"></span>冷专家锁页 65.2 GB</span>
                 <span class="leg-item"><span class="swatch" style="background:#94A3B8"></span>系统余量 8.5 GB</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="tray infer-tray" aria-label="推理网关调度与资源遥测">
+            <div class="tray-head infer-head">
+              <div class="infer-head-left">
+                <h2 class="tray-title">推理调度与实时遥测</h2>
+                <span class="chip" id="infer-tunnel-chip">SSH 隧道：未连接</span>
+              </div>
+              <span class="chip mono" id="infer-slot-chip">槽位 0/2 · 队列 0/20</span>
+            </div>
+            <div class="infer-grid">
+              <div class="infer-item">
+                <span class="infer-label">并发槽位与排队</span>
+                <span class="infer-val mono" id="infer-slots-val">0/2 活跃 · 0/20 排队</span>
+              </div>
+              <div class="infer-item">
+                <span class="infer-label">排队 / 首字 / 速度</span>
+                <span class="infer-val mono" id="infer-perf-val">-- / -- / --</span>
+              </div>
+              <div class="infer-item">
+                <span class="infer-label">云端 GPU / 显存</span>
+                <span class="infer-val mono muted" id="infer-gpu-val">待机</span>
+              </div>
+              <div class="infer-item">
+                <span class="infer-label">云端 CPU / 内存</span>
+                <span class="infer-val mono muted" id="infer-cpu-val">待机</span>
               </div>
             </div>
           </div>
@@ -326,11 +356,11 @@
               <div class="sch-cadence-bar">
                 <span class="sch-cadence-label">重试节奏</span>
                 <div class="seg-group cols-3 sch-cadence-seg" role="group" aria-label="抢卡重试节奏">
-                  <button type="button" class="seg-opt selected" data-sch-backoff="gentle" title="温和防风控：前 2 次 35–55s，后续 90–150s">温和 90–150s</button>
-                  <button type="button" class="seg-opt" data-sch-backoff="balanced" title="均衡节奏：每次 20–35s 随机抖动，遇 429 自动降速">均衡 20–35s</button>
-                  <button type="button" class="seg-opt" data-sch-backoff="fast" title="极速抢卡：每次 8–15s 随机抖动，遇 429 自动降速">极速 8–15s</button>
+                  <button type="button" class="seg-opt selected" data-sch-backoff="gentle" title="温和防风控（Public API 异步 LRO）：前 2 次间隔 35–55s，常规 90–150s；连续无卡自动放缓至 180–240s；遇限流至少等 90s 且遵守 Retry-After，全程复用同一请求 ID 不重复开卡">温和</button>
+                  <button type="button" class="seg-opt" data-sch-backoff="balanced" title="日常均衡（Public API 异步 LRO）：基础间隔 20–35s；连续无卡渐缓至 60–90s；遇限流至少等 60s 且遵守 Retry-After，全程复用同一请求 ID 不重复开卡">均衡</button>
+                  <button type="button" class="seg-opt" data-sch-backoff="fast" title="高峰冲刺（Public API 异步 LRO）：基础间隔 8–15s；连续无卡渐缓至 30–45s；遇限流至少等 60s 且遵守 Retry-After，全程复用同一请求 ID 不重复开卡">极速</button>
                 </div>
-                <span class="muted sch-cadence-hint">429 自动降速 · 单 ID 幂等对账</span>
+                <span class="muted sch-cadence-hint" id="sch-cadence-hint" title="温和防风控（Public API 异步 LRO）：前 2 次间隔 35–55s，常规 90–150s；连续无卡自动放缓至 180–240s；遇限流至少等 90s 且遵守 Retry-After，全程复用同一请求 ID 不重复开卡">防风控推荐：约 1–2 分钟重试一次，连续无卡自动放缓至 3–4 分钟，不重复开卡</span>
               </div>
               <button type="button" class="btn btn-primary" id="btn-sch-save-policy">保存定时策略</button>
             </div>
@@ -444,10 +474,11 @@
         <div class="tray">
           <div class="tray-head">
             <h2 class="tray-title">双权分离密钥管理（按 Key 控制冷启动唤醒）</h2>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
               <input id="new-key-label" class="input" style="width:150px;" placeholder="用途备注（如 Cursor）" />
               <label class="inline-check"><input type="checkbox" id="new-key-wake" />允许唤醒开卡</label>
               <button type="button" class="btn btn-primary" id="btn-add-key">签发 Key</button>
+              <button type="button" class="btn" id="btn-open-admin-key">管理员密钥</button>
             </div>
           </div>
           <div id="new-key-banner" class="banner banner-ok" hidden>
@@ -470,9 +501,11 @@
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <h2 class="tray-title">Google Colab CLI 账号授权</h2>
               <span class="chip" id="colab-card-chip">检测中</span>
+              <span class="chip" id="colab-pubapi-chip">Public API 检测中</span>
             </div>
             <div class="inline-actions">
               <button type="button" class="btn btn-xs" id="btn-colab-card-refresh">刷新状态</button>
+              <button type="button" class="btn btn-xs btn-primary" id="btn-colab-pubapi-init" hidden>一键开通 Public API</button>
               <button type="button" class="btn btn-xs btn-primary" id="btn-colab-card-login">登录 / 切换账号</button>
               <button type="button" class="btn btn-xs btn-danger" id="btn-colab-card-logout" disabled>退出登录</button>
             </div>
@@ -491,9 +524,13 @@
               <span class="colab-meta-val mono" id="colab-card-gpus">--</span>
             </div>
             <div class="colab-meta-item">
-              <span class="colab-meta-label">本机 CLI 路径</span>
+              <span class="colab-meta-label" id="colab-card-cli-label">Public API / CLI</span>
               <span class="colab-meta-val mono muted" id="colab-card-cli">--</span>
             </div>
+          </div>
+          <div id="colab-pubapi-setup-row" class="pubapi-setup-row" hidden>
+            <input id="inp-colab-quota-project" class="input mono" placeholder="留空自动新建免费 GCP 配额项目（免信用卡），或填已有项目 ID" />
+            <button type="button" class="btn btn-xs btn-primary" id="btn-colab-pubapi-bind">一键开通并验通</button>
           </div>
           <div id="colab-card-feedback" class="accel-feedback" hidden></div>
         </div>
@@ -542,7 +579,8 @@
               <input id="inp-cache-url" class="input mono" placeholder="https://drive.google.com/file/d/.../view?usp=sharing" />
             </div>
             <div class="inline-actions">
-              <button type="button" class="btn btn-primary" id="btn-cache-url-save">保存直链</button>
+              <button type="button" class="btn btn-primary" id="btn-cache-drive-upload" title="使用已登录 Google 账号自动上传本机编译缓存至云盘，设为链接只读并自动保存直链">一键上传云盘</button>
+              <button type="button" class="btn" id="btn-cache-url-save">保存直链</button>
               <button type="button" class="btn" id="btn-cache-url-test">测试链接</button>
               <button type="button" class="btn" id="btn-cache-url-clear" disabled>清空直链</button>
             </div>
@@ -556,16 +594,24 @@
         <div class="tray">
           <div class="tray-head">
             <h2 class="tray-title">流式对话与看图写代码测速沙盒</h2>
-            <div style="display:flex;align-items:center;gap:8px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <label class="btn btn-xs" style="cursor:pointer;">上传截图<input type="file" id="chat-img" accept="image/*" hidden /></label>
               <span class="muted mono" id="chat-img-name">无图片</span>
+              <button type="button" class="btn btn-xs" id="btn-clear-chat">清空对话</button>
             </div>
           </div>
+          <div class="sandbox-presets" role="group" aria-label="通用能力基准测试">
+            <span class="muted">一键基准测试：</span>
+            <button type="button" class="mini-chip" data-bench="pelican_bike">鹈鹕骑自行车 (SVG)</button>
+            <button type="button" class="mini-chip" data-bench="pelican_plane">鹈鹕开飞机 (SVG)</button>
+            <button type="button" class="mini-chip" data-bench="coding_logic">算法与代码推理</button>
+            <span class="muted sandbox-preset-hint">支持 SVG 实时预览与 TTFT / tok/s 测速</span>
+          </div>
           <div class="chat-log" id="chat-log">
-            <div class="empty-state">发送消息测试实时流式解码、`&lt;think&gt;` 思考过程与多模态看图写代码（需 G4 处于运行中）。</div>
+            <div class="empty-state">发送消息或点击上方基准测试验证实时流式解码、`&lt;think&gt;` 思考过程、SVG 绘图与看图写代码（需 G4 处于运行中）。</div>
           </div>
           <div style="display:flex;gap:8px;margin-top:10px;">
-            <input id="chat-input" class="input" placeholder="输入提示词（支持直接 Ctrl+V 粘贴截图）..." />
+            <input id="chat-input" class="input" placeholder="输入提示词（支持直接 Ctrl+V 粘贴截图，Enter 发送）..." />
             <button type="button" class="btn btn-primary" id="btn-send-chat">发送</button>
           </div>
         </div>
@@ -573,16 +619,31 @@
 
       <!-- Tab: Ledger -->
       <div class="tab-panel" id="tab-ledger">
-        <div class="tray">
-          <div class="tray-head">
-            <h2 class="tray-title">双轨 CCU 结算账本</h2>
-            <span class="muted mono" id="ledger-totals">累计 0 次 · 0.00 CU</span>
+        <div class="stack">
+          <div class="tray">
+            <div class="tray-head">
+              <h2 class="tray-title">双轨 CCU 结算账本</h2>
+              <span class="muted mono" id="ledger-totals">累计 0 次 · 0.00 CU</span>
+            </div>
+            <div class="table-wrap ledger-table-wrap">
+              <table>
+                <thead><tr><th>停止时间</th><th>模型配置</th><th>时长</th><th>估算 CU</th><th>实扣 CU</th><th>请求数</th><th>退租原因</th></tr></thead>
+                <tbody id="ledger-tbody"></tbody>
+              </table>
+            </div>
           </div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>停止时间</th><th>模型配置</th><th>时长</th><th>估算 CU</th><th>实扣 CU</th><th>请求数</th><th>退租原因</th></tr></thead>
-              <tbody id="ledger-tbody"></tbody>
-            </table>
+
+          <div class="tray">
+            <div class="tray-head">
+              <h2 class="tray-title">近期推理请求审计（不含密钥与内容）</h2>
+              <span class="muted mono" id="ledger-req-summary">近 50 条</span>
+            </div>
+            <div class="table-wrap ledger-req-wrap">
+              <table>
+                <thead><tr><th>时间</th><th>请求 ID</th><th>模型</th><th>状态 / 结果</th><th>排队</th><th>首字 TTFT</th><th>耗时 / 速度</th><th>原因</th></tr></thead>
+                <tbody id="ledger-req-tbody"><tr><td colspan="8" class="muted">暂无推理请求记录</td></tr></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </div>
@@ -744,6 +805,47 @@
     </div>
 
     <div id="colab-modal-feedback" class="accel-feedback" hidden></div>
+  </div>
+</div>
+
+<!-- Admin Key & Local Loopback Bypass Modal -->
+<div id="admin-key-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="admin-key-title" hidden>
+  <div class="modal-card modal-close">
+    <div class="tray-head" style="margin-bottom:10px;">
+      <div>
+        <h2 id="admin-key-title" style="margin:0;font-size:15px;">控制台管理员密钥</h2>
+        <div class="muted" id="adm-key-path" style="margin-top:2px;">首次启动自动生成并保存于本机 0600 私有文件 state/admin_key</div>
+      </div>
+      <button type="button" class="btn btn-xs" id="btn-admin-key-close" aria-label="关闭管理员密钥窗口">关闭</button>
+    </div>
+
+    <div class="field">
+      <div class="field-label"><span>当前管理员密钥</span></div>
+      <div class="adm-key-row">
+        <code class="mono adm-key-box" id="adm-key-val">读取中…</code>
+        <button type="button" class="btn btn-xs" id="btn-adm-reveal">显示</button>
+        <button type="button" class="btn btn-xs" id="btn-adm-copy">复制</button>
+        <button type="button" class="btn btn-xs" id="btn-adm-rotate">随机轮换</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="inp-adm-custom">自定义管理员密钥（12–128 位，不含空格）</label>
+      <div class="adm-key-row">
+        <input id="inp-adm-custom" type="password" class="input mono" autocomplete="new-password" placeholder="输入新的管理员密钥后保存" />
+        <button type="button" class="btn btn-primary" id="btn-adm-set">保存密码</button>
+      </div>
+    </div>
+
+    <div class="toggle-row" style="margin-top:6px;padding-top:10px;border-top:1px solid var(--border);">
+      <div>
+        <div class="row-title">本机 127.0.0.1 浏览器免密直进</div>
+        <div class="muted">仅对本机直连生效；经 Cloudflare 隧道或任何反代访问仍强制要求管理员密钥</div>
+      </div>
+      <button type="button" class="switch" id="sw-adm-local-bypass" role="switch" aria-checked="false" aria-label="本机浏览器免密直进开关"></button>
+    </div>
+
+    <div id="admin-key-feedback" class="accel-feedback" hidden></div>
   </div>
 </div>
 

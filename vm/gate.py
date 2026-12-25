@@ -1,9 +1,11 @@
-"""Auth-enforcing & activity-tracking async HTTP/TCP gate started only after READY.
+"""Auth-enforcing, concurrency-bounded & telemetry-enabled async HTTP/TCP gate started after READY.
 
 Validates Bearer / X-API-Key against /content/secrets/key (master key) and optional
 /content/secrets/client_keys.json (synced SHA256 hashes of enabled client keys),
-rewrites upstream Authorization to the master key for llama-server, and records
-real inference activity (inflight, total_requests, last_active_ts) to activity.json.
+rewrites upstream Authorization to the master key for llama-server, propagates client
+disconnects immediately to llama-server so cancelled slots release GPU memory/compute,
+enforces a bounded FIFO concurrency guard (protecting direct VM tunnel traffic), and
+exposes master-key-only read-only /_gate/metrics over the SSH tunnel.
 
 Usage: python3 gate.py LISTEN_PORT TARGET_PORT
 """
@@ -13,8 +15,11 @@ import hmac
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 LISTEN = 18080
 TARGET = 18081
@@ -22,18 +27,38 @@ SECRETS_DIR = os.environ.get('GATE_SECRETS_DIR', '/content/secrets')
 MASTER_KEY_FILE = os.path.join(SECRETS_DIR, 'key')
 CLIENT_KEYS_FILE = os.path.join(SECRETS_DIR, 'client_keys.json')
 ACTIVITY_FILE = os.environ.get('GATE_ACTIVITY_FILE', '/content/res/activity.json')
-PROBE_PATHS = ('/health', '/v1/health', '/healthz', '/metrics', '/slots', '/robots.txt')
+MAX_CONCURRENCY = max(1, int(os.environ.get('GATE_MAX_CONCURRENCY', '2')))
+MAX_QUEUE = max(0, int(os.environ.get('GATE_MAX_QUEUE', '12')))
+QUEUE_TIMEOUT_S = max(5.0, float(os.environ.get('GATE_QUEUE_TIMEOUT_S', '600')))
+PROBE_PATHS = ('/health', '/v1/health', '/healthz', '/metrics', '/slots', '/robots.txt', '/_gate/metrics')
+INFERENCE_PATHS = ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/responses')
 
 
 class GateState:
     def __init__(self):
         self.inflight = 0
+        self.queued = 0
         self.total_requests = 0
         self.auth_failures = 0
+        self.rejected_full = 0
+        self.cancelled = 0
+        self.queue_timeouts = 0
         self.last_active_ts = time.time()
         self._keys_mtime = None
         self._master_key = ''
         self._client_hashes = set()
+        self._sem = None
+        self._sem_loop = None
+        self._metrics_cache = None
+        self._metrics_ts = 0.0
+        self._prev_cpu = None
+
+    def get_semaphore(self):
+        loop = asyncio.get_running_loop()
+        if self._sem is None or self._sem_loop is not loop:
+            self._sem = asyncio.Semaphore(MAX_CONCURRENCY)
+            self._sem_loop = loop
+        return self._sem
 
     def _refresh_keys(self):
         try:
@@ -70,6 +95,10 @@ class GateState:
         self._refresh_keys()
         return self._master_key
 
+    def is_master(self, token):
+        self._refresh_keys()
+        return bool(token and self._master_key and hmac.compare_digest(token.encode('utf-8'), self._master_key.encode('utf-8')))
+
     def is_authorized(self, token):
         self._refresh_keys()
         if not token:
@@ -90,8 +119,11 @@ class GateState:
         tmp = '%s.%d.tmp' % (ACTIVITY_FILE, os.getpid())
         payload = {
             'inflight': self.inflight,
+            'queued': self.queued,
             'total_requests': self.total_requests,
             'auth_failures': self.auth_failures,
+            'rejected_full': self.rejected_full,
+            'cancelled': self.cancelled,
             'last_active_ts': self.last_active_ts,
             'updated_at': time.time(),
         }
@@ -116,6 +148,130 @@ class GateState:
     def note_auth_fail(self):
         self.auth_failures += 1
         self.write_activity()
+
+    def _collect_cpu_mem(self):
+        cpu_pct = None
+        mem_used_gib = None
+        mem_total_gib = None
+        try:
+            with open('/proc/stat', 'r', encoding='utf-8') as f:
+                first = f.readline().strip().split()
+            if first and first[0] == 'cpu' and len(first) >= 5:
+                nums = [int(x) for x in first[1:9]]
+                idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                total = sum(nums)
+                if self._prev_cpu is not None:
+                    dt_t = total - self._prev_cpu[0]
+                    dt_i = idle - self._prev_cpu[1]
+                    if dt_t > 0:
+                        cpu_pct = round(max(0.0, min(100.0, (dt_t - dt_i) * 100.0 / dt_t)), 1)
+                self._prev_cpu = (total, idle)
+        except OSError:
+            pass
+        try:
+            info = {}
+            with open('/proc/meminfo', 'r', encoding='utf-8') as f:
+                for ln in f:
+                    if ':' in ln:
+                        k, _, v = ln.partition(':')
+                        parts = v.strip().split()
+                        if parts and parts[0].isdigit():
+                            info[k.strip()] = int(parts[0])
+            tot_kb = info.get('MemTotal')
+            avail_kb = info.get('MemAvailable')
+            if tot_kb:
+                mem_total_gib = round(tot_kb / (1024.0 * 1024.0), 1)
+                if avail_kb is not None:
+                    mem_used_gib = round(max(0.0, tot_kb - avail_kb) / (1024.0 * 1024.0), 1)
+        except OSError:
+            pass
+        if cpu_pct is None and mem_total_gib is None:
+            return None
+        return {'util_pct': cpu_pct, 'mem_used_gib': mem_used_gib, 'mem_total_gib': mem_total_gib}
+
+    def _collect_gpu(self):
+        try:
+            p = subprocess.run(
+                ['nvidia-smi', '--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu', '--format=csv,noheader,nounits'],
+                capture_output=True, text=True, timeout=2.0,
+            )
+            if p.returncode == 0 and (p.stdout or '').strip():
+                parts = [x.strip() for x in p.stdout.strip().splitlines()[0].split(',')]
+                if len(parts) >= 4:
+                    return {
+                        'util_pct': int(float(parts[0])),
+                        'mem_used_mib': int(float(parts[1])),
+                        'mem_total_mib': int(float(parts[2])),
+                        'temp_c': int(float(parts[3])),
+                    }
+        except Exception:
+            pass
+        return None
+
+    def _collect_slots(self):
+        try:
+            hdrs = {}
+            mk = self.master_key()
+            if mk:
+                hdrs['Authorization'] = 'Bearer ' + mk
+            req = urllib.request.Request('http://127.0.0.1:%d/slots' % TARGET, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=1.5) as r:
+                if r.status != 200:
+                    return None
+                raw = json.loads(r.read().decode('utf-8', 'replace'))
+            if not isinstance(raw, list):
+                return None
+            items = []
+            busy = 0
+            for idx, s in enumerate(raw):
+                if not isinstance(s, dict):
+                    continue
+                proc = bool(s.get('is_processing') or int(s.get('state', 0) or 0) != 0)
+                if proc:
+                    busy += 1
+                items.append({
+                    'id': int(s.get('id', idx)),
+                    'is_processing': proc,
+                    'n_ctx': int(s.get('n_ctx', 0) or 0),
+                })
+            return {'total': len(items), 'busy': busy, 'idle': max(0, len(items) - busy), 'items': items}
+        except Exception:
+            return None
+
+    def collect_metrics_sync(self):
+        now = time.time()
+        if self._metrics_cache is not None and (now - self._metrics_ts) < 5.0:
+            out = dict(self._metrics_cache)
+            out['gate'] = {
+                'inflight': self.inflight,
+                'queued': self.queued,
+                'max_concurrency': MAX_CONCURRENCY,
+                'max_queue': MAX_QUEUE,
+                'total_requests': self.total_requests,
+                'rejected_full': self.rejected_full,
+                'cancelled': self.cancelled,
+                'queue_timeouts': self.queue_timeouts,
+            }
+            return out
+        payload = {
+            'gate': {
+                'inflight': self.inflight,
+                'queued': self.queued,
+                'max_concurrency': MAX_CONCURRENCY,
+                'max_queue': MAX_QUEUE,
+                'total_requests': self.total_requests,
+                'rejected_full': self.rejected_full,
+                'cancelled': self.cancelled,
+                'queue_timeouts': self.queue_timeouts,
+            },
+            'slots': self._collect_slots(),
+            'gpu': self._collect_gpu(),
+            'cpu': self._collect_cpu_mem(),
+            'ts': round(now, 2),
+        }
+        self._metrics_cache = payload
+        self._metrics_ts = now
+        return payload
 
 
 STATE = GateState()
@@ -191,25 +347,57 @@ def build_response(status, reason, ctype, body, extra_headers=None):
 
 
 async def pipe(r, w):
+    """Forward stream chunks; return 'eof' on clean EOF or 'error' on broken pipe / cancel."""
     try:
         while True:
             b = await r.read(65536)
             if not b:
-                break
+                return 'eof'
             w.write(b)
             await w.drain()
     except (ConnectionError, asyncio.CancelledError, OSError):
-        pass
+        return 'error'
+
+
+async def _proxy_with_cancel_propagation(cr, cw, ur, uw):
+    """Bidirectional stream proxy that closes upstream immediately if the client disconnects."""
+    c2u = asyncio.create_task(pipe(cr, uw))
+    u2c = asyncio.create_task(pipe(ur, cw))
+    cancelled_by_client = False
+    try:
+        done, pending = await asyncio.wait({c2u, u2c}, return_when=asyncio.FIRST_COMPLETED)
+        if c2u in done and u2c in pending:
+            # Client closed or reset TCP before upstream finished -> abort upstream slot immediately!
+            cancelled_by_client = True
+            try:
+                uw.close()
+            except Exception:
+                pass
+            u2c.cancel()
+            try:
+                await u2c
+            except (asyncio.CancelledError, Exception):
+                pass
+        else:
+            # Upstream response completed (or failed) -> cancel client reader cleanly
+            if u2c in done and u2c.result() == 'error':
+                cancelled_by_client = True
+            c2u.cancel()
+            try:
+                await c2u
+            except (asyncio.CancelledError, Exception):
+                pass
     finally:
-        try:
-            w.close()
-        except Exception:
-            pass
+        for t in (c2u, u2c):
+            if not t.done():
+                t.cancel()
+    return cancelled_by_client
 
 
 async def handle(cr, cw):
     nodelay(cw)
     tracked = False
+    acquired_sem = False
     uw = None
     try:
         buf = bytearray()
@@ -241,12 +429,70 @@ async def handle(cr, cw):
             return
 
         token = extract_token(headers)
+        if path == '/_gate/metrics':
+            if not STATE.is_master(token):
+                STATE.note_auth_fail()
+                cw.write(build_response(403, 'Forbidden', 'application/json',
+                                        b'{"error":{"code":403,"message":"Master key required","type":"permission_error"}}'))
+                await cw.drain()
+                return
+            loop = asyncio.get_running_loop()
+            metrics = await loop.run_in_executor(None, STATE.collect_metrics_sync)
+            body = json.dumps(metrics, ensure_ascii=False).encode('utf-8')
+            cw.write(build_response(200, 'OK', 'application/json; charset=utf-8', body))
+            await cw.drain()
+            return
+
         if not STATE.is_authorized(token):
             STATE.note_auth_fail()
             cw.write(build_response(401, 'Unauthorized', 'application/json',
                                     b'{"error":{"code":401,"message":"Invalid API Key","type":"authentication_error"}}'))
             await cw.drain()
             return
+
+        is_inference = (method.upper() == 'POST' and path in INFERENCE_PATHS)
+        sem = STATE.get_semaphore()
+        if is_inference:
+            if sem.locked():
+                if STATE.queued >= MAX_QUEUE:
+                    STATE.rejected_full += 1
+                    STATE.write_activity()
+                    err_body = json.dumps({
+                        'error': {
+                            'code': 429,
+                            'message': 'Inference queue is full (%d active, %d/%d queued); please retry later' % (
+                                STATE.inflight, STATE.queued, MAX_QUEUE
+                            ),
+                            'type': 'queue_full_error',
+                        }
+                    }).encode('utf-8')
+                    cw.write(build_response(429, 'Too Many Requests', 'application/json', err_body, extra_headers=['Retry-After: 15']))
+                    await cw.drain()
+                    return
+                STATE.queued += 1
+                STATE.write_activity()
+                try:
+                    await asyncio.wait_for(sem.acquire(), timeout=QUEUE_TIMEOUT_S)
+                    acquired_sem = True
+                except asyncio.TimeoutError:
+                    STATE.queue_timeouts += 1
+                    STATE.write_activity()
+                    err_body = json.dumps({
+                        'error': {
+                            'code': 504,
+                            'message': 'Timed out waiting for a free inference slot after %ds' % int(QUEUE_TIMEOUT_S),
+                            'type': 'queue_timeout_error',
+                        }
+                    }).encode('utf-8')
+                    cw.write(build_response(504, 'Gateway Timeout', 'application/json', err_body))
+                    await cw.drain()
+                    return
+                finally:
+                    STATE.queued = max(0, STATE.queued - 1)
+                    STATE.write_activity()
+            else:
+                await sem.acquire()
+                acquired_sem = True
 
         is_probe = path in PROBE_PATHS
         if not is_probe:
@@ -255,19 +501,26 @@ async def handle(cr, cw):
 
         ur, uw = await asyncio.open_connection('127.0.0.1', TARGET)
         nodelay(uw)
-        # Deduplicate Connection header cleanly
         filtered = [(k, v) for k, v in headers if k.lower() != 'connection']
         fwd_head = rebuild_head(req_line, filtered, STATE.master_key())
         uw.write(fwd_head)
         if tail:
             uw.write(tail)
         await uw.drain()
-        await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+        cancelled = await _proxy_with_cancel_propagation(cr, cw, ur, uw)
+        if cancelled and is_inference:
+            STATE.cancelled += 1
+            STATE.write_activity()
     except (OSError, asyncio.TimeoutError, ConnectionError, asyncio.CancelledError):
         pass
     finally:
         if tracked:
             STATE.leave_request()
+        if acquired_sem:
+            try:
+                STATE.get_semaphore().release()
+            except Exception:
+                pass
         for w in (uw, cw):
             if w is not None:
                 try:
@@ -279,7 +532,7 @@ async def handle(cr, cw):
 async def main():
     STATE.write_activity()
     srv = await asyncio.start_server(handle, '127.0.0.1', LISTEN, reuse_address=True)
-    print('gate open %d -> %d' % (LISTEN, TARGET), flush=True)
+    print('gate open %d -> %d (slots=%d max_queue=%d)' % (LISTEN, TARGET, MAX_CONCURRENCY, MAX_QUEUE), flush=True)
     async with srv:
         await srv.serve_forever()
 

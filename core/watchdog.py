@@ -107,6 +107,32 @@ def find_adoptable_g4(orphans):
     return None
 
 
+_PROBE_ERROR_MARKERS = (
+    'traceback', 'exception', 'connectionerror', 'readtimeout', 'timed out',
+    'timeout', 'http 5', 'http 429', '503', '502', '504', 'unauthorized',
+    'refresherror', 'failed to', 'cannot connect', 'dns', 'ssl', 'winerror',
+)
+
+
+def classify_colab_session_probe(rc, out_text, session_name):
+    """Classify `colab sessions` result strictly into 'alive' | 'gone' | 'unknown'.
+
+    Prevents transient network / CLI errors from being misread as 'session gone' and
+    causing accidental termination of a healthy cloud GPU.
+    """
+    txt = str(out_text or '')
+    low = txt.lower()
+    if int(rc) != 0:
+        return 'unknown'
+    if ('[%s]' % session_name) in txt:
+        return 'alive'
+    if any(tok in low for tok in _PROBE_ERROR_MARKERS):
+        return 'unknown'
+    if 'no active sessions' in low or 'active sessions' in low or '[' in txt:
+        return 'gone'
+    return 'unknown'
+
+
 def parse_vm_activity(raw_text):
     """Extract activity.json dict printed by vmx('cat /content/res/activity.json')."""
     if not raw_text:

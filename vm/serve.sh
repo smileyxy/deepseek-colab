@@ -31,7 +31,7 @@ fi
 
 ARGS=(-m "/content/model/$FIRST_SHARD_NAME" -a "$ALIASES" --host 127.0.0.1 --port "$PORT"
   -ngl 99 -fit off -ot "$CPU_RE" -fa on -c "$CTX" -np 2 -t 24 -b "$UBATCH" -ub "$UBATCH" -lv 4 -lm mmap --jinja --reasoning on --reasoning-effort 50
-  --metrics --api-key-file /content/secrets/key --cache-ram "$CACHE_RAM" --moe-cache-mib "$MOE_CACHE_MIB")
+  --metrics --slots --api-key-file /content/secrets/key --cache-ram "$CACHE_RAM" --moe-cache-mib "$MOE_CACHE_MIB")
 if [ -n "$CHAT_TEMPLATE" ] && [ -f "$CHAT_TEMPLATE" ]; then
   ARGS+=(--chat-template-file "$CHAT_TEMPLATE")
 fi

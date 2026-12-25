@@ -100,11 +100,17 @@ fi
 st "build start (fp=$FP)"
 command -v cmake > /dev/null || pip install -q cmake > "$R/build_cmake.log" 2>&1
 mkdir -p /content/src
-[ -d "$S/.git" ] || git clone -q --depth 1 --branch b11963 https://github.com/ggml-org/llama.cpp.git "$S" || { st "clone FAILED"; exit 1; }
+if [ -d "$S/.git" ]; then
+  git -C "$S" checkout -- . && git -C "$S" clean -fdx || { st "git reset FAILED"; exit 1; }
+else
+  git clone -q --depth 1 --branch b11963 https://github.com/ggml-org/llama.cpp.git "$S" || { st "clone FAILED"; exit 1; }
+fi
 [ "$(git -C "$S" rev-parse HEAD)" = "$COMMIT" ] || { st "commit mismatch $(git -C "$S" rev-parse HEAD) FAILED"; exit 1; }
 for p in $(grep -v '^#' "$P/series"); do python3 "$P/$p" "$S" >> "$R/build.txt" 2>&1 || { st "patch $p FAILED"; exit 1; }; done
+rm -rf "$S/build"
 export PATH=/usr/local/cuda/bin:$PATH
 cmake -S "$S" -B "$S/build" -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DLLAMA_BUILD_TESTS=ON -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=ON \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_NUMBER=11963 \
   -DCMAKE_BUILD_TYPE=Release > "$R/build_cmake.log" 2>&1 || { st "cmake FAILED: $(tail -3 "$R/build_cmake.log" | tr '\n' ' ')"; exit 1; }
 nice -n 5 cmake --build "$S/build" -j 40 --target llama-server > "$R/build_make.log" 2>&1 || { st "make FAILED: $(grep -m3 -i error "$R/build_make.log" | tr '\n' ' ')"; exit 1; }
 # Package only compiled llama.cpp binaries and libs (~30 MB); system CUDA libs stay in /usr/local/cuda/lib64.

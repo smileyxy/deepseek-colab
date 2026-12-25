@@ -174,6 +174,29 @@ class TestColdStartAcceleration(unittest.TestCase):
         self.assertIn('restored from cache', bsh)
         # serve.sh exposes system /usr/local/cuda/lib64 on LD_LIBRARY_PATH
         self.assertIn('/usr/local/cuda/lib64', ssh)
+        # build.sh disables llama-server embedded WebUI (avoids shallow-clone b1 HF asset fetch failure)
+        self.assertIn('-DLLAMA_BUILD_UI=OFF', bsh)
+        self.assertIn('-DLLAMA_USE_PREBUILT_UI=OFF', bsh)
+        self.assertIn('-DLLAMA_BUILD_NUMBER=11963', bsh)
+        # Retry idempotency: resets dirty patched tree and clears stale build/timeline before re-deploy
+        self.assertIn('git -C "$S" checkout -- .', bsh)
+        self.assertIn('git -C "$S" clean -fdx', bsh)
+        self.assertIn('rm -rf "$S/build"', bsh)
+        with open(os.path.join(VM_DIR, 'boot.sh'), 'r', encoding='utf-8') as f:
+            boot_sh = f.read()
+        self.assertIn('"$R/timeline.txt"', boot_sh)
+        self.assertIn('"$R/build.txt"', boot_sh)
+
+    def test_boot_cmd_clears_stale_timeline_and_hardens_ssh_key(self):
+        import llm
+        cmd = llm.boot_cmd("CTX='262144'")
+        self.assertIn('rm -f res/timeline.txt res/build.txt', cmd)
+        with tempfile.TemporaryDirectory() as td:
+            kpath = os.path.join(td, 'id_ed25519')
+            with open(kpath, 'w', encoding='utf-8') as f:
+                f.write('dummy-key\n')
+            self.assertTrue(llm.harden_ssh_key_permissions(kpath))
+            self.assertFalse(llm.harden_ssh_key_permissions(os.path.join(td, 'missing')))
 
     def test_local_cache_status_modes(self):
         want_fp = vm_models.compute_build_fingerprint(VM_DIR)
@@ -214,6 +237,8 @@ class TestColdStartAcceleration(unittest.TestCase):
         import llm
 
         orig_state = llm.STATE
+        orig_log = llm.LOG
+        orig_echo = list(llm.ECHO)
         orig_key = llm.KEY_FILE
         orig_sf = llm.SETTINGS_FILE
         orig_tgz = llm.BUILD_CACHE_TGZ
@@ -226,6 +251,8 @@ class TestColdStartAcceleration(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td:
                 llm.STATE = td
+                llm.LOG = os.path.join(td, 'llm.log')
+                llm.ECHO[:] = [False]
                 llm.KEY_FILE = os.path.join(td, 'api_key')
                 llm.SETTINGS_FILE = os.path.join(td, 'settings.json')
                 llm.BUILD_CACHE_TGZ = os.path.join(td, 'cache', 'llama.tgz')
@@ -279,6 +306,8 @@ class TestColdStartAcceleration(unittest.TestCase):
                 self.assertEqual(len(upload_calls), 2)
         finally:
             llm.STATE = orig_state
+            llm.LOG = orig_log
+            llm.ECHO[:] = orig_echo
             llm.KEY_FILE = orig_key
             llm.SETTINGS_FILE = orig_sf
             llm.BUILD_CACHE_TGZ = orig_tgz

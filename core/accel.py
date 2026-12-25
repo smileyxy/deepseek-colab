@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -238,13 +239,37 @@ def test_cache_url(raw_url, timeout=15, urlopen_fn=None, allow_http_local=False)
     }
 
 
+_FP_CACHE = {}  # vm_dir -> (stat_sig, cached_at, fp)
+
+
+def _cached_build_fingerprint(vm_dir):
+    if not vm_dir:
+        return ''
+    key = os.path.abspath(vm_dir)
+    sig_parts = []
+    for rel in ('build.sh', 'models.py', os.path.join('patches', 'series'), 'patches'):
+        p = os.path.join(key, rel)
+        try:
+            st = os.stat(p)
+            sig_parts.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig_parts.append(None)
+    sig = tuple(sig_parts)
+    hit = _FP_CACHE.get(key)
+    now = time.time()
+    if hit and hit[0] == sig and (now - hit[1]) < 60.0:
+        return hit[2]
+    try:
+        fp = vm_models.compute_build_fingerprint(vm_dir)
+    except Exception:
+        fp = ''
+    _FP_CACHE[key] = (sig, now, fp)
+    return fp
+
+
 def local_cache_status(cache_tgz, cache_sha, vm_dir, build_cache_enabled=True, remote_url=''):
     """Inspect local llama.cpp build cache file, fingerprint match, and active acceleration mode."""
-    want_fp = ''
-    try:
-        want_fp = vm_models.compute_build_fingerprint(vm_dir)
-    except Exception:
-        want_fp = ''
+    want_fp = _cached_build_fingerprint(vm_dir)
 
     have_fp = ''
     if cache_sha and os.path.isfile(cache_sha):

@@ -1,8 +1,10 @@
 """Admin REST/SSE API router and static UI server mounted on llm.py's unified gateway."""
+import hashlib
 import http.client
 import json
 import mimetypes
 import os
+import secrets
 import time
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlparse
@@ -15,6 +17,20 @@ from . import watchdog as wd_mod
 
 UI_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ui')
 COOKIE_NAME = 'ds_admin_sess'
+_STATIC_CACHE = {}  # full_path -> (mtime_ns, size, etag, ctype, is_html, data)
+
+
+def _state_diff_digest(st):
+    """Canonical digest of admin state ignoring volatile clock fields so idle SSE stays silent."""
+    snap = dict(st)
+    snap.pop('server_time', None)
+    gpu = snap.get('gpu')
+    if isinstance(gpu, dict) and gpu.get('state') == 'off':
+        gpu_copy = dict(gpu)
+        gpu_copy['idle_s'] = 0
+        snap['gpu'] = gpu_copy
+    raw = json.dumps(snap, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
 
 
 def parse_cookie(cookie_header, name):
@@ -57,6 +73,31 @@ def _read_json(body):
         return {}
 
 
+def _is_direct_loopback(handler):
+    """True ONLY when request arrived directly on loopback without any proxy/tunnel forwarding headers."""
+    peer = ''
+    if hasattr(handler, '_peer_ip'):
+        peer = str(handler._peer_ip() or '')
+    elif getattr(handler, 'client_address', None):
+        peer = str(handler.client_address[0] or '')
+    if peer not in ('127.0.0.1', '::1'):
+        return False
+    hdrs = getattr(handler, 'headers', None) or {}
+    host_raw = ''
+    for k, v in hdrs.items():
+        kl = str(k).lower()
+        val = str(v or '').strip()
+        if kl in ('x-forwarded-for', 'cf-connecting-ip', 'x-real-ip', 'forwarded') and val:
+            return False
+        if kl == 'host':
+            host_raw = val.lower()
+    if host_raw:
+        host_only = host_raw.split(']', 1)[0] + ']' if host_raw.startswith('[') else host_raw.split(':', 1)[0]
+        if host_only not in ('127.0.0.1', 'localhost', '[::1]', '::1'):
+            return False
+    return True
+
+
 def check_admin_auth(handler, auth_mgr, real_ip, is_mutating=False):
     """Accept either Bearer <admin_key> OR valid HttpOnly session cookie (+ CSRF on mutating calls)."""
     hdr_auth = handler.headers.get('Authorization', '')
@@ -87,20 +128,46 @@ def serve_static_ui(handler, path, ui_root=None):
         if rel == 'favicon.ico':
             fallback_ico = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'desktop', 'assets', 'app.ico')
             if os.path.isfile(fallback_ico):
-                with open(fallback_ico, 'rb') as f:
-                    return _send_bytes(handler, 200, 'image/x-icon', f.read())
-        if '.' not in os.path.basename(rel):
+                full = fallback_ico
+        if not os.path.isfile(full) and '.' not in os.path.basename(rel):
             full = os.path.join(root, 'index.html')
         if not os.path.isfile(full):
             return _send_json(handler, 404, {'error': {'code': 404, 'message': 'UI not found'}})
-    ctype, _ = mimetypes.guess_type(full)
-    ctype = ctype or 'application/octet-stream'
-    is_html = ctype.startswith('text/html')
-    if ctype.startswith('text/') or ctype in ('application/javascript', 'application/json'):
-        ctype += '; charset=utf-8'
-    with open(full, 'rb') as f:
-        data = f.read()
-    _send_bytes(handler, 200, ctype, data, is_html=is_html)
+    try:
+        st = os.stat(full)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return _send_json(handler, 404, {'error': {'code': 404, 'message': 'UI not found'}})
+    cached = _STATIC_CACHE.get(full)
+    if cached and cached[0] == sig[0] and cached[1] == sig[1]:
+        _, _, etag, ctype, is_html, data = cached
+    else:
+        ctype, _ = mimetypes.guess_type(full)
+        if full.endswith('.ico'):
+            ctype = 'image/x-icon'
+        ctype = ctype or 'application/octet-stream'
+        is_html = ctype.startswith('text/html')
+        if ctype.startswith('text/') or ctype in ('application/javascript', 'application/json'):
+            ctype += '; charset=utf-8'
+        with open(full, 'rb') as f:
+            data = f.read()
+        etag = '"%x-%x"' % sig
+        _STATIC_CACHE[full] = (sig[0], sig[1], etag, ctype, is_html, data)
+    hdrs = getattr(handler, 'headers', None) or {}
+    inm = ''
+    for k, v in hdrs.items():
+        if str(k).lower() == 'if-none-match':
+            inm = str(v or '').strip()
+            break
+    if inm and (inm == etag or inm == 'W/' + etag):
+        handler.send_response(304)
+        handler.send_header('ETag', etag)
+        handler.send_header('Cache-Control', 'no-cache')
+        for k, v in auth_mod.security_headers(is_html=is_html).items():
+            handler.send_header(k, v)
+        handler.end_headers()
+        return
+    _send_bytes(handler, 200, ctype, data, extra_headers={'ETag': etag, 'Cache-Control': 'no-cache'}, is_html=is_html)
 
 
 def _memory_breakdown(mgr_state, model_gen, images, context, engram_mode, draft):
@@ -192,9 +259,11 @@ def build_admin_state(ctx):
         'security': {
             'active_bans_count': len(sec_sum['active_bans']),
             'allowed_hosts': sec_sum['allowed_hosts'],
+            'local_admin_bypass': ctx['auth'].get_local_admin_bypass() if hasattr(ctx['auth'], 'get_local_admin_bypass') else False,
         },
         'schedule': ctx['scheduler'].get_public_state(mgr_state=st['state']) if ctx.get('scheduler') else None,
         'accel': ctx['get_accel_status']() if ctx.get('get_accel_status') else None,
+        'inference': ctx['get_inference_status']() if ctx.get('get_inference_status') else None,
         'colab_auth': ctx['get_colab_auth_status']() if ctx.get('get_colab_auth_status') else None,
         'desktop_mode': bool(ctx.get('desktop_mode', False)),
         'last_notification': ctx['notifier'].last_notification() if ctx.get('notifier') else None,
@@ -228,8 +297,34 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         )
         return _send_json(handler, 200, {'ok': True, 'csrf_token': csrf}, extra_headers={'Set-Cookie': cookie})
 
+    if path == '/api/admin/desktop-unlock' and handler.command == 'POST':
+        expected = str(ctx.get('desktop_unlock_token') or '')
+        payload = _read_json(body)
+        supplied = str(payload.get('token') or '').strip()
+        if not (ctx.get('desktop_mode') and expected and supplied and _is_direct_loopback(handler) and secrets.compare_digest(supplied, expected)):
+            auth_mgr.record_auth_failure(real_ip, path, 'invalid_desktop_token')
+            return _send_json(handler, 401, {'error': {'code': 401, 'message': 'Admin authentication required'}})
+        info = check_admin_auth(handler, auth_mgr, real_ip, is_mutating=False)
+        if info and info.get('csrf'):
+            return _send_json(handler, 200, {'ok': True, 'csrf_token': info['csrf'], 'mode': info['mode']})
+        sid, csrf = auth_mgr.create_session(real_ip)
+        cookie = '%s=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d' % (
+            COOKIE_NAME, sid, int(auth_mgr.session_ttl_s)
+        )
+        return _send_json(handler, 200, {'ok': True, 'csrf_token': csrf, 'mode': 'desktop'}, extra_headers={'Set-Cookie': cookie})
+
     if path == '/api/admin/session' and handler.command == 'GET':
         info = check_admin_auth(handler, auth_mgr, real_ip, is_mutating=False)
+        if not info and hasattr(auth_mgr, 'get_local_admin_bypass') and auth_mgr.get_local_admin_bypass() and _is_direct_loopback(handler):
+            sid, csrf = auth_mgr.create_session(real_ip)
+            cookie = '%s=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d' % (
+                COOKIE_NAME, sid, int(auth_mgr.session_ttl_s)
+            )
+            return _send_json(
+                handler, 200,
+                {'authenticated': True, 'csrf_token': csrf, 'mode': 'local_bypass'},
+                extra_headers={'Set-Cookie': cookie},
+            )
         if not info:
             return _send_json(handler, 200, {'authenticated': False, 'csrf_token': ''})
         return _send_json(handler, 200, {'authenticated': True, 'csrf_token': info.get('csrf', ''), 'mode': info['mode']})
@@ -261,13 +356,38 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         shut_evt = ctx.get('shutting_down')
         try:
             handler.chunk(b'retry: 2000\n\n')
-            for _ in range(180):
+            last_digest = ''
+            last_gpu_state = ''
+            last_push_ts = 0.0
+            last_ping_ts = time.time()
+            # 1s change detection with diff push: zero JSON spam when idle, <=1s reaction on transitions
+            for _ in range(600):
                 if shut_evt is not None and shut_evt.is_set():
                     break
-                payload = json.dumps(build_admin_state(ctx), ensure_ascii=False).encode('utf-8')
-                handler.chunk(b'data: ' + payload + b'\n\n')
-                handler.wfile.flush()
-                for _tick in range(8):
+                now_ts = time.time()
+                st_obj = build_admin_state(ctx)
+                cur_gpu_state = str((st_obj.get('gpu') or {}).get('state') or 'off')
+                digest = _state_diff_digest(st_obj)
+                state_switched = (cur_gpu_state != last_gpu_state)
+                # When GPU is running, coalesce smooth timer ticks to 2s; on state transitions or idle changes push immediately
+                should_push = (
+                    not last_digest
+                    or state_switched
+                    or (digest != last_digest and (cur_gpu_state == 'off' or (now_ts - last_push_ts) >= 1.9))
+                )
+                if should_push:
+                    payload = json.dumps(st_obj, ensure_ascii=False).encode('utf-8')
+                    handler.chunk(b'data: ' + payload + b'\n\n')
+                    handler.wfile.flush()
+                    last_digest = digest
+                    last_gpu_state = cur_gpu_state
+                    last_push_ts = now_ts
+                    last_ping_ts = now_ts
+                elif (now_ts - last_ping_ts) >= 15.0:
+                    handler.chunk(b': ping\n\n')
+                    handler.wfile.flush()
+                    last_ping_ts = now_ts
+                for _tick in range(4):
                     if shut_evt is not None and shut_evt.is_set():
                         break
                     time.sleep(0.25)
@@ -353,6 +473,29 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
                 {'error': {'code': 409, 'message': '当前状态无法接管外部实例，请稍后重试'}},
             )
         return _send_json(handler, 202, {'ok': True, 'state': mgr.status(), 'orphans': ctx['get_orphans']()})
+
+    if path == '/api/admin/admin-key' and handler.command == 'GET':
+        return _send_json(handler, 200, auth_mgr.get_admin_key_info(include_raw=True))
+
+    if path == '/api/admin/admin-key/update' and handler.command == 'POST':
+        payload = _read_json(body)
+        action = str(payload.get('action') or '').strip().lower()
+        keep_sid = admin_ctx.get('sid')
+        try:
+            if action == 'rotate':
+                auth_mgr.rotate_admin_key(keep_sid=keep_sid)
+                msg = '已随机轮换管理员密钥（旧密钥已立即失效，已写入 state/admin_key）'
+            elif action == 'set':
+                auth_mgr.set_admin_key(payload.get('new_key'), keep_sid=keep_sid)
+                msg = '已更新自定义管理员密钥（已写入 0600 state/admin_key）'
+            elif action == 'toggle_bypass':
+                en = auth_mgr.set_local_admin_bypass(bool(payload.get('local_bypass')))
+                msg = '已开启本机 127.0.0.1 浏览器免密直进（公网访问仍强制鉴权）' if en else '已关闭本机浏览器免密，浏览器访问需验证管理员密钥'
+            else:
+                return _send_json(handler, 400, {'error': {'code': 400, 'message': '未知操作: ' + action}})
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'message': msg, 'admin_key': auth_mgr.get_admin_key_info(include_raw=True)})
 
     if path == '/api/admin/keys' and handler.command == 'GET':
         return _send_json(handler, 200, {'keys': auth_mgr.list_client_keys(include_raw=True)})
@@ -640,6 +783,34 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         res = test_fn(cand)
         return _send_json(handler, 200, res)
 
+    if path == '/api/admin/accel/cache-upload' and handler.command == 'POST':
+        ca = ctx.get('colab_auth')
+        if not ca:
+            return _send_json(handler, 503, {'error': {'code': 503, 'message': 'colab auth manager unavailable'}})
+        accel_st = ctx['get_accel_status']() if ctx.get('get_accel_status') else {}
+        bc = (accel_st or {}).get('build_cache') or {}
+        cache_tgz = str(ctx.get('build_cache_tgz') or bc.get('local_path') or '').strip()
+        fp = str(bc.get('expected_fp') or '').strip()
+        try:
+            up_res = ca.upload_build_cache_to_drive(cache_tgz, fingerprint=fp)
+            share_url = str(up_res.get('share_url') or '').strip()
+            ctx['save_settings']({'build_cache_url': share_url})
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        except Exception as exc:
+            return _send_json(handler, 500, {'error': {'code': 500, 'message': str(exc)}})
+        accel_after = ctx['get_accel_status']() if ctx.get('get_accel_status') else None
+        mb = float(up_res.get('size_bytes') or 0) / (1024 * 1024)
+        verb = '已更新云盘同名缓存' if up_res.get('updated_existing') else '已上传至 Google 云盘'
+        return _send_json(handler, 200, {
+            'ok': True,
+            'url': share_url,
+            'file_id': up_res.get('file_id') or '',
+            'size_bytes': up_res.get('size_bytes') or 0,
+            'build_cache': (accel_after or {}).get('build_cache'),
+            'message': '%s（%.1f MB），已设为链接只读并自动填入保存；下次开机由 Colab 机房秒拉。' % (verb, mb),
+        })
+
     if path == '/api/admin/colab/status' and handler.command == 'GET':
         ca = ctx.get('colab_auth')
         if not ca:
@@ -698,6 +869,20 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         res = ca.logout()
         return _send_json(handler, 200, {'ok': True, 'colab_auth': res.get('status')})
 
+    if path == '/api/admin/colab/public-api/init' and handler.command == 'POST':
+        ca = ctx.get('colab_auth')
+        if not ca:
+            return _send_json(handler, 503, {'error': {'code': 503, 'message': 'colab auth manager unavailable'}})
+        payload = _read_json(body)
+        existing_pid = str(payload.get('existing_project_id') or payload.get('quota_project') or '').strip()
+        try:
+            res = ca.init_public_api(existing_project_id=existing_pid)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        except Exception as exc:
+            return _send_json(handler, 500, {'error': {'code': 500, 'message': str(exc)}})
+        return _send_json(handler, 200, res)
+
     if path == '/api/admin/security' and handler.command == 'GET':
         return _send_json(handler, 200, auth_mgr.security_summary())
 
@@ -743,20 +928,84 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             req_obj['reasoning_effort'] = payload['reasoning_effort']
         req_bytes = json.dumps(req_obj).encode('utf-8')
         t0 = time.time()
+        from . import inference_queue as iq_mod
+        req_id = iq_mod.make_request_id()
+        q = getattr(mgr, 'queue', None)
+        q_req = None
+        queue_ms = 0.0
+        if q is not None:
+            q_req = iq_mod.InferenceRequest(
+                request_id=req_id,
+                key_id='admin-sandbox',
+                model=req_obj['model'],
+                path='/api/admin/sandbox/chat',
+                stream=True,
+            )
+            client_sock = getattr(handler, 'connection', None)
+            q_status, q_info = q.acquire(
+                q_req,
+                check_cancelled_fn=lambda: iq_mod.is_client_socket_disconnected(client_sock),
+                poll_interval=0.2,
+            )
+            if q_status == 'full':
+                mgr.leave(served=0)
+                ctx['ledger'].record_request(
+                    'admin-sandbox', req_obj['model'], '/api/admin/sandbox/chat',
+                    time.time() - t0, 429, outcome='queue_full', cancel_reason='queue_full', request_id=req_id,
+                )
+                return _send_json(
+                    handler, 429,
+                    {'error': {'code': 429, 'message': 'Inference queue is full; please retry shortly'}},
+                    extra_headers={'Retry-After': str(max(5, int(q_info or 10))), 'X-Request-Id': req_id},
+                )
+            if q_status == 'timeout':
+                mgr.leave(served=0)
+                ctx['ledger'].record_request(
+                    'admin-sandbox', req_obj['model'], '/api/admin/sandbox/chat',
+                    time.time() - t0, 504, outcome='queue_timeout', cancel_reason='queue_timeout', request_id=req_id,
+                )
+                return _send_json(
+                    handler, 504,
+                    {'error': {'code': 504, 'message': 'Timed out waiting in inference queue'}},
+                    extra_headers={'X-Request-Id': req_id},
+                )
+            if q_status == 'cancelled':
+                mgr.leave(served=0)
+                ctx['ledger'].record_request(
+                    'admin-sandbox', req_obj['model'], '/api/admin/sandbox/chat',
+                    time.time() - t0, 499, outcome='client_cancelled', cancel_reason=str(q_info or 'cancelled'), request_id=req_id,
+                )
+                handler.close_connection = True
+                return
+            queue_ms = float(q_info or 0.0)
+        outcome = 'ok'
+        cancel_reason = ''
+        status_code = 502
+        ttft_ms = None
+        t_up = time.time()
         try:
-            conn = http.client.HTTPConnection('127.0.0.1', mgr.port, timeout=600)
+            conn = http.client.HTTPConnection('127.0.0.1', mgr.port, timeout=1800)
+            conn.connect()
+            up_sock = conn.sock
             conn.request(
                 'POST',
                 '/v1/chat/completions',
                 body=req_bytes,
-                headers={'Authorization': 'Bearer ' + ctx['master_key'](), 'Content-Type': 'application/json'},
+                headers={
+                    'Authorization': 'Bearer ' + ctx['master_key'](),
+                    'Content-Type': 'application/json',
+                    'X-Request-Id': req_id,
+                },
             )
             resp = conn.getresponse()
+            status_code = resp.status
+            outcome = 'ok' if resp.status < 400 else 'upstream_error'
             handler.send_response(200 if resp.status == 200 else resp.status)
             handler.send_header('Content-Type', 'text/event-stream; charset=utf-8')
             handler.send_header('Cache-Control', 'no-cache')
             handler.send_header('X-Accel-Buffering', 'no')
             handler.send_header('Transfer-Encoding', 'chunked')
+            handler.send_header('X-Request-Id', req_id)
             for k, v in auth_mod.security_headers(is_html=False).items():
                 handler.send_header(k, v)
             handler.end_headers()
@@ -765,15 +1014,46 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
                     chunk = resp.read1(65536) if hasattr(resp, 'read1') else resp.read(65536)
                     if not chunk:
                         break
+                    if ttft_ms is None:
+                        ttft_ms = round((time.time() - t_up) * 1000.0, 1)
+                        if q is not None and q_req is not None:
+                            q.mark_streaming(q_req)
                     handler.chunk(chunk)
                 handler.wfile.write(b'0\r\n\r\n')
+            except OSError:
+                outcome = 'client_cancelled'
+                status_code = 499
+                cancel_reason = 'client_disconnected'
+                handler.close_connection = True
+                if up_sock is not None:
+                    try:
+                        up_sock.shutdown(2)
+                    except OSError:
+                        pass
+                    try:
+                        up_sock.close()
+                    except OSError:
+                        pass
             finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
                 conn.close()
-            ctx['ledger'].record_request('admin-sandbox', req_obj['model'], '/api/admin/sandbox/chat', time.time() - t0, resp.status)
         except OSError:
+            outcome = 'tunnel_error'
+            status_code = 502
+            cancel_reason = 'upstream_disconnected'
             handler.close_connection = True
         finally:
-            mgr.leave()
+            if q is not None and q_req is not None:
+                q.release(q_req, outcome=outcome, queue_ms=queue_ms, ttft_ms=ttft_ms)
+            ctx['ledger'].record_request(
+                'admin-sandbox', req_obj['model'], '/api/admin/sandbox/chat',
+                time.time() - t0, status_code, ttft_ms=ttft_ms,
+                queue_ms=queue_ms, outcome=outcome, cancel_reason=cancel_reason, request_id=req_id,
+            )
+            mgr.leave(served=1 if outcome == 'ok' else 0)
         return
 
     return _send_json(handler, 404, {'error': {'code': 404, 'message': 'unknown admin endpoint'}})
