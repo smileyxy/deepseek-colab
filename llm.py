@@ -23,6 +23,7 @@ from core import gateway as admin_gw
 from core import headless_keyring
 from core import inference_queue as iq_mod
 from core import ledger as ledger_mod
+from core import live_throughput as lt_mod
 from core import power_guard
 from core import scheduler as scheduler_mod
 from core import time_utils
@@ -1391,8 +1392,13 @@ class Manager:
         self._tunnel_health_fails = 0
         self._last_tunnel_check = 0.0
         self._last_metrics_poll = 0.0
+        self._metrics_poll_interval_s = 2.0
+        self._metrics_polling = False
+        self._metrics_epoch = 0
+        self._metrics_polling_epoch = None
         self._last_token_refresh = 0.0
         self.vm_metrics = None
+        self.live_decode = lt_mod.LiveDecodeTracker(window_s=8.0, stale_after_s=10.0)
         self._repair_backoffs = (2.0, 4.0, 8.0, 15.0, 20.0)
         self._repair_steady_s = 30.0
         self._repair_gone_confirm_s = 3.0
@@ -1738,6 +1744,7 @@ class Manager:
                 self.state, self.tunnel_ok, self.last_activity, self.queue_status = 'ready', True, now_ts, ''
                 self.tunnel_state = 'ok'
                 self._tunnel_health_fails = 0
+                self._reset_live_telemetry_locked('ready', clear_metrics=True)
                 self.last_heartbeat = now_ts
                 self.ready_ts = now_ts
                 self.live_cu_rate = None
@@ -1820,6 +1827,7 @@ class Manager:
             if self.state == 'stopping' or (self.state == 'off' and not os.path.exists(SESSION)):
                 return
             self.state = 'stopping'
+            self._reset_live_telemetry_locked('offline', clear_metrics=True)
             self.cond.notify_all()
         log('stopping the VM (%s)' % reason)
         threading.Thread(target=self._stop, args=(reason,), daemon=True).start()
@@ -1848,7 +1856,7 @@ class Manager:
         with self.cond:
             self.state, self.tunnel_ok, self.sess, self.extra_idle_s = 'off', False, None, 0.0
             self.tunnel_state = 'off'
-            self.vm_metrics = None
+            self._reset_live_telemetry_locked('offline', clear_metrics=True)
             self._tunnel_health_fails = 0
             self.scheduled_hold_until = 0.0
             self.scheduled_first_req_seen = False
@@ -1893,7 +1901,7 @@ class Manager:
         with self.cond:
             self.state, self.tunnel_ok, self.sess, self.extra_idle_s = 'off', False, None, 0.0
             self.tunnel_state = 'off'
-            self.vm_metrics = None
+            self._reset_live_telemetry_locked('offline', clear_metrics=True)
             self._tunnel_health_fails = 0
             self.scheduled_hold_until = 0.0
             self.scheduled_first_req_seen = False
@@ -2407,6 +2415,7 @@ class Manager:
                         self.tunnel_state = 'ok'
                         self.tunnel_reconnects += 1
                         self._tunnel_health_fails = 0
+                        self._reset_live_telemetry_locked('reconnected', clear_metrics=False)
                         self.cond.notify_all()
                     log('tunnel restored (reconnect #%d)' % self.tunnel_reconnects)
                     return
@@ -2435,13 +2444,71 @@ class Manager:
                 self.cond.wait(1)
             return self.ready()
 
+    def _reset_live_telemetry_locked(self, reason='offline', clear_metrics=False):
+        """Advance telemetry epoch & reset live decode history atomically (caller MUST hold self.cond)."""
+        self._metrics_epoch += 1
+        self._metrics_polling_epoch = None
+        self._metrics_polling = False
+        if clear_metrics:
+            self.vm_metrics = None
+        self.live_decode.reset(reason)
+
     def _start_repair(self):
         with self.cond:
             if self.state != 'ready' or self.repairing:
                 return
             self.repairing, self.tunnel_ok = True, False
             self.tunnel_state = 'reconnecting'
+            self._reset_live_telemetry_locked('disconnected', clear_metrics=False)
         threading.Thread(target=self._repair, daemon=True).start()
+
+    def inference_telemetry_snapshot(self):
+        """Atomic snapshot of tunnel state, vm_metrics, and live_decode under self.cond."""
+        q_snap = self.queue.snapshot()
+        with self.cond:
+            ready = (self.state == 'ready')
+            tun_ok = bool(self.tunnel_ok)
+            q_snap.update({
+                'tunnel_ok': tun_ok,
+                'tunnel_state': self.tunnel_state,
+                'tunnel_reconnects': self.tunnel_reconnects,
+                'last_session_probe': self.last_session_probe,
+                'vm_metrics': self.vm_metrics,
+                'live_decode': self.live_decode.snapshot(vm_ready=ready, tunnel_ok=tun_ok),
+            })
+        return q_snap
+
+    def _poll_vm_metrics_async(self):
+        """Non-blocking single-flight background /_gate/metrics sampler (~2s cadence, epoch-guarded atomic publish)."""
+        with self.cond:
+            epoch = self._metrics_epoch
+            if self._metrics_polling_epoch == epoch or self.state != 'ready' or not self.tunnel_ok or not self.port:
+                return
+            self._metrics_polling_epoch = epoch
+            self._metrics_polling = True
+            port = self.port
+
+        def _worker():
+            m = None
+            err_reason = 'fetch_failed'
+            try:
+                m = fetch_vm_metrics(port, timeout=2.0)
+            except Exception:
+                m = None
+                err_reason = 'fetch_exception'
+            with self.cond:
+                if self._metrics_polling_epoch == epoch:
+                    self._metrics_polling_epoch = None
+                    self._metrics_polling = False
+                if self._metrics_epoch != epoch or self.state != 'ready' or not self.tunnel_ok or self.port != port:
+                    return
+                if m is not None:
+                    self.vm_metrics = m
+                    self.live_decode.ingest_slots(m.get('slots'))
+                else:
+                    self.live_decode.record_error(err_reason)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def monitor(self):
         last_log_prune = 0.0
@@ -2503,11 +2570,9 @@ class Manager:
                                 log('tunnel liveness /healthz failed 3 times consecutively, triggering reconnect')
                                 self._kill_tunnel()
                                 self._start_repair()
-                    if self.tunnel_ok and now - self._last_metrics_poll >= 6.0:
+                    if self.tunnel_ok and now - self._last_metrics_poll >= self._metrics_poll_interval_s:
                         self._last_metrics_poll = now
-                        m = fetch_vm_metrics(self.port, timeout=2.0)
-                        if m is not None:
-                            self.vm_metrics = m
+                        self._poll_vm_metrics_async()
                     # Proactively refresh sessions.json runtime proxy token via Public API every 30 min
                     # so colab ssh / exec on 0.8.1 always see a fresh token without hitting legacy /tun/m/assignments.
                     if now - self._last_token_refresh >= 1800.0:
@@ -2848,14 +2913,7 @@ class Handler(BaseHTTPRequestHandler):
             'clear_logs': clear_logs,
             'get_accel_status': get_accel_status,
             'build_cache_tgz': BUILD_CACHE_TGZ,
-            'get_inference_status': lambda: dict(
-                mgr.queue.snapshot(),
-                tunnel_ok=bool(mgr.tunnel_ok),
-                tunnel_state=mgr.tunnel_state,
-                tunnel_reconnects=mgr.tunnel_reconnects,
-                last_session_probe=mgr.last_session_probe,
-                vm_metrics=mgr.vm_metrics,
-            ),
+            'get_inference_status': mgr.inference_telemetry_snapshot,
             'colab_auth': get_colab_auth(mgr),
             'get_colab_auth_status': lambda: get_colab_auth(mgr).get_cached_status(),
             'save_hf_token': lambda tok: accel_mod.save_hf_token(STATE, tok),

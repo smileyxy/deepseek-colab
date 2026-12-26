@@ -255,10 +255,16 @@ def _format_dsh_provider_block(base_url, model_gen='1214', context_window=262144
     p2 = ' ' * (indent + 4)
     inputs = '[text, image]' if images else '[text]'
     ctx = max(4096, int(context_window or 262144))
+    # Set output ceiling at provider level (`defaultMaxTokens`) rather than per-model `maxTokens`.
+    # In DSH `dsh-llm-pi-ai` + `dsh-compaction-basic`, model-level `maxTokens` is double-deducted
+    # alongside `headroomTokens` (65,536), collapsing 262K compaction threshold to 65.5K and causing
+    # repeated "summary is not smaller than the shadowed content" failures. Provider `defaultMaxTokens`
+    # keeps full dynamic output via `clampMaxTokensToContext` while restoring 196.6K (75%) threshold.
+    default_max_tokens = min(131072, max(1024, ctx // 2))
     gen = str(model_gen or '1214')
     models = [
-        ('ds41', 'DeepSeek V4.1 Flash (%s · 标准思考)' % gen, 65536),
-        ('ds41-max', 'DeepSeek V4.1 Flash Max (%s · 深度思考)' % gen, 131072),
+        ('ds41', 'DeepSeek V4.1 Flash (%s · 标准思考)' % gen),
+        ('ds41-max', 'DeepSeek V4.1 Flash Max (%s · 深度思考)' % gen),
     ]
     lines = [
         '%sdeepseek-colab:\n' % pad,
@@ -266,18 +272,18 @@ def _format_dsh_provider_block(base_url, model_gen='1214', context_window=262144
         '%sapiKeyEnv: DEEPSEEK_COLAB_API_KEY\n' % p1,
         '%sapi: openai-completions\n' % p1,
         '%sbaseURL: %s\n' % (p1, _yaml_quote(base_url)),
+        '%sdefaultMaxTokens: %d\n' % (p1, default_max_tokens),
         '%stimeoutMs: 1800000\n' % p1,
         '%sstreamIdleTimeoutMs: 900000\n' % p1,
         '%scompat:\n' % p1,
         '%srequiresReasoningContentOnAssistantMessages: true\n' % p2,
         '%smodels:\n' % p1,
     ]
-    for mid, mname, max_toks in models:
+    for mid, mname in models:
         lines.extend([
             '%s- id: %s\n' % (p1, mid),
             '%sname: %s\n' % (p2, _yaml_quote(mname)),
             '%scontextWindow: %d\n' % (p2, ctx),
-            '%smaxTokens: %d\n' % (p2, max_toks),
             '%sinput: %s\n' % (p2, inputs),
         ])
     return lines

@@ -205,22 +205,27 @@
         <div class="kpi">
           <div class="kpi-label">预期解码吞吐</div>
           <div class="kpi-val mono" id="kpi-speed">105.4 <span class="kpi-unit">tok/s</span></div>
-          <div class="kpi-sub" id="kpi-mode">262K · 看图模式</div>
+          <div class="kpi-sub" id="kpi-mode" title="262K · 看图模式 · 单流基准">262K · 看图 · 单流基准</div>
+        </div>
+        <div class="kpi kpi-live" id="kpi-live-card">
+          <div class="kpi-label"><span class="live-dot" id="kpi-live-dot" aria-hidden="true"></span><span>实时解码吞吐</span><span class="kpi-tag" id="kpi-live-tag">总计</span></div>
+          <div class="kpi-val mono kpi-val-muted" id="kpi-live-val">-- <span class="kpi-unit">tok/s</span></div>
+          <div class="kpi-sub tabnum" id="kpi-live-sub" title="未运行 · 开机后按槽位实时采集解码增量">未运行 · 开机后采集</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Colab CCU 余额</div>
           <div class="kpi-val mono" id="kpi-bal">-- <span class="kpi-unit">CU</span></div>
-          <div class="kpi-sub tabnum" id="kpi-bal-sub">待拉取账面余额</div>
+          <div class="kpi-sub tabnum" id="kpi-bal-sub" title="待拉取账面余额">待拉取账面余额</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">当前会话开销</div>
           <div class="kpi-val mono" id="kpi-cu">0.00 <span class="kpi-unit">CU</span></div>
-          <div class="kpi-sub tabnum" id="kpi-ran">未运行 · 8.9 CU/h</div>
+          <div class="kpi-sub tabnum" id="kpi-ran" title="未运行 · 开机后按官方实时费率对齐">未运行 · 按实测费率</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">推理调度与安全</div>
           <div class="kpi-val mono" id="kpi-reqs">0 <span class="kpi-unit">请求</span></div>
-          <div class="kpi-sub tabnum" id="kpi-bans">活跃封禁 0 IP</div>
+          <div class="kpi-sub tabnum" id="kpi-bans" title="活跃封禁 0 IP">活跃封禁 0 IP</div>
         </div>
       </div>
 
@@ -284,7 +289,7 @@
                 <span class="infer-val mono" id="infer-slots-val">0/2 活跃 · 0/20 排队</span>
               </div>
               <div class="infer-item">
-                <span class="infer-label">排队 / 首字 / 速度</span>
+                <span class="infer-label" title="近期已完成请求均值（区别于顶部全槽实时解码总吞吐）：排队 / 首字 TTFT / 单请求生成速度">近期均值：排队 / 首字 / 单请求速度</span>
                 <span class="infer-val mono" id="infer-perf-val">-- / -- / --</span>
               </div>
               <div class="infer-item">

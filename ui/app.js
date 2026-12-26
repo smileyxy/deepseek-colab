@@ -53,6 +53,8 @@
   var lastMemWasLive = null;
   var desktopBootToken = '';
   var initSessionPromise = null;
+  var manualLoggedOut = false;
+  var reauthPromise = null;
 
   document.addEventListener('keydown', function (ev) {
     if (ev.key === 'Tab' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
@@ -90,27 +92,29 @@
     return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
   }
 
+  function fmtDurCompact(sec) {
+    var s = Math.max(0, Math.floor(Number(sec || 0)));
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var r = s % 60;
+    if (h > 0) return h + 'h ' + m + 'm';
+    return m + ':' + String(r).padStart(2, '0');
+  }
+
   function fmtTime(s) {
     return String(s == null ? '' : s).replace(/(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?/, '$1 $2');
   }
 
-  async function api(path, opts) {
-    opts = opts || {};
-    var headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-    var isMut = Boolean(opts.method && opts.method !== 'GET');
-    if (csrfToken && isMut) {
-      headers['X-CSRF-Token'] = csrfToken;
-    }
-    var resp = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers }));
-    var data = {};
-    try { data = await resp.json(); } catch (_) { data = {}; }
-    if (resp.status === 401 && isMut && !opts._retriedAuth && path !== '/api/admin/login' && path !== '/api/admin/desktop-unlock') {
+  async function trySilentReauth() {
+    if (manualLoggedOut) return false;
+    if (reauthPromise) return reauthPromise;
+    reauthPromise = (async function () {
       try {
         var sResp = await fetch('/api/admin/session', { credentials: 'same-origin' });
         var sData = await sResp.json().catch(function () { return {}; });
         if (sResp.ok && sData.authenticated && sData.csrf_token) {
           csrfToken = sData.csrf_token;
-          return api(path, Object.assign({}, opts, { _retriedAuth: true }));
+          return true;
         }
         if (desktopBootToken) {
           var dResp = await fetch('/api/admin/desktop-unlock', {
@@ -121,10 +125,46 @@
           var dData = await dResp.json().catch(function () { return {}; });
           if (dResp.ok && dData.ok && dData.csrf_token) {
             csrfToken = dData.csrf_token;
-            return api(path, Object.assign({}, opts, { _retriedAuth: true }));
+            return true;
           }
         }
       } catch (_) {}
+      return false;
+    })();
+    try {
+      return await reauthPromise;
+    } finally {
+      reauthPromise = null;
+    }
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    var headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+    var isMut = Boolean(opts.method && opts.method !== 'GET');
+    if (csrfToken && isMut) {
+      headers['X-CSRF-Token'] = csrfToken;
+    }
+    var resp = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers }));
+    var refreshedCsrf = resp.headers && resp.headers.get ? resp.headers.get('X-CSRF-Token') : '';
+    if (refreshedCsrf) {
+      csrfToken = refreshedCsrf;
+    }
+    var data = {};
+    try { data = await resp.json(); } catch (_) { data = {}; }
+    if (
+      resp.status === 401
+      && !manualLoggedOut
+      && !opts._retriedAuth
+      && path !== '/api/admin/login'
+      && path !== '/api/admin/desktop-unlock'
+      && path !== '/api/admin/session'
+      && path !== '/api/admin/logout'
+    ) {
+      var okReauth = await trySilentReauth();
+      if (okReauth) {
+        return api(path, Object.assign({}, opts, { _retriedAuth: true }));
+      }
     }
     if (!resp.ok) {
       var msg = (data.error && data.error.message) || ('HTTP ' + resp.status);
@@ -159,8 +199,13 @@
     $('shard-label').textContent = draftCfg.model_gen === '1214' ? '7 分片' : '6 分片';
     $('eng-size-label').textContent = engGb + ' GB';
     $('ctx-label').textContent = (draftCfg.context === 262144 ? '262K' : draftCfg.context === 131072 ? '131K' : Math.round(draftCfg.context / 1024) + 'K') + ' / 槽位';
+    var ctxShort = draftCfg.context === 262144 ? '262K' : (draftCfg.context === 131072 ? '131K' : Math.round(draftCfg.context / 1024) + 'K');
     $('kpi-speed').innerHTML = speed.toFixed(1) + ' <span class="kpi-unit">tok/s</span>';
-    $('kpi-mode').textContent = (draftCfg.context === 262144 ? '262K' : draftCfg.context === 131072 ? '131K' : Math.round(draftCfg.context / 1024) + 'K') + ' · ' + (draftCfg.images ? '看图模式' : '纯文本极速');
+    $('kpi-speed').title = '当前配置单流基准预期解码速度：' + speed.toFixed(1) + ' tok/s';
+    var modeShort = ctxShort + ' · ' + (draftCfg.images ? '看图' : '纯文本') + ' · 单流基准';
+    var modeFull = ctxShort + ' · ' + (draftCfg.images ? '看图模式' : '纯文本极速') + ' · 单流基准（满血单并发参考值）';
+    $('kpi-mode').textContent = modeShort;
+    $('kpi-mode').title = modeFull;
     $('layout-meta').textContent = 'MoE 缓存 ' + cacheGib.toFixed(1) + ' GiB · DMA ' + (fast ? '开' : '关');
     $('leg-cache').textContent = '热门专家 ' + cacheGib.toFixed(1) + ' GiB';
     $('leg-draft').textContent = draftCfg.draft ? 'DSpark 7.6 GiB' : 'DSpark 关';
@@ -261,19 +306,31 @@
     var bal = st.balance;
     var cuRate = (gpu.cu_rate != null && Number(gpu.cu_rate) > 0) ? Number(gpu.cu_rate) : 8.9;
     var rateLive = !!gpu.cu_rate_live;
-    $('kpi-bal').innerHTML = (bal != null ? Number(bal).toFixed(2) : '--') + ' <span class="kpi-unit">CU</span>';
+    var balText = bal != null ? Number(bal).toFixed(2) : '--';
+    $('kpi-bal').innerHTML = balText + ' <span class="kpi-unit">CU</span>';
+    $('kpi-bal').title = bal != null ? ('账户当前余额 ' + balText + ' CU') : '待拉取账户余额';
     var balSub = bal != null
-      ? ('约剩 ' + (bal / cuRate).toFixed(1) + 'h G4' + (rateLive ? (' · 实测 ' + cuRate.toFixed(1) + ' CU/h') : ''))
+      ? ('约剩 ' + (bal / cuRate).toFixed(1) + 'h' + (rateLive ? (' · ' + cuRate.toFixed(1) + '/h') : ' G4'))
+      : '开机时自动读取余额';
+    var balSubFull = bal != null
+      ? ('约剩余 ' + (bal / cuRate).toFixed(1) + ' 小时 G4' + (rateLive ? (' · 官方实测 ' + cuRate.toFixed(2) + ' CU/h') : (' · 参考 ' + cuRate.toFixed(1) + ' CU/h')))
       : '开机时自动读取余额';
     $('kpi-bal-sub').textContent = balSub;
-    $('kpi-bal-sub').title = balSub;
-    $('kpi-cu').innerHTML = (gpu.cu != null ? Number(gpu.cu).toFixed(2) : '0.00') + ' <span class="kpi-unit">CU</span>';
-    var rateTag = gpu.cu_source === 'balance_delta'
+    $('kpi-bal-sub').title = balSubFull;
+    var cuValText = gpu.cu != null ? Number(gpu.cu).toFixed(2) : '0.00';
+    $('kpi-cu').innerHTML = cuValText + ' <span class="kpi-unit">CU</span>';
+    var rateTagShort = cuRate.toFixed(1) + '/h';
+    var rateTagFull = gpu.cu_source === 'balance_delta'
       ? (cuRate.toFixed(2) + ' CU/h · 余额实扣')
       : (rateLive ? (cuRate.toFixed(2) + ' CU/h · 官方实测') : (cuRate.toFixed(1) + ' CU/h · 参考估算'));
-    $('kpi-ran').textContent = gpu.ran != null
-      ? ('已运行 ' + mmss(gpu.ran) + ' · ' + rateTag)
+    var ranShort = gpu.ran != null
+      ? ('已运行 ' + fmtDurCompact(gpu.ran) + ' · ' + rateTagShort)
+      : (queueing ? ('排队 ' + fmtDurCompact(gpu.queue_s || 0) + ' · 未计费') : '未运行 · 按实测费率');
+    var ranFull = gpu.ran != null
+      ? ('已运行 ' + fmtDurCompact(gpu.ran) + ' · ' + rateTagFull)
       : (queueing ? ('排队中 ' + mmss(gpu.queue_s || 0) + ' · 尚未计费') : '未运行 · 开机后按官方实时费率对齐');
+    $('kpi-ran').textContent = ranShort;
+    $('kpi-ran').title = ranFull;
     var qAct = Number(inf.active || 0);
     var qMax = Number(inf.max_concurrency || 2);
     var qWait = Number(inf.queued || 0);
@@ -281,15 +338,18 @@
     var qErr = Number(inf.total_failed || 0) + Number(inf.total_cancelled || 0) + Number(inf.total_queue_timeout || 0) + Number(inf.total_rejected_full || 0);
     var banCnt = (st.security && st.security.active_bans_count) || 0;
     if (ready || qAct > 0 || qWait > 0) {
-      $('kpi-reqs').innerHTML = qAct + '/' + qMax + ' <span class="kpi-unit">槽位</span>' + (qWait > 0 ? (' · ' + qWait + ' <span class="kpi-unit">排队</span>') : '');
-      var subTxt = '累计 ' + (gpu.served || 0) + ' 请求' + (qErr > 0 ? (' · 异常/取消 ' + qErr) : '') + ' · 封禁 ' + banCnt + ' IP';
-      $('kpi-bans').textContent = subTxt;
-      $('kpi-bans').title = subTxt;
+      $('kpi-reqs').innerHTML = qAct + '/' + qMax + ' <span class="kpi-unit">槽位</span>' + (qWait > 0 ? (' · ' + qWait + '<span class="kpi-unit">队</span>') : '');
+      $('kpi-reqs').title = '当前 ' + qAct + '/' + qMax + ' 活跃槽位 · ' + qWait + '/' + qCap + ' 排队';
+      var subShort = '累计 ' + (gpu.served || 0) + (qErr > 0 ? (' · 异常 ' + qErr) : '') + ' · 封禁 ' + banCnt;
+      var subFull = '累计 ' + (gpu.served || 0) + ' 请求' + (qErr > 0 ? (' · 异常/取消 ' + qErr) : '') + ' · 活跃封禁 ' + banCnt + ' IP';
+      $('kpi-bans').textContent = subShort;
+      $('kpi-bans').title = subFull;
     } else {
       $('kpi-reqs').innerHTML = String(gpu.served || 0) + ' <span class="kpi-unit">请求</span>';
-      var idleSub = '活跃封禁 ' + banCnt + ' IP' + (qErr > 0 ? (' · 异常/取消 ' + qErr) : '');
+      $('kpi-reqs').title = '本次会话累计完成 ' + (gpu.served || 0) + ' 次请求';
+      var idleSub = '活跃封禁 ' + banCnt + ' IP' + (qErr > 0 ? (' · 异常 ' + qErr) : '');
       $('kpi-bans').textContent = idleSub;
-      $('kpi-bans').title = idleSub;
+      $('kpi-bans').title = '活跃封禁 ' + banCnt + ' IP' + (qErr > 0 ? (' · 异常/取消 ' + qErr) : '');
     }
     renderInferenceState(st);
 
@@ -1374,7 +1434,192 @@
     return Math.round(v) + 'ms';
   }
 
+  function formatLiveSlotShort(slot) {
+    if (!slot) return '--';
+    var st = String(slot.state || 'unknown');
+    if (st === 'generating' && slot.tok_per_s != null && !isNaN(Number(slot.tok_per_s))) {
+      return Number(slot.tok_per_s).toFixed(1);
+    }
+    if (st === 'idle') return '空闲';
+    if (st === 'prefill') return '预填充';
+    if (st === 'sampling') return '采样中';
+    if (st === 'disconnected') return '断线';
+    if (st === 'stale') return '陈旧';
+    return '--';
+  }
+
+  function formatLiveSlotDetail(slot, idx) {
+    var lbl = (slot && slot.label) || ('槽 ' + (idx + 1));
+    var st = String((slot && slot.state) || 'unknown');
+    if (st === 'generating' && slot.tok_per_s != null) {
+      return lbl + '：生成中 ' + Number(slot.tok_per_s).toFixed(1) + ' tok/s' + (slot.id_task != null ? (' (task #' + slot.id_task + ')') : '');
+    }
+    if (st === 'idle') return lbl + '：空闲';
+    if (st === 'prefill') return lbl + '：上下文预填充中' + (slot.id_task != null ? (' (task #' + slot.id_task + ')') : '');
+    if (st === 'sampling') return lbl + '：新任务首样采集中（等待连续增量）';
+    if (st === 'disconnected') return lbl + '：隧道断线';
+    if (st === 'stale') return lbl + '：遥测样本陈旧';
+    return lbl + '：未知';
+  }
+
+  function renderLiveDecodeKpi(st) {
+    var card = $('kpi-live-card');
+    var dot = $('kpi-live-dot');
+    var tagEl = $('kpi-live-tag');
+    var valEl = $('kpi-live-val');
+    var subEl = $('kpi-live-sub');
+    if (!card || !valEl || !subEl) return;
+
+    var gpu = (st && st.gpu) || {};
+    var gState = String(gpu.state || 'off');
+    var ready = gState.indexOf('ready') === 0;
+    var inf = (st && st.inference) || {};
+    var tunState = String(inf.tunnel_state || gpu.tunnel_state || (ready ? 'ok' : 'off'));
+    var tunOk = ready && inf.tunnel_ok !== false && tunState !== 'reconnecting' && tunState !== 'session_unknown' && tunState !== 'down';
+    var ld = inf.live_decode || null;
+    var slots = (ld && Array.isArray(ld.slots)) ? ld.slots : [];
+
+    function buildSlotLine(slotArr) {
+      if (!slotArr || !slotArr.length) return '';
+      var head = slotArr.slice(0, 2).map(function (s, idx) {
+        return (s.label || ('槽 ' + (idx + 1))) + '：' + formatLiveSlotShort(s);
+      }).join(' · ');
+      if (slotArr.length > 2) head += ' · 等' + slotArr.length + '槽';
+      return head;
+    }
+    function buildSlotTooltip(slotArr) {
+      if (!slotArr || !slotArr.length) return '';
+      return slotArr.map(formatLiveSlotDetail).join('；');
+    }
+
+    // Default reset classes
+    card.className = 'kpi kpi-live';
+    if (dot) dot.className = 'live-dot';
+    if (tagEl) {
+      tagEl.textContent = '总计';
+      tagEl.className = 'kpi-tag';
+      tagEl.title = '当前 G4 全部活跃推理槽位实时解码速度总和';
+    }
+
+    if (!ready) {
+      var starting = gState === 'starting';
+      valEl.className = 'kpi-val mono kpi-val-muted';
+      valEl.innerHTML = '-- <span class="kpi-unit">tok/s</span>';
+      valEl.title = starting ? 'G4 正在启动或排队中，尚未开始推理采样' : 'G4 未运行';
+      subEl.textContent = starting ? '启动中 · 就绪后采集' : '未运行 · 开机后采集';
+      subEl.title = valEl.title;
+      return;
+    }
+
+    if (!tunOk || (ld && ld.status === 'disconnected')) {
+      if (dot) dot.className = 'live-dot warn';
+      valEl.className = 'kpi-val mono kpi-val-muted';
+      valEl.innerHTML = '-- <span class="kpi-unit">tok/s</span>';
+      valEl.title = 'SSH 隧道断线或重连中，已暂停实时吞吐统计（不展示旧值或虚假 0）';
+      subEl.textContent = '遥测断线 · 等待重连';
+      subEl.title = valEl.title;
+      return;
+    }
+
+    // Old running VM / backend without live_decode support
+    if (!ld || ld.supported === false || ld.reason === 'unsupported_vm') {
+      if (dot) dot.className = 'live-dot';
+      valEl.className = 'kpi-val mono kpi-val-muted';
+      valEl.innerHTML = '-- <span class="kpi-unit">tok/s</span>';
+      valEl.title = '当前运行中的旧版 VM/服务未上报槽位解码计数（id_task / n_decoded），实时吞吐显示未知';
+      subEl.textContent = '旧版 VM · 指标未知';
+      subEl.title = valEl.title;
+      return;
+    }
+
+    var status = String(ld.status || 'unknown');
+    var slotLine = buildSlotLine(slots);
+    var slotTip = buildSlotTooltip(slots);
+
+    if (status === 'generating' && ld.total_tok_per_s != null && !isNaN(Number(ld.total_tok_per_s))) {
+      var tot = Number(ld.total_tok_per_s).toFixed(1);
+      var isPartial = !!ld.partial;
+      card.className = 'kpi kpi-live kpi-live-active';
+      if (dot) dot.className = 'live-dot ok';
+      if (tagEl) {
+        tagEl.textContent = isPartial ? '部分' : '总计';
+        tagEl.className = isPartial ? 'kpi-tag kpi-tag-warn' : 'kpi-tag';
+        tagEl.title = isPartial
+          ? '部分槽位正在采集中或未知，当前数值仅为已完成采样槽位之和（实际总吞吐 ≥ 此值）'
+          : '当前 G4 全部活跃推理槽位实时解码速度总和';
+      }
+      valEl.className = 'kpi-val mono kpi-val-accent';
+      valEl.innerHTML = (isPartial ? '≥' : '') + tot + ' <span class="kpi-unit">tok/s</span>';
+      var genTip = (isPartial
+        ? ('部分槽位实时解码和（实际总吞吐 ≥ ' + tot + ' tok/s，另有活跃槽尚在采集中/未知，未以虚假 0 计入）')
+        : ('本 G4 全部活跃槽位实时解码速度总和：' + tot + ' tok/s')) +
+        '（基于 /slots 单调增量 · ' + Math.round(Number(ld.window_s || 8)) + 's 平滑）' +
+        (slotTip ? ('\n' + slotTip) : '');
+      valEl.title = genTip;
+      subEl.textContent = slotLine || ('活跃 ' + (ld.generating_slots || 1) + ' 槽生成中');
+      subEl.title = genTip;
+      return;
+    }
+
+    if (status === 'prefill') {
+      card.className = 'kpi kpi-live kpi-live-prefill';
+      if (dot) dot.className = 'live-dot accent';
+      valEl.className = 'kpi-val kpi-val-accent kpi-val-text';
+      valEl.textContent = '上下文处理中';
+      var preTip = '当前活跃槽位均处于 Prompt 预填充阶段（尚未产出解码 token，不混入 prefill tokens）' + (slotTip ? ('\n' + slotTip) : '');
+      valEl.title = preTip;
+      subEl.textContent = slotLine || '预填充中 · 尚未解码';
+      subEl.title = preTip;
+      return;
+    }
+
+    if (status === 'idle') {
+      if (dot) dot.className = 'live-dot ok';
+      valEl.className = 'kpi-val kpi-val-ok kpi-val-text';
+      valEl.textContent = '空闲';
+      var idleTip = '本 G4 全部推理槽位当前空闲（0.0 tok/s）' + (slotTip ? ('\n' + slotTip) : '');
+      valEl.title = idleTip;
+      subEl.textContent = slotLine || '槽 1：空闲 · 槽 2：空闲';
+      subEl.title = idleTip;
+      return;
+    }
+
+    if (status === 'sampling') {
+      if (dot) dot.className = 'live-dot accent';
+      valEl.className = 'kpi-val mono kpi-val-muted';
+      valEl.innerHTML = '-- <span class="kpi-unit">tok/s</span>';
+      var smpTip = '新任务刚开始解码，正在等待连续两次有效单调采样以计算真实速度（不显示虚假 0）' + (slotTip ? ('\n' + slotTip) : '');
+      valEl.title = smpTip;
+      subEl.textContent = slotLine || '新任务采样中…';
+      subEl.title = smpTip;
+      return;
+    }
+
+    if (status === 'stale') {
+      if (dot) dot.className = 'live-dot warn';
+      valEl.className = 'kpi-val mono kpi-val-muted';
+      valEl.innerHTML = '-- <span class="kpi-unit">tok/s</span>';
+      var staleTip = 'VM 遥测超时或样本已陈旧' + (ld.age_s != null ? ('（' + ld.age_s + 's 未更新）') : '') + '，已清除旧数值以防误导';
+      valEl.title = staleTip;
+      subEl.textContent = '遥测陈旧 · 等待刷新';
+      subEl.title = staleTip;
+      return;
+    }
+
+    // Fallback: unknown / awaiting_first_sample / missing counters
+    valEl.className = 'kpi-val mono kpi-val-muted';
+    valEl.innerHTML = '-- <span class="kpi-unit">tok/s</span>';
+    var unkTip = (ld.reason === 'awaiting_first_sample')
+      ? '隧道已就绪，正在拉取首次槽位实时采样'
+      : ('当前槽位计数缺失或未知（' + (ld.reason || 'unknown') + '），不以虚假 0 替代');
+    if (slotTip) unkTip += '\n' + slotTip;
+    valEl.title = unkTip;
+    subEl.textContent = slotLine || (ld.reason === 'awaiting_first_sample' ? '等待首次采样…' : '采样未知 · 等待恢复');
+    subEl.title = unkTip;
+  }
+
   function renderInferenceState(st) {
+    renderLiveDecodeKpi(st);
     var gpu = (st && st.gpu) || {};
     var gState = String(gpu.state || 'off');
     var ready = gState.indexOf('ready') === 0;
@@ -1389,7 +1634,7 @@
     var tunChip = $('infer-tunnel-chip');
     if (tunChip) {
       if (tunState === 'ok' && ready) {
-        tunChip.textContent = 'SSH 隧道：正常' + (reconn > 0 ? (' (重连 ' + reconn + ')') : '');
+        tunChip.textContent = 'SSH 隧道：已连接' + (reconn > 0 ? (' (重连 ' + reconn + ')') : '');
         tunChip.className = 'chip ok';
       } else if (tunState === 'reconnecting') {
         tunChip.textContent = 'SSH 隧道：重连中（保留 G4）';
@@ -1417,11 +1662,9 @@
     if (slotsEl) {
       var vmSlots = vm && vm.slots;
       var slotTxt = act + '/' + maxC + ' 活跃 · ' + queued + '/' + maxQ + ' 排队';
-      if (vmSlots && vmSlots.total != null) {
-        slotTxt += ' (VM ' + (vmSlots.busy || 0) + '/' + vmSlots.total + ')';
-      }
+      var slotTitle = slotTxt + ((vmSlots && vmSlots.total != null) ? ('（VM 槽位 ' + (vmSlots.busy || 0) + '/' + vmSlots.total + '）') : '');
       slotsEl.textContent = slotTxt;
-      slotsEl.title = slotTxt;
+      slotsEl.title = slotTitle;
     }
 
     var perfEl = $('infer-perf-val');
@@ -1431,22 +1674,27 @@
       var sTxt = (inf.avg_tok_per_s != null && Number(inf.avg_tok_per_s) > 0) ? (Number(inf.avg_tok_per_s).toFixed(1) + ' tok/s') : '--';
       var pLine = qTxt + ' / ' + tTxt + ' / ' + sTxt;
       perfEl.textContent = pLine;
-      perfEl.title = '近期均值：排队 ' + qTxt + ' · 首字 TTFT ' + tTxt + ' · 生成速度 ' + sTxt;
+      perfEl.title = '近期已完成请求均值（区别于顶部全槽实时解码总吞吐）：排队 ' + qTxt + ' · 首字 TTFT ' + tTxt + ' · 单请求速度 ' + sTxt;
     }
 
     var gpuEl = $('infer-gpu-val');
     if (gpuEl) {
       var g = vm && vm.gpu;
       if (ready && g && g.mem_total_mib) {
-        var gTxt = (g.util_pct != null ? (Math.round(g.util_pct) + '% · ') : '') +
-          (Number(g.mem_used_mib || 0) / 1024).toFixed(1) + '/' + (Number(g.mem_total_mib) / 1024).toFixed(1) + ' GiB' +
-          (g.temp_c != null ? (' · ' + Math.round(g.temp_c) + '°C') : '');
-        gpuEl.textContent = gTxt;
-        gpuEl.title = gTxt;
+        var usedG = (Number(g.mem_used_mib || 0) / 1024).toFixed(1);
+        var totG = (Number(g.mem_total_mib) / 1024).toFixed(1);
+        var gShort = (g.util_pct != null ? (Math.round(g.util_pct) + '% · ') : '') +
+          (g.temp_c != null ? (Math.round(g.temp_c) + '°C · ') : '') +
+          usedG + ' GiB';
+        var gFull = (g.util_pct != null ? ('GPU ' + Math.round(g.util_pct) + '% · ') : '') +
+          '显存 ' + usedG + ' / ' + totG + ' GiB' +
+          (g.temp_c != null ? (' · 温度 ' + Math.round(g.temp_c) + '°C') : '');
+        gpuEl.textContent = gShort;
+        gpuEl.title = gFull;
         gpuEl.className = 'infer-val mono';
       } else {
-        gpuEl.textContent = ready ? '本地统计（需新开机 VM 遥测）' : '待机';
-        gpuEl.title = gpuEl.textContent;
+        gpuEl.textContent = ready ? '等待 VM 遥测' : '待机';
+        gpuEl.title = ready ? '本地统计（需运行中 VM 上报 /_gate/metrics）' : '待机';
         gpuEl.className = 'infer-val mono muted';
       }
     }
@@ -1455,14 +1703,18 @@
     if (cpuEl) {
       var c = vm && vm.cpu;
       if (ready && c && c.mem_total_gib) {
-        var cTxt = (c.util_pct != null ? (Number(c.util_pct).toFixed(0) + '% · ') : '') +
-          Number(c.mem_used_gib || 0).toFixed(1) + '/' + Number(c.mem_total_gib).toFixed(1) + ' GB';
-        cpuEl.textContent = cTxt;
-        cpuEl.title = cTxt;
+        var cUsed = Number(c.mem_used_gib || 0).toFixed(1);
+        var cTot = Number(c.mem_total_gib).toFixed(1);
+        var cShort = (c.util_pct != null ? (Number(c.util_pct).toFixed(0) + '% · ') : '内存 ') +
+          cUsed + '/' + cTot + ' GiB';
+        var cFull = (c.util_pct != null ? ('CPU ' + Number(c.util_pct).toFixed(1) + '% · ') : '') +
+          '主机内存 ' + cUsed + ' / ' + cTot + ' GiB';
+        cpuEl.textContent = cShort;
+        cpuEl.title = cFull;
         cpuEl.className = 'infer-val mono';
       } else {
-        cpuEl.textContent = ready ? '本地统计（需新开机 VM 遥测）' : '待机';
-        cpuEl.title = cpuEl.textContent;
+        cpuEl.textContent = ready ? '等待 VM 遥测' : '待机';
+        cpuEl.title = ready ? '本地统计（需运行中 VM 上报 /_gate/metrics）' : '待机';
         cpuEl.className = 'infer-val mono muted';
       }
     }
@@ -1583,6 +1835,7 @@
   };
   window.__DS_DESKTOP_UNLOCK__ = async function (bootToken) {
     if (bootToken) desktopBootToken = String(bootToken);
+    manualLoggedOut = false;
     if (initSessionPromise) {
       try { await initSessionPromise; } catch (_) {}
     }
@@ -1651,6 +1904,7 @@
     try {
       var res = await api('/api/admin/login', { method: 'POST', body: JSON.stringify({ admin_key: $('login-key').value.trim() }) });
       $('login-key').value = '';
+      manualLoggedOut = false;
       unlockUI(res.csrf_token || '');
     } catch (err) {
       $('login-error').textContent = '登录失败：' + err.message;
@@ -1659,6 +1913,7 @@
   });
 
   $('btn-logout').addEventListener('click', async function () {
+    manualLoggedOut = true;
     try { await api('/api/admin/logout', { method: 'POST', body: '{}' }); } catch (_) {}
     stopLiveSync();
     $('app-root').hidden = true;

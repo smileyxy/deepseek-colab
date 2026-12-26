@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_DIR = os.path.join(ROOT, 'vm')
@@ -560,6 +561,89 @@ class TestLiveCURateAndDriveCacheUpload(unittest.TestCase):
         with open(os.path.join(ROOT, 'ui', 'styles.css'), 'r', encoding='utf-8') as f:
             css = f.read()
         self.assertIn('body.kbd-nav .nav-btn:focus-visible', css)
+
+    def test_sliding_session_12h_loopback_bypass_and_no_self_ban(self):
+        """After 12h+, active sessions slide TTL, loopback bypass re-mints GET without 401/lockscreen, and 127.0.0.1 is never self-banned."""
+        class FakeMgr:
+            state = 'off'
+
+            def status(self):
+                return {'state': 'off', 'allocated': False}
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr_auth = auth.AuthManager(td, session_ttl_s=43200, ban_threshold=5)
+            mgr_auth.ensure_initialized()
+            ctx = {
+                'mgr': FakeMgr(),
+                'auth': mgr_auth,
+                'ledger': type('L', (), {'summary': lambda self, **kw: {}, 'recent_requests': lambda self, limit=20: []})(),
+                'tunnel': type('T', (), {'status': lambda self: {'running': False, 'url': '', 'mode': 'gateway', 'config': {}}})(),
+                'host': '127.0.0.1',
+                'port': 18080,
+                'state_dir': td,
+                'save_settings': lambda u: u,
+                'get_settings': lambda: {'model_gen': '1214', 'engram_mode': 'full', 'images': True, 'draft': True, 'context': 262144, 'uncensor': True},
+                'get_layout_info': lambda g, i, c: {'name': 'default', 'SPEED': '105.4'},
+                'get_cached_balance': lambda: None,
+                'get_orphans': lambda: [],
+            }
+
+            # 1. Sliding session TTL: accessing after 11h extends expires_at & requests Set-Cookie refresh!
+            fake_now = [100000.0]
+            with mock.patch.object(auth.time, 'time', side_effect=lambda: fake_now[0]):
+                sid, csrf = mgr_auth.create_session('127.0.0.1')
+                fake_now[0] += 11 * 3600  # 11h later (still valid)
+                h_slide = _FakeHandler('GET', {'Host': '127.0.0.1:18080', 'Cookie': 'ds_admin_sess=' + sid})
+                gateway.handle_admin_request(h_slide, '/api/admin/state', '', b'', '127.0.0.1', ctx)
+                self.assertEqual(h_slide.status, 200)
+                self.assertIn('ds_admin_sess=' + sid, h_slide.resp_headers.get('Set-Cookie', ''))
+                # Jump another 11h (22h since login!) -> still valid thanks to sliding TTL
+                fake_now[0] += 11 * 3600
+                self.assertIsNotNone(mgr_auth.check_session(sid))
+
+                # 2. If cookie truly expired (>12h idle) with local_admin_bypass=True:
+                #    direct loopback GET /api/admin/state seamlessly re-mints session (200 + Set-Cookie + X-CSRF-Token)
+                fake_now[0] += 13 * 3600
+                h_exp = _FakeHandler('GET', {'Host': '127.0.0.1:18080', 'Cookie': 'ds_admin_sess=' + sid})
+                gateway.handle_admin_request(h_exp, '/api/admin/state', '', b'', '127.0.0.1', ctx)
+                self.assertEqual(h_exp.status, 200)
+                self.assertIn('ds_admin_sess=', h_exp.resp_headers.get('Set-Cookie', ''))
+                self.assertTrue(h_exp.resp_headers.get('X-CSRF-Token'))
+                self.assertFalse(mgr_auth.is_ip_banned('127.0.0.1'))
+
+                # 3. Direct loopback POST with expired cookie STILL requires CSRF (401), AND never self-bans 127.0.0.1
+                for _ in range(7):
+                    h_post = _FakeHandler('POST', {'Host': '127.0.0.1:18080', 'Cookie': 'ds_admin_sess=expired'})
+                    gateway.handle_admin_request(h_post, '/api/admin/settings', '', b'{}', '127.0.0.1', ctx)
+                    self.assertEqual(h_post.status, 401)
+                self.assertFalse(mgr_auth.is_ip_banned('127.0.0.1'))
+
+                # 4. When local_admin_bypass=False, direct loopback GET returns 401 without banning 127.0.0.1
+                mgr_auth.set_local_admin_bypass(False)
+                for _ in range(7):
+                    h_off = _FakeHandler('GET', {'Host': '127.0.0.1:18080', 'Cookie': 'ds_admin_sess=expired'})
+                    gateway.handle_admin_request(h_off, '/api/admin/state', '', b'', '127.0.0.1', ctx)
+                    self.assertEqual(h_off.status, 401)
+                self.assertFalse(mgr_auth.is_ip_banned('127.0.0.1'))
+                mgr_auth.set_local_admin_bypass(True)
+
+                # 5. Proxied/external GET /api/admin/state MUST still be blocked (401) and counted toward IP ban!
+                for i in range(5):
+                    h_ext = _FakeHandler(
+                        'GET',
+                        {'Host': '127.0.0.1:18080', 'CF-Connecting-IP': '203.0.113.77'},
+                        peer='127.0.0.1',
+                    )
+                    gateway.handle_admin_request(h_ext, '/api/admin/state', '', b'', '203.0.113.77', ctx)
+                    self.assertEqual(h_ext.status, 401)
+                self.assertTrue(mgr_auth.is_ip_banned('203.0.113.77'))
+
+        # Frontend ui/app.js must silently re-auth ALL methods (GET + POST) on 401, not only isMut
+        with open(os.path.join(ROOT, 'ui', 'app.js'), 'r', encoding='utf-8') as f:
+            js = f.read()
+        self.assertIn('async function trySilentReauth()', js)
+        self.assertNotIn('resp.status === 401 && isMut', js)
+        self.assertIn("resp.headers.get('X-CSRF-Token')", js)
 
 
 if __name__ == '__main__':

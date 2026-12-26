@@ -29,6 +29,25 @@ def _state_diff_digest(st):
         gpu_copy = dict(gpu)
         gpu_copy['idle_s'] = 0
         snap['gpu'] = gpu_copy
+    inf = snap.get('inference')
+    if isinstance(inf, dict):
+        inf_copy = dict(inf)
+        ld = inf_copy.get('live_decode')
+        if isinstance(ld, dict):
+            ld_copy = dict(ld)
+            ld_copy.pop('age_s', None)
+            inf_copy['live_decode'] = ld_copy
+        vm = inf_copy.get('vm_metrics')
+        if isinstance(vm, dict):
+            vm_copy = dict(vm)
+            vm_copy.pop('ts', None)
+            sl = vm_copy.get('slots')
+            if isinstance(sl, dict):
+                sl_copy = dict(sl)
+                sl_copy.pop('sample_mono', None)
+                vm_copy['slots'] = sl_copy
+            inf_copy['vm_metrics'] = vm_copy
+        snap['inference'] = inf_copy
     raw = json.dumps(snap, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(raw).hexdigest()
 
@@ -45,12 +64,24 @@ def parse_cookie(cookie_header, name):
         return None
 
 
+def _build_session_cookie(sid, ttl_s, is_https=False):
+    return '%s=%s; HttpOnly; SameSite=Strict; Path=/%s; Max-Age=%d' % (
+        COOKIE_NAME, sid, '; Secure' if is_https else '', int(ttl_s)
+    )
+
+
 def _send_bytes(handler, code, ctype, data, extra_headers=None, is_html=False):
     handler.send_response(code)
     handler.send_header('Content-Type', ctype)
     handler.send_header('Content-Length', str(len(data)))
     for k, v in auth_mod.security_headers(is_html=is_html).items():
         handler.send_header(k, v)
+    pending = getattr(handler, '_pending_admin_headers', None)
+    if pending:
+        handler._pending_admin_headers = None
+        for k, v in pending.items():
+            if not extra_headers or k not in extra_headers:
+                handler.send_header(k, v)
     if extra_headers:
         for k, v in extra_headers.items():
             handler.send_header(k, v)
@@ -112,7 +143,12 @@ def check_admin_auth(handler, auth_mgr, real_ip, is_mutating=False):
         csrf = handler.headers.get('X-CSRF-Token', '')
         sess = auth_mgr.check_session(sid, csrf_token=csrf, require_csrf=is_mutating)
         if sess:
-            return {'mode': 'cookie', 'sid': sid, 'csrf': sess['csrf']}
+            return {
+                'mode': 'cookie',
+                'sid': sid,
+                'csrf': sess['csrf'],
+                'refresh_cookie': bool(sess.get('needs_cookie_refresh')),
+            }
     return None
 
 
@@ -279,6 +315,8 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
     is_post_or_del = handler.command in ('POST', 'PUT', 'PATCH', 'DELETE')
     qs = parse_qs(query_str or '')
 
+    is_https = (handler.headers.get('X-Forwarded-Proto', '').lower() == 'https')
+
     # Login endpoint (public, brute-force protected)
     if path == '/api/admin/login' and handler.command == 'POST':
         payload = _read_json(body)
@@ -291,10 +329,7 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
                 {'error': {'code': 429 if banned else 401, 'message': 'Invalid admin key' + (' (IP temporarily banned)' if banned else '')}},
             )
         sid, csrf = auth_mgr.create_session(real_ip)
-        is_https = (handler.headers.get('X-Forwarded-Proto', '').lower() == 'https')
-        cookie = '%s=%s; HttpOnly; SameSite=Strict; Path=/%s; Max-Age=%d' % (
-            COOKIE_NAME, sid, '; Secure' if is_https else '', int(auth_mgr.session_ttl_s)
-        )
+        cookie = _build_session_cookie(sid, auth_mgr.session_ttl_s, is_https=is_https)
         return _send_json(handler, 200, {'ok': True, 'csrf_token': csrf}, extra_headers={'Set-Cookie': cookie})
 
     if path == '/api/admin/desktop-unlock' and handler.command == 'POST':
@@ -306,20 +341,17 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             return _send_json(handler, 401, {'error': {'code': 401, 'message': 'Admin authentication required'}})
         info = check_admin_auth(handler, auth_mgr, real_ip, is_mutating=False)
         if info and info.get('csrf'):
-            return _send_json(handler, 200, {'ok': True, 'csrf_token': info['csrf'], 'mode': info['mode']})
+            extra = {'Set-Cookie': _build_session_cookie(info['sid'], auth_mgr.session_ttl_s, is_https=False)} if info.get('sid') else None
+            return _send_json(handler, 200, {'ok': True, 'csrf_token': info['csrf'], 'mode': info['mode']}, extra_headers=extra)
         sid, csrf = auth_mgr.create_session(real_ip)
-        cookie = '%s=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d' % (
-            COOKIE_NAME, sid, int(auth_mgr.session_ttl_s)
-        )
+        cookie = _build_session_cookie(sid, auth_mgr.session_ttl_s, is_https=False)
         return _send_json(handler, 200, {'ok': True, 'csrf_token': csrf, 'mode': 'desktop'}, extra_headers={'Set-Cookie': cookie})
 
     if path == '/api/admin/session' and handler.command == 'GET':
         info = check_admin_auth(handler, auth_mgr, real_ip, is_mutating=False)
         if not info and hasattr(auth_mgr, 'get_local_admin_bypass') and auth_mgr.get_local_admin_bypass() and _is_direct_loopback(handler):
             sid, csrf = auth_mgr.create_session(real_ip)
-            cookie = '%s=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d' % (
-                COOKIE_NAME, sid, int(auth_mgr.session_ttl_s)
-            )
+            cookie = _build_session_cookie(sid, auth_mgr.session_ttl_s, is_https=False)
             return _send_json(
                 handler, 200,
                 {'authenticated': True, 'csrf_token': csrf, 'mode': 'local_bypass'},
@@ -327,15 +359,40 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             )
         if not info:
             return _send_json(handler, 200, {'authenticated': False, 'csrf_token': ''})
-        return _send_json(handler, 200, {'authenticated': True, 'csrf_token': info.get('csrf', ''), 'mode': info['mode']})
+        extra = {'Set-Cookie': _build_session_cookie(info['sid'], auth_mgr.session_ttl_s, is_https=is_https)} if info.get('sid') else None
+        return _send_json(handler, 200, {'authenticated': True, 'csrf_token': info.get('csrf', ''), 'mode': info['mode']}, extra_headers=extra)
 
     # Everything else requires valid Admin authentication
+    has_explicit_bearer = handler.headers.get('Authorization', '').lower().startswith('bearer ')
+    direct_loopback = _is_direct_loopback(handler)
     admin_ctx = check_admin_auth(handler, auth_mgr, real_ip, is_mutating=is_post_or_del)
     if not admin_ctx:
-        auth_mgr.record_auth_failure(real_ip, path, 'admin_auth_required')
-        return _send_json(handler, 401, {'error': {'code': 401, 'message': 'Admin authentication required'}})
+        # When local loopback bypass is enabled, seamlessly re-mint an expired/missing session on safe GET
+        # requests (keeping CSRF required on mutating POST/DELETE and strict auth on proxied/remote access).
+        if (
+            not is_post_or_del
+            and not has_explicit_bearer
+            and path != '/api/admin/logout'
+            and direct_loopback
+            and hasattr(auth_mgr, 'get_local_admin_bypass')
+            and auth_mgr.get_local_admin_bypass()
+        ):
+            sid, csrf = auth_mgr.create_session(real_ip)
+            admin_ctx = {'mode': 'local_bypass', 'sid': sid, 'csrf': csrf, 'refresh_cookie': True}
+        else:
+            # Never count stale/missing loopback cookies toward IP bans (avoids locking out local 127.0.0.1 inference).
+            if not direct_loopback or has_explicit_bearer:
+                auth_mgr.record_auth_failure(real_ip, path, 'admin_auth_required')
+            return _send_json(handler, 401, {'error': {'code': 401, 'message': 'Admin authentication required'}})
+
+    if admin_ctx.get('refresh_cookie') and admin_ctx.get('sid') and path != '/api/admin/logout':
+        pending_hdrs = {'Set-Cookie': _build_session_cookie(admin_ctx['sid'], auth_mgr.session_ttl_s, is_https=is_https)}
+        if admin_ctx.get('csrf'):
+            pending_hdrs['X-CSRF-Token'] = admin_ctx['csrf']
+        handler._pending_admin_headers = pending_hdrs
 
     if path == '/api/admin/logout' and handler.command == 'POST':
+        handler._pending_admin_headers = None
         if admin_ctx.get('sid'):
             auth_mgr.delete_session(admin_ctx['sid'])
         cookie = '%s=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' % COOKIE_NAME
@@ -352,6 +409,11 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
         handler.send_header('Transfer-Encoding', 'chunked')
         for k, v in auth_mod.security_headers(is_html=False).items():
             handler.send_header(k, v)
+        pending = getattr(handler, '_pending_admin_headers', None)
+        if pending:
+            handler._pending_admin_headers = None
+            for k, v in pending.items():
+                handler.send_header(k, v)
         handler.end_headers()
         shut_evt = ctx.get('shutting_down')
         try:

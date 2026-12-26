@@ -202,12 +202,14 @@ class TestKeysAndAgentExport(unittest.TestCase):
             self.assertIn('deepseek-colab:', patch_txt)
             self.assertIn('requiresReasoningContentOnAssistantMessages: true', patch_txt)
             self.assertIn('input: [text, image]', patch_txt)
-            self.assertIn('maxTokens: 65536', patch_txt)
-            self.assertIn('maxTokens: 131072', patch_txt)
+            self.assertIn('defaultMaxTokens: 131072', patch_txt)
+            self.assertNotIn('\n          maxTokens:', patch_txt)
+            self.assertIn('- id: ds41\n', patch_txt)
+            self.assertIn('- id: ds41-max\n', patch_txt)
             self.assertNotIn('deepseek-v4.1-flash-1214', patch_txt)
             self.assertNotIn('agent-default-model', patch_txt)
 
-            # Re-run with set_default=True is idempotent for deepseek-colab
+            # Re-run with set_default=True is idempotent for deepseek-colab and scales defaultMaxTokens for 131K
             agent_export.import_to_dsh(
                 key, 'https://ds.example.com/v1', model_gen='1214', context_window=131072, images=False, set_default=True, dsh_home=td
             )
@@ -216,6 +218,8 @@ class TestKeysAndAgentExport(unittest.TestCase):
             self.assertEqual(patch_txt2.count('deepseek-colab:'), 1)
             self.assertIn('- id: agent-default-model', patch_txt2)
             self.assertIn('https://ds.example.com/v1', patch_txt2)
+            self.assertIn('defaultMaxTokens: 65536', patch_txt2)
+            self.assertNotIn('\n          maxTokens:', patch_txt2)
             self.assertIn('input: [text]', patch_txt2)
 
     def test_codex_opencode_continue_merge(self):

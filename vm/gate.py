@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -51,6 +52,12 @@ class GateState:
         self._sem_loop = None
         self._metrics_cache = None
         self._metrics_ts = 0.0
+        self._slots_cache = None
+        self._slots_mono = None
+        self._gpu_cpu_mono = None
+        self._gpu_cache = None
+        self._cpu_cache = None
+        self._instance_id = secrets.token_hex(6)
         self._prev_cpu = None
 
     def get_semaphore(self):
@@ -208,6 +215,25 @@ class GateState:
             pass
         return None
 
+    @staticmethod
+    def _extract_n_decoded(slot_obj):
+        if not isinstance(slot_obj, dict):
+            return None
+        cands = [slot_obj.get('n_decoded')]
+        nt = slot_obj.get('next_token')
+        if isinstance(nt, list) and nt and isinstance(nt[0], dict):
+            cands.append(nt[0].get('n_decoded'))
+        elif isinstance(nt, dict):
+            cands.append(nt.get('n_decoded'))
+        for raw in cands:
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                continue
+        return None
+
     def _collect_slots(self):
         try:
             hdrs = {}
@@ -219,40 +245,58 @@ class GateState:
                 if r.status != 200:
                     return None
                 raw = json.loads(r.read().decode('utf-8', 'replace'))
+            sample_mono = round(time.monotonic(), 4)
             if not isinstance(raw, list):
                 return None
             items = []
             busy = 0
+            has_counters = False
             for idx, s in enumerate(raw):
                 if not isinstance(s, dict):
                     continue
                 proc = bool(s.get('is_processing') or int(s.get('state', 0) or 0) != 0)
                 if proc:
                     busy += 1
+                id_task = None
+                raw_tid = s.get('id_task')
+                if raw_tid is not None and not isinstance(raw_tid, bool):
+                    try:
+                        id_task = int(raw_tid)
+                    except (TypeError, ValueError):
+                        id_task = None
+                n_dec = self._extract_n_decoded(s)
+                if ('id_task' in s) or ('n_decoded' in s) or ('next_token' in s):
+                    has_counters = True
                 items.append({
                     'id': int(s.get('id', idx)),
                     'is_processing': proc,
                     'n_ctx': int(s.get('n_ctx', 0) or 0),
+                    'id_task': id_task,
+                    'n_decoded': n_dec,
                 })
-            return {'total': len(items), 'busy': busy, 'idle': max(0, len(items) - busy), 'items': items}
+            return {
+                'total': len(items),
+                'busy': busy,
+                'idle': max(0, len(items) - busy),
+                'items': items,
+                'sample_mono': sample_mono,
+                'gate_id': self._instance_id,
+                'supports_live_decode': has_counters,
+            }
         except Exception:
             return None
 
     def collect_metrics_sync(self):
         now = time.time()
-        if self._metrics_cache is not None and (now - self._metrics_ts) < 5.0:
-            out = dict(self._metrics_cache)
-            out['gate'] = {
-                'inflight': self.inflight,
-                'queued': self.queued,
-                'max_concurrency': MAX_CONCURRENCY,
-                'max_queue': MAX_QUEUE,
-                'total_requests': self.total_requests,
-                'rejected_full': self.rejected_full,
-                'cancelled': self.cancelled,
-                'queue_timeouts': self.queue_timeouts,
-            }
-            return out
+        mono = time.monotonic()
+        # Use monotonic clock for cache TTLs so wall-clock NTP rollbacks can never freeze sampling
+        if self._slots_mono is None or (mono - self._slots_mono) >= 1.5:
+            self._slots_cache = self._collect_slots()
+            self._slots_mono = mono
+        if self._gpu_cpu_mono is None or (mono - self._gpu_cpu_mono) >= 5.0:
+            self._gpu_cache = self._collect_gpu()
+            self._cpu_cache = self._collect_cpu_mem()
+            self._gpu_cpu_mono = mono
         payload = {
             'gate': {
                 'inflight': self.inflight,
@@ -264,9 +308,9 @@ class GateState:
                 'cancelled': self.cancelled,
                 'queue_timeouts': self.queue_timeouts,
             },
-            'slots': self._collect_slots(),
-            'gpu': self._collect_gpu(),
-            'cpu': self._collect_cpu_mem(),
+            'slots': self._slots_cache,
+            'gpu': self._gpu_cache,
+            'cpu': self._cpu_cache,
             'ts': round(now, 2),
         }
         self._metrics_cache = payload

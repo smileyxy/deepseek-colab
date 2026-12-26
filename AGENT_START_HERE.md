@@ -54,7 +54,7 @@ client/browser --HTTP(S)/Tunnel/SWAG--> llm.py (:18080, dual-privilege auth + bo
 4. Hand over the printed base URL and key, and configure their app:
    - opencode / DeepSeek Harness: `python3 llm.py opencode [project folder]`, use the Console Agent export tab, or merge the `provider` block of `state/opencode.json` into their config.
    - OpenAI SDK, curl or any "OpenAI-compatible" provider: base URL `http://127.0.0.1:18080/v1`, key from `state/api_key`.
-   - Exported models are `ds41` (default effort 50, `maxTokens` 65536) and `ds41-max` (effort max, `maxTokens` 131072); `/v1/models` continues accepting legacy aliases.
+   - Exported models are `ds41` and `ds41-max` (OpenCode sets `output` 65536 / 131072; DeepSeek Harness `llm-pi-ai` sets provider-level `defaultMaxTokens` without per-model `maxTokens` so `compaction-basic` does not double-deduct `reservedCompletionTokens + headroomTokens` on 262K windows); `/v1/models` continues accepting legacy aliases.
 5. Check it with `python3 llm.py ask "Hello!"`. Tell them: idle auto-stop follows their configured `idle_enabled` / `idle_min` setting (`state/settings.json` or Console UI; disabled or custom timeout as configured), and `python3 llm.py down` stops the GPU immediately when they choose to release it.
 
 ## When something fails
@@ -91,7 +91,7 @@ These were measured on the G4 at reasoning effort max, one answer stream at a ti
 | File | Role |
 | --- | --- |
 | `llm.py` | CLI entrypoint, `Manager`, `Handler`, dual-gen `boot_vars()`, `build_bundle()` |
-| `core/` | `accel.py`, `agent_export.py`, `allocator.py`, `auth.py`, `colab_auth.py`, `colab_public_api.py`, `gateway.py`, `headless_keyring.py`, `inference_queue.py`, `ledger.py`, `power_guard.py`, `scheduler.py`, `tunnel.py`, `watchdog.py` |
+| `core/` | `accel.py`, `agent_export.py`, `allocator.py`, `auth.py`, `colab_auth.py`, `colab_public_api.py`, `gateway.py`, `headless_keyring.py`, `inference_queue.py`, `ledger.py`, `live_throughput.py`, `power_guard.py`, `scheduler.py`, `tunnel.py`, `watchdog.py` |
 | `vm/models.py`, `vm/chat_template_1214.jinja` | `1214`/`1017` SHA-256 specs, `-192 MiB` cache calibration, build fingerprint, Minja-safe template |
 | `vm/boot.sh`, `vm/serve.sh`, `vm/build.sh`, `vm/patches/` | VM cold start, optional build cache, untouched 22-patch `llama.cpp b11963` series |
 | `vm/jobs.py`, `vm/pfetch.py`, `vm/mkpatch.py`, `vm/applypatch.py`, `vm/punch.py`, `vm/pin.c`, `vm/gate.py`, `vm/vm_watchdog.py` | downloads, `1017` splice, RAM punching, DMA pinning, multi-key port gate, autonomous in-VM dead-man's switch |

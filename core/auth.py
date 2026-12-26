@@ -314,15 +314,17 @@ class AuthManager:
     def create_session(self, client_ip):
         sid = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
+        now = time.time()
         with self._lock:
             self._sessions[sid] = {
                 'csrf': csrf,
                 'ip': client_ip,
-                'expires_at': time.time() + self.session_ttl_s,
+                'expires_at': now + self.session_ttl_s,
+                'cookie_issued_at': now,
             }
         return sid, csrf
 
-    def check_session(self, sid, csrf_token=None, require_csrf=False):
+    def check_session(self, sid, csrf_token=None, require_csrf=False, slide=True):
         if not sid:
             return None
         now = time.time()
@@ -333,7 +335,17 @@ class AuthManager:
                 return None
             if require_csrf and (not csrf_token or not hmac.compare_digest(csrf_token, sess['csrf'])):
                 return None
-            return dict(sess)
+            needs_cookie_refresh = False
+            if slide:
+                sess['expires_at'] = now + self.session_ttl_s
+                issued_at = float(sess.get('cookie_issued_at') or 0.0)
+                refresh_every = min(self.session_ttl_s * 0.25, 3600.0)
+                if (now - issued_at) >= max(0.0, refresh_every):
+                    sess['cookie_issued_at'] = now
+                    needs_cookie_refresh = True
+            out = dict(sess)
+            out['needs_cookie_refresh'] = needs_cookie_refresh
+            return out
 
     def delete_session(self, sid):
         with self._lock:
