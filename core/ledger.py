@@ -8,6 +8,19 @@ from collections import deque
 from . import time_utils
 
 
+def is_anomalous_balance_delta(bal_delta, ran_s, eff_rate_cu_per_hour, min_jump_cu=25.0, rate_mult=2.5):
+    """True when observed balance drop far exceeds plausible single-G4 burn (e.g. external CU batch expiry)."""
+    if bal_delta is None:
+        return False
+    delta = float(bal_delta)
+    if delta <= 0.0:
+        return False
+    ran_h = max(0.0, float(ran_s or 0.0)) / 3600.0
+    rate = max(float(eff_rate_cu_per_hour or 0.0), 15.0)
+    ceiling = max(float(min_jump_cu), ran_h * rate * float(rate_mult))
+    return delta > ceiling
+
+
 class BillingLedger:
     """Persists session start/stop settlements (estimated + balance delta) and rolling request metrics."""
 
@@ -56,6 +69,7 @@ class BillingLedger:
         rate_cu_per_hour=None,
         requests_served=0,
         avg_tok_per_s=None,
+        external_balance_jump=False,
     ):
         ran_s = max(0.0, float(stopped_ts) - float(started_ts)) if started_ts else 0.0
         rate = float(rate_cu_per_hour if rate_cu_per_hour else self.default_rate)
@@ -63,6 +77,7 @@ class BillingLedger:
         delta_cu = None
         if balance_start is not None and balance_end is not None:
             delta_cu = round(max(0.0, float(balance_start) - float(balance_end)), 4)
+        ext_jump = bool(external_balance_jump) or is_anomalous_balance_delta(delta_cu, ran_s, rate)
         rec = {
             'session': session_name,
             'started_at': time_utils.format_beijing(started_ts) if started_ts else '',
@@ -75,6 +90,7 @@ class BillingLedger:
             'balance_start': round(float(balance_start), 3) if balance_start is not None else None,
             'balance_end': round(float(balance_end), 3) if balance_end is not None else None,
             'balance_delta_cu': delta_cu,
+            'external_balance_jump': ext_jump,
             'reason': str(reason or ''),
             'model_gen': str(model_gen),
             'engram_mode': str(engram_mode),
@@ -218,7 +234,19 @@ class BillingLedger:
         sessions = self.list_sessions(limit=5000)
         month_prefix = today_prefix[:7]
         total_est = sum(float(s.get('estimated_cu') or 0.0) for s in sessions)
-        total_delta = sum(float(s.get('balance_delta_cu') or 0.0) for s in sessions if s.get('balance_delta_cu') is not None)
+        total_delta = sum(
+            float(s.get('balance_delta_cu') or 0.0)
+            for s in sessions
+            if s.get('balance_delta_cu') is not None
+            and not s.get('external_balance_jump')
+            and not is_anomalous_balance_delta(s.get('balance_delta_cu'), s.get('ran_s'), s.get('rate_cu_per_hour'))
+        )
+        anomalous_cnt = sum(
+            1
+            for s in sessions
+            if s.get('external_balance_jump')
+            or is_anomalous_balance_delta(s.get('balance_delta_cu'), s.get('ran_s'), s.get('rate_cu_per_hour'))
+        )
         today_est = sum(float(s.get('estimated_cu') or 0.0) for s in sessions if str(s.get('stopped_at', '')).startswith(today_prefix))
         month_est = sum(float(s.get('estimated_cu') or 0.0) for s in sessions if str(s.get('stopped_at', '')).startswith(month_prefix))
         total_ran_s = sum(float(s.get('ran_s') or 0.0) for s in sessions)
@@ -233,6 +261,7 @@ class BillingLedger:
             'total_ran_hours': round(total_ran_s / 3600.0, 2),
             'total_estimated_cu': round(total_est, 3),
             'total_balance_delta_cu': round(total_delta, 3),
+            'anomalous_jump_sessions_count': anomalous_cnt,
             'today_estimated_cu': round(today_est, 3),
             'month_estimated_cu': round(month_est, 3),
             'current_balance': bal_key,

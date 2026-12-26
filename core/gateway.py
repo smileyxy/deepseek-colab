@@ -801,7 +801,8 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             if rc == 0:
                 vm_lines = [time_utils.normalize_beijing_text(auth_mod.redact_secrets(l)) for l in (out or '').splitlines()[-80:]]
         ret_days = int((ctx['get_settings']() or {}).get('log_retention_days', 7))
-        return _send_json(handler, 200, {'local': local_lines, 'vm': vm_lines, 'retention_days': ret_days})
+        crashes = ctx['read_crash_reports'](20) if ctx.get('read_crash_reports') else []
+        return _send_json(handler, 200, {'local': local_lines, 'vm': vm_lines, 'crashes': crashes, 'retention_days': ret_days})
 
     if path == '/api/admin/logs/clear' and handler.command == 'POST':
         payload = _read_json(body)

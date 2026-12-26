@@ -988,7 +988,7 @@ def cleanup_local(s):
     remove(SESSION)
 
 
-def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False):
+def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False, external_balance_jump=False):
     """Kills tunnels, wipes VM secrets, stops the VM, and writes dual-track CCU settlement."""
     s = s or {'name': NAME}
     kill_rec(s.get('tunnel'))
@@ -1055,6 +1055,7 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False):
                 rate_cu_per_hour=eff_rate,
                 requests_served=served,
                 avg_tok_per_s=avg_tok_per_s,
+                external_balance_jump=bool(external_balance_jump),
             )
         except Exception as exc:
             log('ledger write failed: %r' % exc, echo=False)
@@ -1266,6 +1267,121 @@ def fetch_vm_metrics(port, timeout=2.5):
     return None
 
 
+def fetch_vm_crash_report(port, timeout=3.0):
+    """Fetch read-only redacted /_gate/crash-report via existing SSH tunnel (zero Colab API calls)."""
+    if not port or not os.path.exists(KEY_FILE):
+        return None
+    try:
+        conn, r = http_call(port, 'GET', '/_gate/crash-report', headers={'Authorization': 'Bearer ' + api_key()}, timeout=timeout)
+        raw = r.read(65536)
+        conn.close()
+        if r.status == 200 and raw:
+            obj = json.loads(raw.decode('utf-8', 'replace'))
+            return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return None
+
+
+def _crash_reports_path():
+    return os.path.join(STATE, 'crash_reports.jsonl')
+
+
+def _sanitize_crash_report(report):
+    """Re-redact string fields and enforce bounded storage on host side."""
+    if not isinstance(report, dict):
+        return {}
+    out = {}
+    for k in (
+        'crash_id', 'at', 'ts', 'boot_uptime_s', 'last_server_pid',
+        'classified_cause', 'meminfo_gib', 'activity',
+    ):
+        if k in report:
+            out[k] = report[k]
+    for k, cap in (
+        ('free_m', 1500), ('df_h', 1500), ('gpu_smi', 1500), ('gpu_apps', 1500),
+        ('server_log_tail', 12000), ('timeline_tail', 3000),
+    ):
+        if report.get(k):
+            out[k] = auth_mod.redact_secrets(str(report[k]))[-cap:]
+    for lk, cap in (('dmesg_hits', 40), ('dmesg_tail', 20)):
+        vals = report.get(lk)
+        if isinstance(vals, list):
+            out[lk] = [auth_mod.redact_secrets(str(x))[:400] for x in vals[-cap:]]
+    out['saved_at'] = time_utils.format_beijing()
+    return out
+
+
+def append_crash_report(report, max_entries=50):
+    """Persist redacted VM crash report to state/crash_reports.jsonl with bounded history."""
+    clean = _sanitize_crash_report(report)
+    if not clean:
+        return None
+    path = _crash_reports_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    existing = []
+    if os.path.isfile(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                existing = [ln.strip() for ln in f if ln.strip()]
+        except OSError:
+            existing = []
+    existing.append(json.dumps(clean, ensure_ascii=False))
+    if len(existing) > int(max_entries):
+        existing = existing[-int(max_entries):]
+    tmp = '%s.%d.tmp' % (path, os.getpid())
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(existing) + '\n')
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return clean
+
+
+def read_crash_reports(limit=20):
+    """Return recent persisted VM crash reports (newest first)."""
+    path = _crash_reports_path()
+    if not os.path.isfile(path):
+        return []
+    out = []
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    out.reverse()
+    return out[:max(1, int(limit or 20))]
+
+
+def _format_crash_log_summary(clean):
+    cause = str(clean.get('classified_cause') or 'unknown')
+    cid = clean.get('crash_id')
+    up_s = float(clean.get('boot_uptime_s') or 0.0)
+    mi = clean.get('meminfo_gib') if isinstance(clean.get('meminfo_gib'), dict) else {}
+    mem_txt = ''
+    if mi:
+        mem_txt = ' mem_avail=%sGiB shmem=%sGiB mlocked=%sGiB' % (
+            mi.get('MemAvailable', '?'), mi.get('Shmem', '?'), mi.get('Mlocked', '?')
+        )
+    dm_hits = clean.get('dmesg_hits') or []
+    dm_hint = (' dmesg=%r' % (dm_hits[-1][:180],)) if dm_hits else ''
+    srv_lines = [l.strip() for l in str(clean.get('server_log_tail') or '').splitlines() if l.strip()]
+    srv_hint = (' server_tail=%r' % (srv_lines[-1][:180],)) if srv_lines else ''
+    return 'VM crash report #%s saved: cause=%s uptime=%s%s%s%s' % (
+        cid, cause, mmss(up_s), mem_txt, dm_hint, srv_hint
+    )
+
+
 def spawn_detached(args, out=None):
     kw = dict(stdin=subprocess.DEVNULL, stdout=out or subprocess.DEVNULL, stderr=subprocess.STDOUT if out else subprocess.DEVNULL,
               env=CHILD_ENV)
@@ -1398,6 +1514,11 @@ class Manager:
         self._metrics_polling_epoch = None
         self._last_token_refresh = 0.0
         self.vm_metrics = None
+        self.last_crash = None
+        self._fetched_crash_key = None
+        self._fetching_crash_key = None
+        self._last_low_ram_warn_ts = 0.0
+        self._external_balance_jump = False
         self.live_decode = lt_mod.LiveDecodeTracker(window_s=8.0, stale_after_s=10.0)
         self._repair_backoffs = (2.0, 4.0, 8.0, 15.0, 20.0)
         self._repair_steady_s = 30.0
@@ -1840,7 +1961,13 @@ class Manager:
         try:
             served_cnt = self.served
             clear_nbh = bool(self._last_alloc_safe_clear_nbh and not self._preserve_nbh_on_stop)
-            stop_cloud(load_session(), reason, served=served_cnt, clear_nbh=clear_nbh)
+            stop_cloud(
+                load_session(),
+                reason,
+                served=served_cnt,
+                clear_nbh=clear_nbh,
+                external_balance_jump=bool(self._external_balance_jump),
+            )
             cu, ran = _cache.get('stopped', (None, None))
             was_unallocated_stop = (cu is None and ran is None)
             pending_lro_after_cancel = bool(was_unallocated_stop and not clear_nbh)
@@ -2451,6 +2578,11 @@ class Manager:
         self._metrics_polling = False
         if clear_metrics:
             self.vm_metrics = None
+            self._fetched_crash_key = None
+            self._fetching_crash_key = None
+            self._last_low_ram_warn_ts = 0.0
+        if reason in ('ready', 'offline'):
+            self._external_balance_jump = False
         self.live_decode.reset(reason)
 
     def _start_repair(self):
@@ -2463,7 +2595,7 @@ class Manager:
         threading.Thread(target=self._repair, daemon=True).start()
 
     def inference_telemetry_snapshot(self):
-        """Atomic snapshot of tunnel state, vm_metrics, and live_decode under self.cond."""
+        """Atomic snapshot of tunnel state, vm_metrics, last_crash, and live_decode under self.cond."""
         q_snap = self.queue.snapshot()
         with self.cond:
             ready = (self.state == 'ready')
@@ -2474,9 +2606,44 @@ class Manager:
                 'tunnel_reconnects': self.tunnel_reconnects,
                 'last_session_probe': self.last_session_probe,
                 'vm_metrics': self.vm_metrics,
+                'last_crash': dict(self.last_crash) if isinstance(self.last_crash, dict) else None,
                 'live_decode': self.live_decode.snapshot(vm_ready=ready, tunnel_ok=tun_ok),
             })
         return q_snap
+
+    def _pull_crash_report_async(self, port, epoch, crash_key):
+        def _run():
+            rep = None
+            try:
+                rep = fetch_vm_crash_report(port, timeout=3.0)
+            except Exception:
+                rep = None
+            saved = append_crash_report(rep) if rep else None
+            with self.cond:
+                if self._fetching_crash_key == crash_key:
+                    self._fetching_crash_key = None
+                if saved and self._metrics_epoch == epoch:
+                    self._fetched_crash_key = crash_key
+                    self.last_crash = {
+                        'crash_id': saved.get('crash_id'),
+                        'at': saved.get('at'),
+                        'classified_cause': saved.get('classified_cause'),
+                        'boot_uptime_s': saved.get('boot_uptime_s'),
+                        'meminfo_gib': saved.get('meminfo_gib'),
+                    }
+            if saved:
+                log(_format_crash_log_summary(saved))
+                cause = str(saved.get('classified_cause') or 'unknown')
+                up_s = float(saved.get('boot_uptime_s') or 0.0)
+                self._emit_notify(
+                    'failed',
+                    '云端推理异常已留证并即将退租',
+                    '检测到 llama-server 崩溃（原因：%s，运行时长 %d:%02d）；脱敏诊断快照已自动回传至控制台日志页，云端死人开关将立即释放 G4 止损。' % (
+                        cause, int(up_s // 60), int(up_s % 60),
+                    ),
+                )
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _poll_vm_metrics_async(self):
         """Non-blocking single-flight background /_gate/metrics sampler (~2s cadence, epoch-guarded atomic publish)."""
@@ -2496,6 +2663,8 @@ class Manager:
             except Exception:
                 m = None
                 err_reason = 'fetch_exception'
+            log_msgs = []
+            pull_crash_key = None
             with self.cond:
                 if self._metrics_polling_epoch == epoch:
                     self._metrics_polling_epoch = None
@@ -2505,8 +2674,37 @@ class Manager:
                 if m is not None:
                     self.vm_metrics = m
                     self.live_decode.ingest_slots(m.get('slots'))
+
+                    cm = m.get('crash_meta') if isinstance(m.get('crash_meta'), dict) else None
+                    if cm and int(cm.get('crash_id') or 0) > 0:
+                        sess_t0 = round(float((self.sess or {}).get('t0') or 0.0), 1)
+                        ckey = (sess_t0, int(cm['crash_id']))
+                        if ckey != self._fetched_crash_key and ckey != self._fetching_crash_key:
+                            self._fetching_crash_key = ckey
+                            pull_crash_key = ckey
+
+                    cpu = m.get('cpu') if isinstance(m.get('cpu'), dict) else None
+                    if cpu and cpu.get('mem_avail_gib') is not None:
+                        try:
+                            avail_g = float(cpu['mem_avail_gib'])
+                            now_w = time.time()
+                            if avail_g < 4.0 and (now_w - self._last_low_ram_warn_ts) >= 300.0:
+                                self._last_low_ram_warn_ts = now_w
+                                log_msgs.append(
+                                    'VM low RAM warning: avail=%.2f GiB (used=%s/%s GiB, shmem=%s GiB, mlocked=%s GiB)' % (
+                                        avail_g, cpu.get('mem_used_gib'), cpu.get('mem_total_gib'),
+                                        cpu.get('shmem_gib', '?'), cpu.get('mlocked_gib', '?'),
+                                    )
+                                )
+                        except (TypeError, ValueError):
+                            pass
                 else:
                     self.live_decode.record_error(err_reason)
+
+            for lm in log_msgs:
+                log(lm)
+            if pull_crash_key is not None:
+                self._pull_crash_report_async(port, epoch, pull_crash_key)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2590,8 +2788,14 @@ class Manager:
                         def _poll_usage():
                             try:
                                 bal_u, rate_u = usage()
+                                jump_msg = None
                                 with self.cond:
                                     if bal_u is not None:
+                                        if self.live_balance is not None and (float(self.live_balance) - float(bal_u)) > 30.0:
+                                            self._external_balance_jump = True
+                                            jump_msg = 'detected external CU balance drop (%.2f -> %.2f CU in one poll); excluding from session cost estimate' % (
+                                                float(self.live_balance), float(bal_u)
+                                            )
                                         self.last_balance = bal_u
                                         self.last_balance_ts = time.time()
                                         self.live_balance = bal_u
@@ -2607,6 +2811,8 @@ class Manager:
                                                 save_session(self.sess)
                                             except Exception:
                                                 pass
+                                if jump_msg:
+                                    log(jump_msg, echo=False)
                             except Exception:
                                 pass
                         threading.Thread(target=_poll_usage, daemon=True).start()
@@ -2655,11 +2861,21 @@ class Manager:
                 if (allocated and self.state != 'off' and bal_start is not None and self.live_balance is not None and float(self.live_balance) <= float(bal_start))
                 else None
             )
-            implied_rate = (bal_delta / (ran / 3600.0)) if (bal_delta is not None and bal_delta > 0.05 and ran and ran >= 600.0) else 0.0
+            base_rate = float(self.live_cu_rate or obs_rate or G4_CU_PER_HOUR)
+            ext_jump = bool(self._external_balance_jump) or ledger_mod.is_anomalous_balance_delta(bal_delta, ran, base_rate)
+            implied_rate = (
+                (bal_delta / (ran / 3600.0))
+                if (not ext_jump and bal_delta is not None and bal_delta > 0.05 and ran and ran >= 600.0)
+                else 0.0
+            )
             eff_rate = float(self.live_cu_rate or obs_rate or implied_rate or G4_CU_PER_HOUR)
             rate_live = bool(self.live_cu_rate or obs_rate > 0 or implied_rate > 0)
-            cu_val = bal_delta if (bal_delta is not None and bal_delta > 0) else (ran / 3600 * eff_rate if ran is not None else None)
-            cu_source = 'balance_delta' if (bal_delta is not None and bal_delta > 0) else ('observed_rate' if rate_live else 'estimated')
+            if ext_jump:
+                cu_val = (ran / 3600 * eff_rate) if ran is not None else None
+                cu_source = 'rate_estimated_jump_excluded'
+            else:
+                cu_val = bal_delta if (bal_delta is not None and bal_delta > 0) else (ran / 3600 * eff_rate if ran is not None else None)
+                cu_source = 'balance_delta' if (bal_delta is not None and bal_delta > 0) else ('observed_rate' if rate_live else 'estimated')
             return {
                 'state': state,
                 'allocated': allocated,
@@ -2677,6 +2893,7 @@ class Manager:
                 'cu_rate': round(eff_rate, 2),
                 'cu_rate_live': rate_live,
                 'cu_source': cu_source,
+                'external_balance_jump': ext_jump,
                 'last_stop': self.last_stop,
                 'idle_s': round(time.time() - self.last_activity),
                 'idle_enabled': effective_idle_min() > 0,
@@ -2910,6 +3127,7 @@ class Handler(BaseHTTPRequestHandler):
             'master_key': api_key,
             'start_async': mgr.start_async,
             'read_logs': _read_logs,
+            'read_crash_reports': read_crash_reports,
             'clear_logs': clear_logs,
             'get_accel_status': get_accel_status,
             'build_cache_tgz': BUILD_CACHE_TGZ,

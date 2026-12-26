@@ -322,7 +322,9 @@
     var rateTagShort = cuRate.toFixed(1) + '/h';
     var rateTagFull = gpu.cu_source === 'balance_delta'
       ? (cuRate.toFixed(2) + ' CU/h · 余额实扣')
-      : (rateLive ? (cuRate.toFixed(2) + ' CU/h · 官方实测') : (cuRate.toFixed(1) + ' CU/h · 参考估算'));
+      : (gpu.cu_source === 'rate_estimated_jump_excluded'
+        ? (cuRate.toFixed(2) + ' CU/h · 已排除外部余额跳变')
+        : (rateLive ? (cuRate.toFixed(2) + ' CU/h · 官方实测') : (cuRate.toFixed(1) + ' CU/h · 参考估算')));
     var ranShort = gpu.ran != null
       ? ('已运行 ' + fmtDurCompact(gpu.ran) + ' · ' + rateTagShort)
       : (queueing ? ('排队 ' + fmtDurCompact(gpu.queue_s || 0) + ' · 未计费') : '未运行 · 按实测费率');
@@ -1708,7 +1710,10 @@
         var cShort = (c.util_pct != null ? (Number(c.util_pct).toFixed(0) + '% · ') : '内存 ') +
           cUsed + '/' + cTot + ' GiB';
         var cFull = (c.util_pct != null ? ('CPU ' + Number(c.util_pct).toFixed(1) + '% · ') : '') +
-          '主机内存 ' + cUsed + ' / ' + cTot + ' GiB';
+          '主机内存 ' + cUsed + ' / ' + cTot + ' GiB' +
+          (c.mem_avail_gib != null ? (' · 可用 ' + Number(c.mem_avail_gib).toFixed(2) + ' GiB') : '') +
+          (c.shmem_gib != null ? (' · Shmem ' + Number(c.shmem_gib).toFixed(1) + ' GiB') : '') +
+          (c.mlocked_gib != null ? (' · 锁页 ' + Number(c.mlocked_gib).toFixed(1) + ' GiB') : '');
         cpuEl.textContent = cShort;
         cpuEl.title = cFull;
         cpuEl.className = 'infer-val mono';
@@ -1743,9 +1748,14 @@
         $('ledger-tbody').innerHTML = '<tr><td colspan="7" class="muted">暂无结算记录</td></tr>';
       } else {
         $('ledger-tbody').innerHTML = rows.map(function (r) {
+          var jumpFlag = !!r.external_balance_jump;
+          var deltaTxt = r.balance_delta_cu != null
+            ? (Number(r.balance_delta_cu).toFixed(2) + (jumpFlag ? '*' : ''))
+            : '--';
+          var deltaTitle = jumpFlag ? '该会话期间检测到外部 CU 余额异常跳变，已从实扣汇总中排除' : '';
           return '<tr><td class="mono">' + esc(fmtTime(r.stopped_at)) + '</td><td>' + esc(r.model_gen + ' · ' + r.engram_mode + (r.images ? ' · 看图' : '')) + '</td>' +
             '<td class="mono">' + mmss(r.ran_s) + '</td><td class="mono">' + Number(r.estimated_cu || 0).toFixed(2) + '</td>' +
-            '<td class="mono">' + (r.balance_delta_cu != null ? Number(r.balance_delta_cu).toFixed(2) : '--') + '</td>' +
+            '<td class="mono"' + (deltaTitle ? (' title="' + esc(deltaTitle) + '"') : '') + '>' + esc(deltaTxt) + '</td>' +
             '<td class="mono">' + esc(r.requests_served || 0) + '</td><td><span class="chip">' + esc(r.reason || '--') + '</span></td></tr>';
         }).join('');
       }
@@ -1787,6 +1797,27 @@
     try {
       var lg = await api('/api/admin/logs?limit=120');
       $('log-local').textContent = (lg.local || []).length ? lg.local.map(fmtTime).join('\n') : '(暂无本地日志)';
+      var crashes = lg.crashes || [];
+      if ($('crash-count-txt')) $('crash-count-txt').textContent = crashes.length + ' 条记录';
+      if ($('log-crash')) {
+        if (!crashes.length) {
+          $('log-crash').textContent = '暂无 VM 崩溃诊断记录';
+        } else {
+          $('log-crash').textContent = crashes.map(function (c) {
+            var mi = c.meminfo_gib || {};
+            var memLine = mi.MemAvailable != null ? ('avail=' + mi.MemAvailable + 'GiB shmem=' + (mi.Shmem != null ? mi.Shmem : '?') + 'GiB mlocked=' + (mi.Mlocked != null ? mi.Mlocked : '?') + 'GiB') : '';
+            var head = '[' + fmtTime(c.at || c.saved_at) + '] Crash #' + (c.crash_id || '?') + ' cause=' + (c.classified_cause || 'unknown') +
+              ' uptime=' + mmss(c.boot_uptime_s || 0) + (memLine ? (' | ' + memLine) : '');
+            var parts = [head];
+            if (c.dmesg_hits && c.dmesg_hits.length) parts.push('  dmesg: ' + c.dmesg_hits.slice(-5).join('\n         '));
+            if (c.server_log_tail) {
+              var tailLines = String(c.server_log_tail).split('\n').filter(Boolean).slice(-6);
+              if (tailLines.length) parts.push('  server.log: ' + tailLines.join('\n              '));
+            }
+            return parts.join('\n');
+          }).join('\n\n');
+        }
+      }
       var retSel = $('sel-log-retention');
       if (retSel && lg.retention_days != null && document.activeElement !== retSel) {
         retSel.value = String(lg.retention_days);

@@ -427,6 +427,7 @@ th { font-weight: 600; color: var(--ink-muted); background: var(--bg); }
   padding: 10px; font-size: 12px; line-height: 1.5; max-height: 360px; overflow: auto;
   white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal;
 }
+.log-pre.log-pre-sm { max-height: 200px; }
 .log-head-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .log-ret-label { white-space: nowrap; }
 .select-xs { width: auto; padding: 3px 6px; font-size: 12px; }

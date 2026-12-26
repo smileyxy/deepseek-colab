@@ -317,10 +317,12 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
         import llm
         with tempfile.TemporaryDirectory() as td:
             old_state, old_sess, old_log = llm.STATE, llm.SESSION, llm.LOG
+            old_push = llm.push_vm_watchdog_overrides_async
             try:
                 llm.STATE = td
                 llm.SESSION = os.path.join(td, 'session.json')
                 llm.LOG = os.path.join(td, 'llm.log')
+                llm.push_vm_watchdog_overrides_async = lambda *a, **kw: False
                 mgr = llm.Manager()
                 stopped_reasons = []
                 mgr._stop = lambda r: stopped_reasons.append(r)
@@ -343,15 +345,18 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
                 self.assertNotIn('T', txt.split(' ', 1)[0])
             finally:
                 llm.STATE, llm.SESSION, llm.LOG = old_state, old_sess, old_log
+                llm.push_vm_watchdog_overrides_async = old_push
 
     def test_manager_unified_4_event_notifications(self):
         import llm
         with tempfile.TemporaryDirectory() as td:
             old_state, old_sess, old_log = llm.STATE, llm.SESSION, llm.LOG
+            old_push = llm.push_vm_watchdog_overrides_async
             try:
                 llm.STATE = td
                 llm.SESSION = os.path.join(td, 'session.json')
                 llm.LOG = os.path.join(td, 'llm.log')
+                llm.push_vm_watchdog_overrides_async = lambda *a, **kw: False
                 mgr = llm.Manager()
                 got = []
                 mgr.on_notify = lambda k, t, m: got.append((k, t, m))
@@ -389,6 +394,7 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
                 self.assertIn('25', ready_msg)
             finally:
                 llm.STATE, llm.SESSION, llm.LOG = old_state, old_sess, old_log
+                llm.push_vm_watchdog_overrides_async = old_push
 
     def test_queueing_status_reports_zero_cost_and_defers_watchdog(self):
         import llm

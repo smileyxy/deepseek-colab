@@ -28,10 +28,11 @@ SECRETS_DIR = os.environ.get('GATE_SECRETS_DIR', '/content/secrets')
 MASTER_KEY_FILE = os.path.join(SECRETS_DIR, 'key')
 CLIENT_KEYS_FILE = os.path.join(SECRETS_DIR, 'client_keys.json')
 ACTIVITY_FILE = os.environ.get('GATE_ACTIVITY_FILE', '/content/res/activity.json')
+RES_DIR = os.environ.get('GATE_RES_DIR', os.path.dirname(ACTIVITY_FILE) or '/content/res')
 MAX_CONCURRENCY = max(1, int(os.environ.get('GATE_MAX_CONCURRENCY', '2')))
 MAX_QUEUE = max(0, int(os.environ.get('GATE_MAX_QUEUE', '20')))
 QUEUE_TIMEOUT_S = max(5.0, float(os.environ.get('GATE_QUEUE_TIMEOUT_S', '1200')))
-PROBE_PATHS = ('/health', '/v1/health', '/healthz', '/metrics', '/slots', '/robots.txt', '/_gate/metrics')
+PROBE_PATHS = ('/health', '/v1/health', '/healthz', '/metrics', '/slots', '/robots.txt', '/_gate/metrics', '/_gate/crash-report')
 INFERENCE_PATHS = ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/responses')
 
 
@@ -59,6 +60,8 @@ class GateState:
         self._cpu_cache = None
         self._instance_id = secrets.token_hex(6)
         self._prev_cpu = None
+        self._crash_meta_stat = None
+        self._crash_meta_cache = None
 
     def get_semaphore(self):
         loop = asyncio.get_running_loop()
@@ -160,6 +163,9 @@ class GateState:
         cpu_pct = None
         mem_used_gib = None
         mem_total_gib = None
+        mem_avail_gib = None
+        shmem_gib = None
+        mlocked_gib = None
         try:
             with open('/proc/stat', 'r', encoding='utf-8') as f:
                 first = f.readline().strip().split()
@@ -189,12 +195,24 @@ class GateState:
             if tot_kb:
                 mem_total_gib = round(tot_kb / (1024.0 * 1024.0), 1)
                 if avail_kb is not None:
+                    mem_avail_gib = round(avail_kb / (1024.0 * 1024.0), 2)
                     mem_used_gib = round(max(0.0, tot_kb - avail_kb) / (1024.0 * 1024.0), 1)
+            if info.get('Shmem') is not None:
+                shmem_gib = round(info['Shmem'] / (1024.0 * 1024.0), 1)
+            if info.get('Mlocked') is not None:
+                mlocked_gib = round(info['Mlocked'] / (1024.0 * 1024.0), 1)
         except OSError:
             pass
         if cpu_pct is None and mem_total_gib is None:
             return None
-        return {'util_pct': cpu_pct, 'mem_used_gib': mem_used_gib, 'mem_total_gib': mem_total_gib}
+        out = {'util_pct': cpu_pct, 'mem_used_gib': mem_used_gib, 'mem_total_gib': mem_total_gib}
+        if mem_avail_gib is not None:
+            out['mem_avail_gib'] = mem_avail_gib
+        if shmem_gib is not None:
+            out['shmem_gib'] = shmem_gib
+        if mlocked_gib is not None:
+            out['mlocked_gib'] = mlocked_gib
+        return out
 
     def _collect_gpu(self):
         try:
@@ -286,6 +304,59 @@ class GateState:
         except Exception:
             return None
 
+    def _res_path(self, filename):
+        base = os.path.dirname(ACTIVITY_FILE) if ACTIVITY_FILE else RES_DIR
+        return os.path.join(base or RES_DIR, filename)
+
+    def read_crash_meta(self):
+        p = self._res_path('crash_report.json')
+        try:
+            st = os.stat(p)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._crash_meta_stat = None
+            self._crash_meta_cache = None
+            return None
+        if self._crash_meta_stat == sig and self._crash_meta_cache is not None:
+            return dict(self._crash_meta_cache)
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                obj = json.load(f)
+            if not isinstance(obj, dict):
+                return None
+            meta = {
+                'crash_id': int(obj.get('crash_id') or 0),
+                'at': str(obj.get('at') or ''),
+                'classified_cause': str(obj.get('classified_cause') or 'unknown'),
+                'has_report': True,
+            }
+            self._crash_meta_stat = sig
+            self._crash_meta_cache = meta
+            return dict(meta)
+        except (OSError, ValueError):
+            return None
+
+    def read_crash_report(self, mark_acked=True):
+        p = self._res_path('crash_report.json')
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                raw = f.read(65536)
+            obj = json.loads(raw)
+            if not isinstance(obj, dict):
+                return None
+        except (OSError, ValueError):
+            return None
+        if mark_acked and obj.get('crash_id') is not None:
+            ack_p = self._res_path('crash_report_acked')
+            tmp = '%s.%d.tmp' % (ack_p, os.getpid())
+            try:
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    f.write(str(int(obj['crash_id'])) + '\n')
+                os.replace(tmp, ack_p)
+            except (OSError, ValueError, TypeError):
+                pass
+        return obj
+
     def collect_metrics_sync(self):
         now = time.time()
         mono = time.monotonic()
@@ -311,6 +382,7 @@ class GateState:
             'slots': self._slots_cache,
             'gpu': self._gpu_cache,
             'cpu': self._cpu_cache,
+            'crash_meta': self.read_crash_meta(),
             'ts': round(now, 2),
         }
         self._metrics_cache = payload
@@ -487,6 +559,25 @@ async def handle(cr, cw):
             await cw.drain()
             return
 
+        if path == '/_gate/crash-report':
+            if not STATE.is_master(token):
+                STATE.note_auth_fail()
+                cw.write(build_response(403, 'Forbidden', 'application/json',
+                                        b'{"error":{"code":403,"message":"Master key required","type":"permission_error"}}'))
+                await cw.drain()
+                return
+            loop = asyncio.get_running_loop()
+            report = await loop.run_in_executor(None, STATE.read_crash_report, True)
+            if report is None:
+                cw.write(build_response(404, 'Not Found', 'application/json',
+                                        b'{"error":{"code":404,"message":"No crash report available","type":"not_found_error"}}'))
+                await cw.drain()
+                return
+            body = json.dumps(report, ensure_ascii=False).encode('utf-8')
+            cw.write(build_response(200, 'OK', 'application/json; charset=utf-8', body))
+            await cw.drain()
+            return
+
         if not STATE.is_authorized(token):
             STATE.note_auth_fail()
             cw.write(build_response(401, 'Unauthorized', 'application/json',
@@ -494,6 +585,7 @@ async def handle(cr, cw):
             await cw.drain()
             return
 
+        is_probe = path in PROBE_PATHS
         is_inference = (method.upper() == 'POST' and path in INFERENCE_PATHS)
         sem = STATE.get_semaphore()
         if is_inference:
@@ -538,12 +630,23 @@ async def handle(cr, cw):
                 await sem.acquire()
                 acquired_sem = True
 
-        is_probe = path in PROBE_PATHS
         if not is_probe:
             STATE.enter_request()
             tracked = True
 
-        ur, uw = await asyncio.open_connection('127.0.0.1', TARGET)
+        try:
+            ur, uw = await asyncio.open_connection('127.0.0.1', TARGET)
+        except OSError:
+            err_body = json.dumps({
+                'error': {
+                    'code': 503,
+                    'message': 'Upstream llama-server is temporarily unavailable on VM; retry shortly',
+                    'type': 'server_unavailable',
+                }
+            }).encode('utf-8')
+            cw.write(build_response(503, 'Service Unavailable', 'application/json; charset=utf-8', err_body, extra_headers=['Retry-After: 10']))
+            await cw.drain()
+            return
         nodelay(uw)
         filtered = [(k, v) for k, v in headers if k.lower() != 'connection']
         fwd_head = rebuild_head(req_line, filtered, STATE.master_key())
