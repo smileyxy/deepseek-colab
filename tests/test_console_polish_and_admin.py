@@ -645,6 +645,22 @@ class TestLiveCURateAndDriveCacheUpload(unittest.TestCase):
         self.assertNotIn('resp.status === 401 && isMut', js)
         self.assertIn("resp.headers.get('X-CSRF-Token')", js)
 
+    def test_boot_steps_order_swap_and_led_matrix_loader_contract(self):
+        with open(os.path.join(ROOT, 'ui', 'app.js'), 'r', encoding='utf-8') as f:
+            js = f.read()
+        with open(os.path.join(ROOT, 'ui', 'styles.css'), 'r', encoding='utf-8') as f:
+            css = f.read()
+        # Step 5 is build (llama.cpp) and Step 6 is model (138 GB backbone)
+        idx_build = js.index("['build', 'llama.cpp b11963 就绪']")
+        idx_model = js.index("['model', '骨干分片并发拉取 (138 GB)']")
+        self.assertLess(idx_build, idx_model, 'Step 5 (build) must appear before Step 6 (model)')
+        self.assertIn('BOOT_LED_SVG', js)
+        self.assertIn('BOOT_PARALLEL_KEYS', js)
+        self.assertIn("statusTxt = '已跳过'", js)
+        self.assertIn('@keyframes dsLedChase', css)
+        self.assertIn('.step-loader .led-px', css)
+        self.assertIn('prefers-reduced-motion: reduce', css)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -368,6 +368,22 @@ body.kbd-nav .nav-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5
 }
 .step-item.done .step-badge { background: var(--ok-soft); color: var(--ok); }
 .step-item.active .step-badge { background: var(--accent-soft); color: var(--accent); }
+.step-item.active .step-left { color: var(--ink); font-weight: 500; }
+.step-item.active .step-status { color: var(--accent); font-weight: 600; }
+.step-item.skipped { color: var(--ink-muted); opacity: 0.72; }
+.step-item.skipped .step-badge { background: var(--bg); color: var(--ink-muted); }
+.step-loader { width: 14px; height: 14px; display: block; }
+.step-loader .led-px { fill: currentColor; animation: dsLedChase 0.96s steps(1, end) infinite; }
+.step-loader .led-core { fill: currentColor; opacity: 0.28; }
+@keyframes dsLedChase {
+  0% { opacity: 1; }
+  18% { opacity: 0.72; }
+  38% { opacity: 0.34; }
+  55%, 100% { opacity: 0.16; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .step-loader .led-px { animation: none; opacity: 0.78; }
+}
 
 /* Tables, Tabs, Chat, Logs */
 .table-wrap { width: 100%; overflow-x: auto; }

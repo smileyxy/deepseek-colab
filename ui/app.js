@@ -6,13 +6,28 @@
     ['encoder', '视觉编码器下载 (1 GB)'],
     ['draft', 'DSpark 草稿器校验 (8 GB)'],
     ['patch', '无监管权重就绪'],
-    ['model', '骨干分片并发拉取 (138 GB)'],
     ['build', 'llama.cpp b11963 就绪'],
+    ['model', '骨干分片并发拉取 (138 GB)'],
     ['loaded', '权重驻留显存校验'],
     ['pinned', 'RAM 打洞与冷专家锁页'],
     ['engram', 'Engram 拼写词典回填'],
     ['watchdog', '云端死人开关武装']
   ];
+  var BOOT_PARALLEL_KEYS = ['encoder', 'draft', 'patch', 'build', 'model'];
+  var BOOT_PARALLEL_SET = { encoder: true, draft: true, patch: true, build: true, model: true };
+  var BOOT_SERIAL_KEYS = ['loaded', 'pinned', 'engram', 'watchdog'];
+  var BOOT_LED_SVG =
+    '<svg class="step-loader" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+    '<rect class="led-px" x="2.5" y="2.5" width="2.5" height="2.5" rx="0.6" style="animation-delay:-0.96s"/>' +
+    '<rect class="led-px" x="6.75" y="2.5" width="2.5" height="2.5" rx="0.6" style="animation-delay:-0.84s"/>' +
+    '<rect class="led-px" x="11" y="2.5" width="2.5" height="2.5" rx="0.6" style="animation-delay:-0.72s"/>' +
+    '<rect class="led-px" x="11" y="6.75" width="2.5" height="2.5" rx="0.6" style="animation-delay:-0.60s"/>' +
+    '<rect class="led-px" x="11" y="11" width="2.5" height="2.5" rx="0.6" style="animation-delay:-0.48s"/>' +
+    '<rect class="led-px" x="6.75" y="11" width="2.5" height="2.5" rx="0.6" style="animation-delay:-0.36s"/>' +
+    '<rect class="led-px" x="2.5" y="11" width="2.5" height="2.5" rx="0.6" style="animation-delay:-0.24s"/>' +
+    '<rect class="led-px" x="2.5" y="6.75" width="2.5" height="2.5" rx="0.6" style="animation-delay:-0.12s"/>' +
+    '<rect class="led-core" x="6.75" y="6.75" width="2.5" height="2.5" rx="0.6"/>' +
+    '</svg>';
 
   var csrfToken = window.__DS_CSRF__ || '';
   var appState = null;
@@ -401,7 +416,7 @@
     }
     lastMemWasLive = memIsLive;
 
-    // Boot steps (diff-guarded so idle ticks never thrash DOM)
+    // Boot steps (diff-guarded so steady SSE ticks never restart LED animation)
     var doneKeys = {};
     (gpu.steps || []).forEach(function (it) { doneKeys[it.key] = true; });
     $('boot-summary').textContent = gpu.stage || (ready ? '全部就绪，死人开关已武装' : '等待启动');
@@ -411,12 +426,55 @@
     } else {
       errEl.hidden = true;
     }
-    var bootSig = (ready ? '1:' : '0:') + BOOT_LABELS.map(function (p) { return doneKeys[p[0]] ? '1' : '0'; }).join('');
+    var rtCfg = (st.runtime && typeof st.runtime === 'object') ? st.runtime : (st.settings || {});
+    var skipKeys = {};
+    if (gState === 'starting' || ready) {
+      if (rtCfg.images === false && !doneKeys.encoder) skipKeys.encoder = true;
+      if (rtCfg.draft === false && !doneKeys.draft) skipKeys.draft = true;
+      if (rtCfg.uncensor === false && !doneKeys.patch) skipKeys.patch = true;
+    }
+    var allocDone = !!(doneKeys.allocated || allocated || ready);
+    var anySerialDone = BOOT_SERIAL_KEYS.some(function (k) { return !!doneKeys[k]; });
+    var parallelPending = !ready && gState === 'starting' && allocDone && !anySerialDone &&
+      BOOT_PARALLEL_KEYS.some(function (k) { return !skipKeys[k] && !doneKeys[k]; });
+    var activeSerialKey = '';
+    if (!ready && gState === 'starting' && allocDone && !parallelPending) {
+      for (var sk = 0; sk < BOOT_SERIAL_KEYS.length; sk++) {
+        if (!doneKeys[BOOT_SERIAL_KEYS[sk]]) { activeSerialKey = BOOT_SERIAL_KEYS[sk]; break; }
+      }
+    }
+    var bootItems = BOOT_LABELS.map(function (pair, idx) {
+      var key = pair[0];
+      var cls = '';
+      var badge = String(idx + 1);
+      var statusTxt = '待机';
+      if (skipKeys[key]) {
+        cls = 'skipped';
+        badge = '–';
+        statusTxt = '已跳过';
+      } else if (ready || doneKeys[key] || (key === 'allocated' && allocDone) || (anySerialDone && BOOT_PARALLEL_SET[key])) {
+        cls = 'done';
+        badge = '✓';
+        statusTxt = '完成';
+      } else if (gState === 'starting') {
+        var isAct = (key === 'allocated' && !allocDone) ||
+          (parallelPending && BOOT_PARALLEL_SET[key]) ||
+          (activeSerialKey && key === activeSerialKey);
+        if (isAct) {
+          cls = 'active';
+          badge = BOOT_LED_SVG;
+          statusTxt = (key === 'allocated' && queueing) ? '抢卡中' : '进行中';
+        }
+      }
+      return { key: key, label: pair[1], cls: cls, badge: badge, statusTxt: statusTxt };
+    });
+    var bootSig = bootItems.map(function (it) { return it.cls + ':' + it.statusTxt; }).join('|');
     if (bootSig !== lastBootSig) {
       lastBootSig = bootSig;
-      $('boot-steps').innerHTML = BOOT_LABELS.map(function (pair, idx) {
-        var done = !!doneKeys[pair[0]] || ready;
-        return '<div class="step-item ' + (done ? 'done' : '') + '"><div class="step-left"><span class="step-badge">' + (done ? '✓' : String(idx + 1)) + '</span><span>' + esc(pair[1]) + '</span></div><span class="muted mono">' + (done ? '完成' : '待机') + '</span></div>';
+      $('boot-steps').innerHTML = bootItems.map(function (it) {
+        return '<div class="step-item' + (it.cls ? (' ' + it.cls) : '') + '">' +
+          '<div class="step-left"><span class="step-badge"' + (it.cls === 'active' ? ' aria-label="执行中"' : '') + '>' + it.badge + '</span><span>' + esc(it.label) + '</span></div>' +
+          '<span class="step-status muted mono">' + esc(it.statusTxt) + '</span></div>';
       }).join('');
     }
 
