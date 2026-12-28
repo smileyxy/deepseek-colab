@@ -7,13 +7,13 @@ import os
 import secrets
 import time
 from http.cookies import SimpleCookie
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs
 
 from . import accel as accel_mod
 from . import agent_export
 from . import auth as auth_mod
+from . import pushplus as pushplus_mod
 from . import time_utils
-from . import watchdog as wd_mod
 
 UI_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ui')
 COOKIE_NAME = 'ds_admin_sess'
@@ -303,6 +303,7 @@ def build_admin_state(ctx):
         'colab_auth': ctx['get_colab_auth_status']() if ctx.get('get_colab_auth_status') else None,
         'desktop_mode': bool(ctx.get('desktop_mode', False)),
         'last_notification': ctx['notifier'].last_notification() if ctx.get('notifier') else None,
+        'pushplus': ctx['get_pushplus_status']() if ctx.get('get_pushplus_status') else None,
         'desktop_embedded': bool(ctx.get('desktop_mode')),
         'server_time': time_utils.format_beijing(),
     }
@@ -789,6 +790,58 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             '桌面通知、任务栏闪烁与提示音已连通！抢到 G4、模型就绪、异常及退租时都会自动提醒。',
             force=True,
             sound_override=payload.get('sound') if 'sound' in payload else None,
+        )
+        return _send_json(handler, 200, res)
+
+    if path == '/api/admin/pushplus/config' and handler.command == 'POST':
+        payload = _read_json(body)
+        state_dir = ctx.get('state_dir') or auth_mgr.state_dir
+        save_tok_fn = ctx.get('save_pushplus_token') or (lambda tok: pushplus_mod.save_pushplus_token(state_dir, tok))
+        get_pp_st = ctx.get('get_pushplus_status') or (lambda: pushplus_mod.token_status(state_dir))
+        try:
+            updates = {}
+            if 'enabled' in payload:
+                updates['pushplus_enabled'] = bool(payload.get('enabled'))
+            if 'channel' in payload:
+                updates['pushplus_channel'] = pushplus_mod.normalize_channel(payload.get('channel'))
+            if 'topic' in payload:
+                updates['pushplus_topic'] = pushplus_mod.normalize_topic(payload.get('topic'))
+            if 'webhook' in payload:
+                updates['pushplus_webhook'] = pushplus_mod.normalize_webhook(payload.get('webhook'))
+            if 'events' in payload:
+                updates['pushplus_events'] = pushplus_mod.normalize_events(payload.get('events'))
+            if payload.get('clear_token'):
+                save_tok_fn('')
+                if 'enabled' not in payload:
+                    updates['pushplus_enabled'] = False
+            elif 'token' in payload and str(payload.get('token') or '').strip():
+                save_tok_fn(str(payload.get('token') or '').strip())
+            if updates.get('pushplus_enabled') is True:
+                cur_pp = get_pp_st() or {}
+                if not cur_pp.get('configured'):
+                    raise ValueError('请先填写 PushPlus Token 再开启推送')
+            if updates:
+                ctx['save_settings'](updates)
+        except ValueError as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, {'ok': True, 'pushplus': get_pp_st()})
+
+    if path == '/api/admin/pushplus/test' and handler.command == 'POST':
+        payload = _read_json(body)
+        test_fn = ctx.get('test_pushplus')
+        if test_fn is None:
+            state_dir = ctx.get('state_dir') or auth_mgr.state_dir
+            disp = pushplus_mod.PushPlusDispatcher(
+                state_dir_fn=lambda: state_dir,
+                get_settings_fn=ctx['get_settings'],
+            )
+            test_fn = disp.send_test
+        res = test_fn(
+            candidate_token=str(payload.get('token') or '').strip(),
+            channel=payload.get('channel') if 'channel' in payload else None,
+            topic=payload.get('topic') if 'topic' in payload else None,
+            webhook=payload.get('webhook') if 'webhook' in payload else None,
+            events=payload.get('events') if 'events' in payload else None,
         )
         return _send_json(handler, 200, res)
 

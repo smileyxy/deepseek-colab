@@ -557,7 +557,7 @@ class TestSingleIdAllocatorAndScheduler(unittest.TestCase):
             self.assertEqual(mgr.stops[-1], '定时时段已删除')
 
             # Master switch OFF cancels unallocated queue, but MUST NOT kill already-allocated GPU
-            slot4 = sm.upsert_slot({
+            sm.upsert_slot({
                 'label': 'night', 'start_time': '21:00', 'end_time': '23:00', 'repeat': 'daily', 'enabled': True,
             }, now_dt=dt.datetime(2026, 12, 24, 21, 0))
             sm.tick(dt.datetime(2026, 12, 24, 21, 5))

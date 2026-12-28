@@ -1,7 +1,6 @@
 """Multi-layer watchdog helpers: activity fusion, orphan session detection, and heartbeat gating."""
 import json
 import re
-import time
 
 
 _KNOWN_ACCELS = {'G4', 'H100', 'A100', 'L4', 'V100', 'T4', 'TPU', 'V2-8', 'V5E-1', 'V6E-1', 'CPU'}

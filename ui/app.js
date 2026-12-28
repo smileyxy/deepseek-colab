@@ -542,6 +542,11 @@
       renderColabAuthState(st.colab_auth);
     }
 
+    // PushPlus remote notification state
+    if (st.pushplus !== undefined) {
+      renderPushPlusState(st.pushplus);
+    }
+
     // Mirror new desktop notifications into an in-app toast
     var ln = st.last_notification;
     if (ln && ln.id) {
@@ -2287,7 +2292,9 @@
   });
   document.addEventListener('keydown', function (ev) {
     if (ev.key !== 'Escape') return;
-    if ($('sch-history-modal') && !$('sch-history-modal').hidden) {
+    if ($('pushplus-modal') && !$('pushplus-modal').hidden) {
+      $('pushplus-modal').hidden = true;
+    } else if ($('sch-history-modal') && !$('sch-history-modal').hidden) {
       $('sch-history-modal').hidden = true;
     } else if ($('admin-key-modal') && !$('admin-key-modal').hidden) {
       $('admin-key-modal').hidden = true;
@@ -3159,6 +3166,247 @@
       }
     );
   });
+
+  var ppState = null;
+  var PP_CHANNEL_SHORT = { wechat: '微信', cp: '企微', webhook: 'Webhook', mail: '邮件' };
+  var PP_CHANNEL_FULL = { wechat: '微信公众号', cp: '企业微信应用', webhook: 'Webhook 群机器人', mail: '邮件' };
+
+  function renderPushPlusState(pp) {
+    if (!pp) return;
+    ppState = pp;
+    if (appState) appState.pushplus = pp;
+
+    var sw = $('sw-pushplus');
+    if (sw) sw.setAttribute('aria-checked', String(!!(pp.enabled && pp.configured)));
+    var meta = $('pp-rack-status');
+    if (meta) {
+      if (pp.enabled && pp.configured) {
+        meta.textContent = PP_CHANNEL_SHORT[pp.channel] || '已启用';
+        meta.className = 'muted notify-pp-meta is-on';
+      } else if (pp.configured) {
+        meta.textContent = '已配置';
+        meta.className = 'muted notify-pp-meta is-ready';
+      } else {
+        meta.textContent = '未配置';
+        meta.className = 'muted notify-pp-meta';
+      }
+    }
+
+    // Keep modal status chips in sync when modal is open without clobbering unsaved inputs
+    var chip = $('pp-modal-chip');
+    var tokMeta = $('pp-token-meta');
+    var clrBtn = $('btn-pp-clear-token');
+    var lastEl = $('pp-last-meta');
+    if (chip) {
+      if (pp.enabled && pp.configured) {
+        chip.textContent = '已启用 · ' + (PP_CHANNEL_SHORT[pp.channel] || pp.channel);
+        chip.className = 'chip ok';
+      } else if (pp.configured) {
+        chip.textContent = '已配置 · 未开启';
+        chip.className = 'chip';
+      } else {
+        chip.textContent = '未配置';
+        chip.className = 'chip';
+      }
+    }
+    if (tokMeta) {
+      if (pp.configured) {
+        tokMeta.textContent = (pp.masked || '***') + (pp.source === 'env' ? ' · 环境变量' : ' · 0600 私有');
+      } else {
+        tokMeta.textContent = '未配置';
+      }
+    }
+    if (clrBtn) clrBtn.disabled = !pp.file_configured;
+    if (lastEl) {
+      if (pp.last && pp.last.at) {
+        lastEl.hidden = false;
+        lastEl.textContent = '上次推送：' + pp.last.at + ' · ' + (pp.last.ok ? '成功' : '失败') + (pp.last.message ? '（' + pp.last.message + '）' : '');
+      } else {
+        lastEl.hidden = true;
+        lastEl.textContent = '';
+      }
+    }
+  }
+
+  function updatePushPlusWebhookVisibility() {
+    var sel = $('sel-pp-channel');
+    var wrap = $('pp-webhook-wrap');
+    if (sel && wrap) {
+      wrap.hidden = sel.value !== 'webhook';
+    }
+  }
+
+  function collectPushPlusModalEvents() {
+    var evs = {};
+    document.querySelectorAll('[data-pp-event]').forEach(function (cb) {
+      evs[cb.getAttribute('data-pp-event')] = !!cb.checked;
+    });
+    return evs;
+  }
+
+  function openPushPlusModal(guideEnable) {
+    var pp = ppState || (appState && appState.pushplus) || {
+      enabled: false, configured: false, channel: 'wechat', topic: '', webhook: '',
+      events: { allocated: true, stopped: true, ready: false, failed: false, external_g4: false, low_ram: false, schedule_end: false }
+    };
+    renderPushPlusState(pp);
+    var swM = $('sw-pp-modal-enabled');
+    if (swM) swM.setAttribute('aria-checked', String(guideEnable ? true : !!pp.enabled));
+    var inpTok = $('inp-pp-token');
+    if (inpTok) inpTok.value = '';
+    var selCh = $('sel-pp-channel');
+    if (selCh) selCh.value = pp.channel || 'wechat';
+    var inpTop = $('inp-pp-topic');
+    if (inpTop) inpTop.value = pp.topic || '';
+    var inpWh = $('inp-pp-webhook');
+    if (inpWh) inpWh.value = pp.webhook || '';
+    updatePushPlusWebhookVisibility();
+    var evs = pp.events || {};
+    document.querySelectorAll('[data-pp-event]').forEach(function (cb) {
+      var k = cb.getAttribute('data-pp-event');
+      if (k in evs) {
+        cb.checked = !!evs[k];
+      } else {
+        cb.checked = (k === 'allocated' || k === 'stopped');
+      }
+    });
+    if (guideEnable && !pp.configured) {
+      setAccelFeedback('pp-feedback', true, '请先粘贴 PushPlus Token 并保存，即可开启远程推送。');
+    } else {
+      setAccelFeedback('pp-feedback', true, '');
+    }
+    $('pushplus-modal').hidden = false;
+    if (guideEnable && !pp.configured && inpTok) {
+      setTimeout(function () { inpTok.focus(); }, 20);
+    }
+  }
+
+  if ($('btn-open-pushplus')) {
+    $('btn-open-pushplus').addEventListener('click', function () { openPushPlusModal(false); });
+  }
+  if ($('btn-pp-close')) {
+    $('btn-pp-close').addEventListener('click', function () { $('pushplus-modal').hidden = true; });
+  }
+  if ($('btn-pp-cancel')) {
+    $('btn-pp-cancel').addEventListener('click', function () { $('pushplus-modal').hidden = true; });
+  }
+  if ($('pushplus-modal')) {
+    $('pushplus-modal').addEventListener('click', function (ev) {
+      if (ev.target === this) this.hidden = true;
+    });
+  }
+  if ($('sw-pp-modal-enabled')) {
+    $('sw-pp-modal-enabled').addEventListener('click', function () {
+      var next = this.getAttribute('aria-checked') !== 'true';
+      this.setAttribute('aria-checked', String(next));
+    });
+  }
+  if ($('sel-pp-channel')) {
+    $('sel-pp-channel').addEventListener('change', updatePushPlusWebhookVisibility);
+  }
+  if ($('sw-pushplus')) {
+    $('sw-pushplus').addEventListener('click', async function () {
+      var pp = ppState || (appState && appState.pushplus) || {};
+      if (!pp.configured) {
+        openPushPlusModal(true);
+        return;
+      }
+      var next = !(pp.enabled && pp.configured);
+      var btn = this;
+      btn.disabled = true;
+      try {
+        var res = await api('/api/admin/pushplus/config', {
+          method: 'POST',
+          body: JSON.stringify({ enabled: next })
+        });
+        if (res.pushplus) renderPushPlusState(res.pushplus);
+        showToast(next ? ('已开启 PushPlus 推送（' + (PP_CHANNEL_FULL[(res.pushplus && res.pushplus.channel) || 'wechat'] || '微信') + '）') : '已关闭 PushPlus 推送');
+        syncStateNow(false);
+      } catch (err) {
+        showToast('切换失败：' + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($('btn-pp-save')) {
+    $('btn-pp-save').addEventListener('click', async function () {
+      var btn = this;
+      var oldTxt = btn.textContent;
+      var enabled = $('sw-pp-modal-enabled').getAttribute('aria-checked') === 'true';
+      var tok = ($('inp-pp-token').value || '').trim();
+      var channel = $('sel-pp-channel').value || 'wechat';
+      var topic = ($('inp-pp-topic').value || '').trim();
+      var webhook = ($('inp-pp-webhook').value || '').trim();
+      var events = collectPushPlusModalEvents();
+      var curConfigured = !!(ppState && ppState.configured);
+      if (enabled && !tok && !curConfigured) {
+        setAccelFeedback('pp-feedback', false, '请先填写 PushPlus Token 再开启推送');
+        $('inp-pp-token').focus();
+        return;
+      }
+      btn.disabled = true; btn.textContent = '保存中…';
+      try {
+        var body = { enabled: enabled, channel: channel, topic: topic, webhook: webhook, events: events };
+        if (tok) body.token = tok;
+        var res = await api('/api/admin/pushplus/config', { method: 'POST', body: JSON.stringify(body) });
+        if (res.pushplus) renderPushPlusState(res.pushplus);
+        $('inp-pp-token').value = '';
+        setAccelFeedback('pp-feedback', true, enabled ? 'PushPlus 推送配置已保存并启用' : 'PushPlus 推送配置已保存（当前未开启）');
+        showToast('PushPlus 配置已保存');
+        syncStateNow(false);
+      } catch (err) {
+        setAccelFeedback('pp-feedback', false, '保存失败：' + err.message);
+      } finally {
+        btn.disabled = false; btn.textContent = oldTxt;
+      }
+    });
+  }
+  if ($('btn-pp-clear-token')) {
+    $('btn-pp-clear-token').addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      try {
+        var res = await api('/api/admin/pushplus/config', { method: 'POST', body: JSON.stringify({ clear_token: true }) });
+        $('inp-pp-token').value = '';
+        if (res.pushplus) {
+          renderPushPlusState(res.pushplus);
+          if ($('sw-pp-modal-enabled')) $('sw-pp-modal-enabled').setAttribute('aria-checked', String(!!res.pushplus.enabled));
+        }
+        setAccelFeedback('pp-feedback', true, '已清除本机保存的 PushPlus Token');
+        showToast('已清除 PushPlus Token');
+        syncStateNow(false);
+      } catch (err) {
+        setAccelFeedback('pp-feedback', false, '清除失败：' + err.message);
+        if (ppState && ppState.file_configured) btn.disabled = false;
+      }
+    });
+  }
+  if ($('btn-pp-test')) {
+    $('btn-pp-test').addEventListener('click', async function () {
+      var btn = this;
+      var oldTxt = btn.textContent;
+      var tok = ($('inp-pp-token').value || '').trim();
+      var channel = $('sel-pp-channel').value || 'wechat';
+      var topic = ($('inp-pp-topic').value || '').trim();
+      var webhook = ($('inp-pp-webhook').value || '').trim();
+      var events = collectPushPlusModalEvents();
+      btn.disabled = true; btn.textContent = '发送中…';
+      setAccelFeedback('pp-feedback', true, '正在发送 PushPlus 测试卡片，请稍候…');
+      try {
+        var res = await api('/api/admin/pushplus/test', {
+          method: 'POST',
+          body: JSON.stringify({ token: tok, channel: channel, topic: topic, webhook: webhook, events: events })
+        });
+        if (res.pushplus) renderPushPlusState(res.pushplus);
+        setAccelFeedback('pp-feedback', !!res.ok, res.message || (res.ok ? '测试卡片已发送' : '测试发送失败'));
+      } catch (err) {
+        setAccelFeedback('pp-feedback', false, '测试失败：' + err.message);
+      } finally {
+        btn.disabled = false; btn.textContent = oldTxt;
+      }
+    });
+  }
 
   // Desktop close dialog
   $('btn-close-cancel').addEventListener('click', function () { $('close-modal').hidden = true; });

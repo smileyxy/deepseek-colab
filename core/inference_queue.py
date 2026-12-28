@@ -514,22 +514,6 @@ class InferenceQueue:
                 w.req.cancel(reason)
                 w.cond.notify()
 
-    def cancel_request(self, request_id, reason='admin_cancelled'):
-        with self._lock:
-            matched = False
-            for r in list(self._active.values()):
-                if r.slot_id == request_id or r.request_id == request_id:
-                    r.cancel(reason)
-                    matched = True
-            for w in list(self._waitq):
-                if w.req.slot_id == request_id or w.req.request_id == request_id:
-                    w.aborted = True
-                    w.abort_reason = reason
-                    w.req.cancel(reason)
-                    w.cond.notify()
-                    matched = True
-            return matched
-
     def snapshot(self):
         now = self._clock()
         with self._lock:

@@ -19,7 +19,7 @@ import re
 import secrets
 import time
 import uuid
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 PUBLIC_API_BASE = 'https://colaboratory.googleapis.com'
 CRM_API_BASE = 'https://cloudresourcemanager.googleapis.com'

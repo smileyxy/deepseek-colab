@@ -9,7 +9,7 @@ export RUNG=IQ2_XXS PORT=18081 DRAFT=${DRAFT:-1} UNCENSOR=${UNCENSOR:-1} WORKERS
 export MODEL_GEN=${MODEL_GEN:-1214} ENGRAM_MODE=${ENGRAM_MODE:-full}
 export IDLE_MIN=${IDLE_MIN:-10} MAX_HOURS=${MAX_HOURS:-6} HOST_HEARTBEAT_TIMEOUT_S=${HOST_HEARTBEAT_TIMEOUT_S:-900}
 export LLAMA_DSV41_CED=1 LLAMA_DSV41_CED_SPEC=1
-export PIN=1 PIN_MAPPED=1 CACHE_RAM=1024 LLAMA_MOE_PAD_ZERO=1 LLAMA_MOE_CACHE_PIN_PREFILL=1 LLAMA_MOE_CACHE_DYN=$DYN
+export PIN=1 PIN_MAPPED=1 CACHE_RAM=${CACHE_RAM:-0} CTX_CHECKPOINTS=${CTX_CHECKPOINTS:-2} LLAMA_MOE_PAD_ZERO=1 LLAMA_MOE_CACHE_PIN_PREFILL=1 LLAMA_MOE_CACHE_DYN=$DYN
 export LLAMA_MOE_CACHE_PROFILE=/content/vm/profile-$RUNG.txt LLAMA_MOE_CACHE_RESIDENT=/content/res/resident.txt
 export CPU_RE=$(python3 -c "print(r'blk\.(%s)\.ffn_(up|gate|down)_exps\.weight=CPU' % '|'.join(map(str, range(40))))")
 [ -s /content/secrets/hf_hdr ] && export HF_HDR=/content/secrets/hf_hdr
@@ -56,10 +56,10 @@ done
 ln -sf "$M/$ENGRAM_LOCAL_NAME" "/content/model/$ENGRAM_LINK_NAME"
 python3 -I -c "import os; f=os.open('$M/$ENGRAM_LOCAL_NAME', os.O_WRONLY|os.O_CREAT, 0o644); os.ftruncate(f, $ENGRAM_SIZE); os.close(f)"
 for k in 1 2 3 4 5; do  # sparse Engram needs its real header before server starts; body is filled after punching
-  curl -sfL --retry 3 ${HF_HDR:+-H @$HF_HDR} -r 0-1048575 -o "$R/engram_head.bin" "$ENGRAM_URL" && [ "$(head -c 4 "$R/engram_head.bin")" = GGUF ] && break
+  curl -sfL --retry 3 ${HF_HDR:+-H @$HF_HDR} -r 0-1048575 -o "$R/engram_head.bin" "$ENGRAM_URL" && [ "$(wc -c < "$R/engram_head.bin" 2>/dev/null || echo 0)" -eq 1048576 ] && [ "$(head -c 4 "$R/engram_head.bin")" = GGUF ] && break
   sleep 3
 done
-[ "$(head -c 4 "$R/engram_head.bin" 2>/dev/null)" = GGUF ] || { st "engram header FAILED"; exit 1; }
+[ "$(wc -c < "$R/engram_head.bin" 2>/dev/null || echo 0)" -eq 1048576 ] && [ "$(head -c 4 "$R/engram_head.bin" 2>/dev/null)" = GGUF ] || { st "engram header FAILED"; exit 1; }
 dd if="$R/engram_head.bin" of="$M/$ENGRAM_LOCAL_NAME" conv=notrunc status=none
 python3 -I "$V/checksizes.py" /content/model > "$R/sizes.txt" 2>&1 && st "sizes ok" || { st "sizes FAILED"; exit 1; }
 
@@ -103,6 +103,8 @@ else
   st "engram done (lite sparse header mode)"
 fi
 free -b > "$R/free_after_engram.txt"
+AVAIL_GIB=$(awk '/MemAvailable/{printf "%.2f", $2/1048576}' /proc/meminfo 2>/dev/null || echo "?")
+st "ram after engram: avail=${AVAIL_GIB} GiB (cache_ram=${CACHE_RAM} ctx_cp=${CTX_CHECKPOINTS})"
 touch "$R/READY"
 
 curl -sf -H "$(hdr)" "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \

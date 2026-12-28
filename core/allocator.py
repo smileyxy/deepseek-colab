@@ -1811,12 +1811,142 @@ def run_adopt_subprocess(
     raise AllocationError('adopt subprocess failed (%s): %s' % (proc.returncode, (proc.stdout or '')[-300:]), code=proc.returncode or 1)
 
 
-def run_list_runtimes_subprocess(colab_py, session_name='llm', timeout=30):
+def _cas_session_matches(cur, expected_endpoints=(), expected_runtime_name='', expected_urls=()):
+    """Strict commit-time identity check used by CAS store update/remove helpers."""
+    if cur is None:
+        return False
+    from core.colab_public_api import normalize_proxy_url
+    exp_eps = {str(x).strip() for x in (expected_endpoints or ()) if str(x).strip()}
+    exp_rt = str(expected_runtime_name or '').strip()
+    exp_rt_short = exp_rt.replace('runtimes/', '', 1) if exp_rt.startswith('runtimes/') else exp_rt
+    exp_urls = {normalize_proxy_url(x) for x in (expected_urls or ()) if normalize_proxy_url(x)}
+
+    cur_ep = str(getattr(cur, 'endpoint', '') or '').strip()
+    cur_rt = str(getattr(cur, 'runtime_name', '') or '').strip()
+    cur_rt_short = cur_rt.replace('runtimes/', '', 1) if cur_rt.startswith('runtimes/') else cur_rt
+    cur_url = normalize_proxy_url(getattr(cur, 'url', ''))
+
+    if not (cur_ep or cur_rt or cur_url):
+        return False
+    if exp_eps and cur_ep and (cur_ep not in exp_eps) and (not exp_rt_short or cur_ep != exp_rt_short):
+        return False
+    if exp_rt and cur_rt and cur_rt != exp_rt:
+        return False
+    if exp_eps and cur_ep in exp_eps:
+        return True
+    if exp_rt and cur_rt == exp_rt:
+        return True
+    if exp_rt_short and (cur_ep == exp_rt_short or cur_rt_short == exp_rt_short):
+        return True
+    if exp_urls and cur_url and cur_url in exp_urls:
+        return True
+    return False
+
+
+def _cas_store_update(
+    store,
+    sess_name,
+    new_state,
+    expected_endpoints=(),
+    expected_runtime_name='',
+    expected_urls=(),
+    allow_create=True,
+    apply_existing_fn=None,
+):
+    """Commit-time Compare-and-Set update for colab-cli StateStore (never locks across network calls).
+
+    Uses real StateStore._lock_exclusive() + _load_raw()/_save_raw() when available so concurrent
+    generations cannot overwrite a newer binding committed during a slow get_runtime()/list call.
+    Returns (ok: bool, status: 'created'|'updated'|'mismatch'|'missing', err: str).
+    """
+    has_locked_io = (
+        hasattr(store, '_lock_exclusive')
+        and hasattr(store, '_load_raw')
+        and hasattr(store, '_save_raw')
+    )
+    if has_locked_io:
+        with store._lock_exclusive() as f:
+            sessions = store._load_raw(f)
+            cur = sessions.get(sess_name)
+            if cur is None:
+                if not allow_create:
+                    return False, 'missing', 'local session absent at commit time'
+                sessions[sess_name] = new_state
+                store._save_raw(f, sessions)
+                return True, 'created', ''
+            if not _cas_session_matches(cur, expected_endpoints, expected_runtime_name, expected_urls):
+                return False, 'mismatch', 'local session alias changed to %r during refresh' % (getattr(cur, 'endpoint', ''),)
+            if apply_existing_fn is not None:
+                apply_existing_fn(cur)
+                sessions[sess_name] = cur
+            else:
+                sessions[sess_name] = new_state
+            store._save_raw(f, sessions)
+            return True, 'updated', ''
+
+    cur = store.get(sess_name)
+    if cur is None:
+        if not allow_create:
+            return False, 'missing', 'local session absent at commit time'
+        store.add(new_state)
+        return True, 'created', ''
+    if not _cas_session_matches(cur, expected_endpoints, expected_runtime_name, expected_urls):
+        return False, 'mismatch', 'local session alias changed to %r during refresh' % (getattr(cur, 'endpoint', ''),)
+    if apply_existing_fn is not None:
+        apply_existing_fn(cur)
+        store.add(cur)
+    else:
+        store.add(new_state)
+    return True, 'updated', ''
+
+
+def _cas_store_remove(store, sess_name, expected_endpoints=(), expected_runtime_name='', expected_urls=()):
+    """Commit-time Compare-and-Set remove for colab-cli StateStore (never deletes a newer binding B)."""
+    has_locked_io = (
+        hasattr(store, '_lock_exclusive')
+        and hasattr(store, '_load_raw')
+        and hasattr(store, '_save_raw')
+    )
+    if has_locked_io:
+        with store._lock_exclusive() as f:
+            sessions = store._load_raw(f)
+            cur = sessions.get(sess_name)
+            if cur is None:
+                return True, 'already_absent', ''
+            if not _cas_session_matches(cur, expected_endpoints, expected_runtime_name, expected_urls):
+                return False, 'mismatch', 'local session alias changed to %r during unassign' % (getattr(cur, 'endpoint', ''),)
+            del sessions[sess_name]
+            store._save_raw(f, sessions)
+            return True, 'removed', ''
+
+    cur = store.get(sess_name)
+    if cur is None:
+        return True, 'already_absent', ''
+    if not _cas_session_matches(cur, expected_endpoints, expected_runtime_name, expected_urls):
+        return False, 'mismatch', 'local session alias changed to %r during unassign' % (getattr(cur, 'endpoint', ''),)
+    store.remove(sess_name)
+    return True, 'removed', ''
+
+
+def run_list_runtimes_subprocess(
+    colab_py,
+    session_name='llm',
+    timeout=30,
+    expected_endpoint='',
+    expected_runtime_name='',
+    restore_if_missing=False,
+    refresh_token=False,
+):
     """List active cloud runtimes via Public API first (fallback legacy), refreshing local proxy token.
 
+    Strictly separates cloud runtime presence (`cloud_alive`) from local StateStore restoration
+    (`restored` / `restore_error`) and validates expected runtime identity (`identity_mismatch`).
+
     Returns dict:
-      {'ok': bool, 'via_public_api': bool, 'session_alive': bool, 'matched_endpoint': str,
-       'matched_runtime_name': str, 'orphans': list[dict], 'assignments': list[dict], 'error': str}
+      {'ok': bool, 'via_public_api': bool, 'cloud_alive': bool, 'session_alive': bool,
+       'restored': bool, 'restore_error': str, 'identity_mismatch': bool,
+       'matched_endpoint': str, 'matched_runtime_name': str, 'orphans': list[dict],
+       'assignments': list[dict], 'error': str}
     """
     if not colab_py:
         return {'ok': False, 'error': 'colab python not found'}
@@ -1825,23 +1955,36 @@ def run_list_runtimes_subprocess(colab_py, session_name='llm', timeout=30):
         'import json, sys\n'
         'sys.path.insert(0, %r)\n'
         'from colab_cli.common import state as state_obj, _apply_proxy_info\n'
-        'from core.allocator import _acc_value\n'
+        'from colab_cli.state import SessionState\n'
+        'from core.allocator import _acc_value, _cas_store_update\n'
         'from core.colab_public_api import wrap_state_for_public_api, normalize_proxy_url\n'
         'sess_name = %r\n'
+        'exp_ep = str(%r or "").strip()\n'
+        'exp_rt = str(%r or "").strip()\n'
+        'exp_rt_short = exp_rt.replace("runtimes/", "", 1) if exp_rt.startswith("runtimes/") else exp_rt\n'
+        'restore_missing = bool(%r)\n'
+        'force_refresh = bool(%r)\n'
+        'has_expected = bool(exp_ep or exp_rt or exp_rt_short)\n'
         'try:\n'
         '    _, via_pub = wrap_state_for_public_api(state_obj, require_public_api=False)\n'
         '    local_s = state_obj.store.list()\n'
         '    assignments = list(state_obj.client.list_assignments())\n'
         '    by_ep = {getattr(s, "endpoint", ""): (n, s) for n, s in local_s.items() if getattr(s, "endpoint", "")}\n'
         '    by_url = {normalize_proxy_url(getattr(s, "url", "")): (n, s) for n, s in local_s.items() if normalize_proxy_url(getattr(s, "url", ""))}\n'
+        '    live_eps = {str(getattr(a, "endpoint", "") or "") for a in assignments if str(getattr(a, "endpoint", "") or "")}\n'
         '    out_items = []\n'
         '    orphans = []\n'
         '    matched_ep = ""\n'
         '    matched_rt = ""\n'
+        '    cloud_alive = False\n'
         '    sess_alive = False\n'
+        '    restored = False\n'
+        '    restore_error = ""\n'
+        '    identity_mismatch = False\n'
         '    for a in assignments:\n'
         '        ep = str(getattr(a, "endpoint", "") or "")\n'
         '        rt_name = str(getattr(a, "name", "") or "")\n'
+        '        rt_short = rt_name.replace("runtimes/", "", 1) if rt_name.startswith("runtimes/") else rt_name\n'
         '        acc = _acc_value(a)\n'
         '        raw_v = getattr(a, "variant", None)\n'
         '        var_s = str(getattr(raw_v, "name", raw_v) or "GPU").upper()\n'
@@ -1851,38 +1994,117 @@ def run_list_runtimes_subprocess(colab_py, session_name='llm', timeout=30):
         '        a_url = normalize_proxy_url(getattr(rpi, "url", "") if rpi else "")\n'
         '        hit = by_ep.get(ep) or (by_url.get(a_url) if a_url else None)\n'
         '        local_name = hit[0] if hit else "?"\n'
-        '        if hit and rpi is not None:\n'
+        '        matches_expected = (\n'
+        '            (exp_ep and ep and ep == exp_ep)\n'
+        '            or (exp_rt and rt_name and rt_name == exp_rt)\n'
+        '            or (exp_rt_short and rt_short and rt_short == exp_rt_short)\n'
+        '        )\n'
+        '        if has_expected:\n'
+        '            is_target = bool(matches_expected)\n'
+        '            if (not is_target) and hit and hit[0] == sess_name:\n'
+        '                identity_mismatch = True\n'
+        '        else:\n'
+        '            is_target = bool(hit and hit[0] == sess_name)\n'
+        '        need_rt_refresh = bool(\n'
+        '            via_pub and rt_name and hasattr(state_obj.client, "get_runtime")\n'
+        '            and ((is_target and force_refresh) or rpi is None or getattr(rpi, "token_expires_in_seconds", 3600) <= 900)\n'
+        '        )\n'
+        '        if need_rt_refresh:\n'
         '            try:\n'
-        '                _apply_proxy_info(hit[1], rpi)\n'
-        '                if ep and (not hit[1].endpoint or ep.startswith("m-s-")):\n'
-        '                    hit[1].endpoint = ep\n'
-        '                state_obj.store.add(hit[1])\n'
+        '                fresh = state_obj.client.get_runtime(rt_name)\n'
+        '                if fresh is not None and getattr(fresh, "runtime_proxy_info", None) is not None:\n'
+        '                    rpi = fresh.runtime_proxy_info\n'
         '            except Exception:\n'
         '                pass\n'
-        '        if local_name == sess_name:\n'
+        '        if is_target:\n'
+        '            # Cloud presence is authoritative even if local store write fails.\n'
+        '            cloud_alive = True\n'
         '            sess_alive = True\n'
         '            matched_ep = ep\n'
         '            matched_rt = rt_name\n'
-        '        else:\n'
-        '            label_ep = ep or rt_name\n'
-        '            disp = f"{acc} ({label_ep})" if acc and label_ep else (label_ep or acc or local_name)\n'
-        '            orphans.append({\n'
-        '                "name": local_name,\n'
-        '                "endpoint": ep or rt_name,\n'
-        '                "runtime_name": rt_name,\n'
-        '                "accelerator": acc,\n'
-        '                "shape": sh_s,\n'
-        '                "variant": var_s,\n'
-        '                "adoptable": acc == "G4",\n'
-        '                "display": disp,\n'
-        '                "raw": f"[{local_name}] {label_ep} | Hardware: {acc} | Shape: {sh_s}",\n'
-        '                "orphan": local_name == "?",\n'
-        '            })\n'
+        '            if rpi is not None and ((hit and hit[0] == sess_name) or restore_missing):\n'
+        '                def _apply_cur(cur_s):\n'
+        '                    _apply_proxy_info(cur_s, rpi)\n'
+        '                    if ep and (not getattr(cur_s, "endpoint", "") or ep.startswith("m-s-")):\n'
+        '                        cur_s.endpoint = ep\n'
+        '                s_new = SessionState(\n'
+        '                    name=sess_name,\n'
+        '                    token=str(getattr(rpi, "token", "") or ""),\n'
+        '                    url=str(getattr(rpi, "url", "") or ""),\n'
+        '                    endpoint=ep or rt_short,\n'
+        '                    token_expires_at=rpi.expires_at() if hasattr(rpi, "expires_at") else None,\n'
+        '                    variant=var_s,\n'
+        '                    accelerator=acc or "GPU",\n'
+        '                    machine_shape=sh_s,\n'
+        '                )\n'
+        '                exp_ep_set = [x for x in (ep, rt_short, exp_ep) if x]\n'
+        '                exp_url_set = [a_url] if a_url else []\n'
+        '                try:\n'
+        '                    cas_ok, cas_st, cas_err = _cas_store_update(\n'
+        '                        state_obj.store,\n'
+        '                        sess_name,\n'
+        '                        s_new,\n'
+        '                        expected_endpoints=exp_ep_set,\n'
+        '                        expected_runtime_name=rt_name or exp_rt,\n'
+        '                        expected_urls=exp_url_set,\n'
+        '                        allow_create=bool(restore_missing),\n'
+        '                        apply_existing_fn=_apply_cur,\n'
+        '                    )\n'
+        '                    if cas_ok and cas_st == "created":\n'
+        '                        local_s[sess_name] = s_new\n'
+        '                        local_name = sess_name\n'
+        '                        restored = True\n'
+        '                    elif cas_st == "mismatch":\n'
+        '                        identity_mismatch = True\n'
+        '                        restore_error = cas_err\n'
+        '                except Exception as se:\n'
+        '                    restore_error = str(se)\n'
+        '            out_items.append({"name": local_name, "endpoint": ep, "runtime_name": rt_name, "accelerator": acc})\n'
+        '            continue\n'
+        '        if hit and hit[0] != sess_name and rpi is not None:\n'
+        '            def _apply_other(cur_s):\n'
+        '                _apply_proxy_info(cur_s, rpi)\n'
+        '                if ep and (not getattr(cur_s, "endpoint", "") or ep.startswith("m-s-")):\n'
+        '                    cur_s.endpoint = ep\n'
+        '            try:\n'
+        '                _cas_store_update(\n'
+        '                    state_obj.store,\n'
+        '                    hit[0],\n'
+        '                    hit[1],\n'
+        '                    expected_endpoints=[x for x in (ep, rt_short) if x],\n'
+        '                    expected_runtime_name=rt_name,\n'
+        '                    expected_urls=[a_url] if a_url else [],\n'
+        '                    allow_create=False,\n'
+        '                    apply_existing_fn=_apply_other,\n'
+        '                )\n'
+        '            except Exception:\n'
+        '                pass\n'
+        '        label_ep = ep or rt_name\n'
+        '        disp = f"{acc} ({label_ep})" if acc and label_ep else (label_ep or acc or local_name)\n'
+        '        orphans.append({\n'
+        '            "name": local_name,\n'
+        '            "endpoint": ep or rt_name,\n'
+        '            "runtime_name": rt_name,\n'
+        '            "accelerator": acc,\n'
+        '            "shape": sh_s,\n'
+        '            "variant": var_s,\n'
+        '            "adoptable": acc == "G4",\n'
+        '            "display": disp,\n'
+        '            "raw": f"[{local_name}] {label_ep} | Hardware: {acc} | Shape: {sh_s}",\n'
+        '            "orphan": local_name == "?",\n'
+        '        })\n'
         '        out_items.append({"name": local_name, "endpoint": ep, "runtime_name": rt_name, "accelerator": acc})\n'
-        '    print("RUNTIMES_JSON=" + json.dumps({"ok": True, "via_public_api": via_pub, "session_alive": sess_alive, "matched_endpoint": matched_ep, "matched_runtime_name": matched_rt, "orphans": orphans, "assignments": out_items}, ensure_ascii=False), flush=True)\n'
+        '    print("RUNTIMES_JSON=" + json.dumps({"ok": True, "via_public_api": via_pub, "cloud_alive": cloud_alive, "session_alive": sess_alive, "restored": restored, "restore_error": restore_error, "identity_mismatch": identity_mismatch, "matched_endpoint": matched_ep, "matched_runtime_name": matched_rt, "orphans": orphans, "assignments": out_items}, ensure_ascii=False), flush=True)\n'
         'except Exception as exc:\n'
         '    print("RUNTIMES_JSON=" + json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)\n'
-    ) % (repo_root, str(session_name or 'llm'))
+    ) % (
+        repo_root,
+        str(session_name or 'llm'),
+        str(expected_endpoint or ''),
+        str(expected_runtime_name or ''),
+        bool(restore_if_missing),
+        bool(refresh_token),
+    )
     sub_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
     try:
         proc = subprocess.run(
@@ -1905,8 +2127,270 @@ def run_list_runtimes_subprocess(colab_py, session_name='llm', timeout=30):
     return {'ok': False, 'error': 'no output from list helper'}
 
 
+def run_exec_public_api_subprocess(
+    colab_py,
+    session_name,
+    code,
+    exec_timeout=120,
+    proc_timeout=140,
+    expected_endpoint='',
+    expected_runtime_name='',
+    allow_auth_retry=False,
+):
+    """Execute Python code on the remote Colab kernel with PublicApiClient wrapped into colab_cli.
+
+    Catches SystemExit, typer.Exit (RuntimeError in colab-cli 0.8.1), and click.exceptions.Exit.
+    Never auto-replays commands whose execution may already have started; retries ONLY when
+    `allow_auth_retry=True` AND a confirmed pre-execution auth/session error occurred.
+    Returns `(returncode, combined_output)`.
+    """
+    if not colab_py:
+        return 1, 'colab python not found'
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    helper_code = (
+        'import datetime, io, sys\n'
+        'sys.path.insert(0, %r)\n'
+        'from colab_cli.common import state as state_obj, _apply_proxy_info\n'
+        'from colab_cli.state import SessionState\n'
+        'from colab_cli.commands.execution import exec_command\n'
+        'from core.allocator import _acc_value, _cas_store_update\n'
+        'from core.colab_public_api import wrap_state_for_public_api, normalize_proxy_url\n'
+        '_exit_types = [SystemExit]\n'
+        'try:\n'
+        '    import typer as _typer\n'
+        '    if hasattr(_typer, "Exit"): _exit_types.append(_typer.Exit)\n'
+        'except Exception:\n'
+        '    pass\n'
+        'try:\n'
+        '    import click.exceptions as _ce\n'
+        '    if hasattr(_ce, "Exit"): _exit_types.append(_ce.Exit)\n'
+        'except Exception:\n'
+        '    pass\n'
+        '_EXIT_EXCS = tuple(_exit_types)\n'
+        'def _extract_exit_code(exc):\n'
+        '    raw = getattr(exc, "exit_code", getattr(exc, "code", 1))\n'
+        '    if raw is None: return 0\n'
+        '    return int(raw) if isinstance(raw, int) else 1\n'
+        'class _Tee:\n'
+        '    def __init__(self, real, buf):\n'
+        '        self._real, self._buf = real, buf\n'
+        '    def write(self, s):\n'
+        '        self._buf.write(s)\n'
+        '        return self._real.write(s)\n'
+        '    def flush(self):\n'
+        '        self._buf.flush()\n'
+        '        return self._real.flush()\n'
+        '    def __getattr__(self, name):\n'
+        '        return getattr(self._real, name)\n'
+        'sess_name = %r\n'
+        'exec_to = float(%r)\n'
+        'exp_ep = str(%r or "").strip()\n'
+        'exp_rt = str(%r or "").strip()\n'
+        'exp_rt_short = exp_rt.replace("runtimes/", "", 1) if exp_rt.startswith("runtimes/") else exp_rt\n'
+        'allow_retry = bool(%r)\n'
+        'has_expected = bool(exp_ep or exp_rt or exp_rt_short)\n'
+        'code_text = sys.stdin.read()\n'
+        '_, via_pub = wrap_state_for_public_api(state_obj, require_public_api=False)\n'
+        'resolved_eps = set()\n'
+        'def _sess_matches_expected(s_obj):\n'
+        '    if s_obj is None:\n'
+        '        return False\n'
+        '    if not has_expected:\n'
+        '        return True\n'
+        '    sep = str(getattr(s_obj, "endpoint", "") or "").strip()\n'
+        '    srt = str(getattr(s_obj, "runtime_name", "") or "").strip()\n'
+        '    srt_short = srt.replace("runtimes/", "", 1) if srt.startswith("runtimes/") else srt\n'
+        '    if not (sep or srt):\n'
+        '        return False\n'
+        '    if sep and sep in resolved_eps:\n'
+        '        if exp_rt and srt and srt != exp_rt:\n'
+        '            return False\n'
+        '        return True\n'
+        '    if exp_ep and sep and sep != exp_ep and not (exp_rt_short and sep == exp_rt_short):\n'
+        '        return False\n'
+        '    if exp_rt and srt and srt != exp_rt:\n'
+        '        return False\n'
+        '    return bool(\n'
+        '        (exp_ep and sep and sep == exp_ep)\n'
+        '        or (exp_rt and srt and srt == exp_rt)\n'
+        '        or (exp_rt_short and (sep == exp_rt_short or srt_short == exp_rt_short))\n'
+        '    )\n'
+        'def _refresh_or_restore(force=False):\n'
+        '    s_cur = state_obj.store.get(sess_name)\n'
+        '    cur_ep = str(getattr(s_cur, "endpoint", "") or "").strip() if s_cur else ""\n'
+        '    cur_rt = str(getattr(s_cur, "runtime_name", "") or "").strip() if s_cur else ""\n'
+        '    id_ok = _sess_matches_expected(s_cur)\n'
+        '    # Fail closed immediately on explicit endpoint/runtime_name mismatch; only defer to cloud lookup when\n'
+        '    # caller provided runtime_name-only and SessionState holds an opaque endpoint without .runtime_name.\n'
+        '    rt_only_verify = bool(s_cur is not None and (not id_ok) and (not exp_ep) and exp_rt and (not cur_rt) and cur_ep)\n'
+        '    if s_cur is not None and has_expected and (not id_ok) and (not rt_only_verify):\n'
+        '        return False, f"local alias {sess_name!r} bound to {cur_ep!r}, expected {exp_ep or exp_rt!r}"\n'
+        '    now_u = datetime.datetime.now(datetime.timezone.utc)\n'
+        '    rem_s = None\n'
+        '    if s_cur is not None and getattr(s_cur, "token_expires_at", None):\n'
+        '        try:\n'
+        '            rem_s = (s_cur.token_expires_at - now_u).total_seconds()\n'
+        '        except Exception:\n'
+        '            rem_s = None\n'
+        '    need = force or rt_only_verify or (s_cur is None) or (rem_s is None) or (rem_s <= 600.0)\n'
+        '    if not need:\n'
+        '        return True, ""\n'
+        '    try:\n'
+        '        items = list(state_obj.client.list_assignments())\n'
+        '    except Exception as exc:\n'
+        '        if s_cur is not None and id_ok and (not force) and (rem_s is not None) and rem_s > 0.0:\n'
+        '            return True, ""\n'
+        '        return False, f"list_assignments failed: {exc}"\n'
+        '    cur_url = normalize_proxy_url(getattr(s_cur, "url", "") if (s_cur and id_ok) else "")\n'
+        '    matched_items = []\n'
+        '    for a in items:\n'
+        '        ep = str(getattr(a, "endpoint", "") or "").strip()\n'
+        '        rt_name = str(getattr(a, "name", "") or "").strip()\n'
+        '        rt_short = rt_name.replace("runtimes/", "", 1) if rt_name.startswith("runtimes/") else rt_name\n'
+        '        rpi = getattr(a, "runtime_proxy_info", None)\n'
+        '        a_url = normalize_proxy_url(getattr(rpi, "url", "") if rpi else "")\n'
+        '        if has_expected:\n'
+        '            any_m = (\n'
+        '                (exp_ep and ep == exp_ep)\n'
+        '                or (exp_rt and rt_name == exp_rt)\n'
+        '                or (exp_rt_short and rt_short == exp_rt_short)\n'
+        '            )\n'
+        '            ep_conflict = bool(exp_ep and ep and ep != exp_ep and exp_ep != rt_short)\n'
+        '            rt_conflict = bool(exp_rt and rt_name and rt_name != exp_rt)\n'
+        '            matched = bool(any_m and not ep_conflict and not rt_conflict)\n'
+        '        else:\n'
+        '            matched = bool((cur_ep and ep == cur_ep) or (cur_url and a_url and a_url == cur_url))\n'
+        '        if matched:\n'
+        '            matched_items.append((a, ep, rt_name, rt_short, rpi))\n'
+        '    if len(matched_items) == 0:\n'
+        '        return False, "expected runtime not found in cloud assignments"\n'
+        '    if len(matched_items) > 1:\n'
+        '        return False, "ambiguous cloud runtime match for expected identity"\n'
+        '    a, ep, rt_name, rt_short, rpi = matched_items[0]\n'
+        '    if rt_only_verify:\n'
+        '        if cur_ep != ep and cur_ep != rt_short:\n'
+        '            return False, f"local alias {sess_name!r} bound to {cur_ep!r}, runtime {rt_name!r} has endpoint {ep!r}"\n'
+        '        id_ok = True\n'
+        '    if ep:\n'
+        '        resolved_eps.add(ep)\n'
+        '    if rt_short:\n'
+        '        resolved_eps.add(rt_short)\n'
+        '    if rpi is None:\n'
+        '        return False, "matched runtime missing proxy info"\n'
+        '    if via_pub and rt_name and hasattr(state_obj.client, "get_runtime") and (force or getattr(rpi, "token_expires_in_seconds", 3600) <= 900):\n'
+        '        try:\n'
+        '            fresh = state_obj.client.get_runtime(rt_name)\n'
+        '            if fresh is not None and getattr(fresh, "runtime_proxy_info", None) is not None:\n'
+        '                rpi = fresh.runtime_proxy_info\n'
+        '        except Exception as exc:\n'
+        '            if force:\n'
+        '                return False, f"get_runtime failed: {exc}"\n'
+        '    try:\n'
+        '        raw_v = getattr(a, "variant", None)\n'
+        '        var_s = str(getattr(raw_v, "name", raw_v) or "GPU").upper()\n'
+        '        raw_sh = getattr(a, "machine_shape", None)\n'
+        '        sh_s = str(getattr(raw_sh, "name", raw_sh) or "STANDARD")\n'
+        '        s_new = SessionState(\n'
+        '            name=sess_name,\n'
+        '            token=str(getattr(rpi, "token", "") or ""),\n'
+        '            url=str(getattr(rpi, "url", "") or ""),\n'
+        '            endpoint=ep or rt_short,\n'
+        '            token_expires_at=rpi.expires_at() if hasattr(rpi, "expires_at") else None,\n'
+        '            variant=var_s,\n'
+        '            accelerator=_acc_value(a) or "GPU",\n'
+        '            machine_shape=sh_s,\n'
+        '        )\n'
+        '        a_url_commit = normalize_proxy_url(getattr(rpi, "url", ""))\n'
+        '        cas_ok, cas_st, cas_err = _cas_store_update(\n'
+        '            state_obj.store,\n'
+        '            sess_name,\n'
+        '            s_new,\n'
+        '            expected_endpoints=[x for x in (ep, rt_short, exp_ep, cur_ep) if x],\n'
+        '            expected_runtime_name=rt_name or exp_rt,\n'
+        '            expected_urls=[x for x in (a_url_commit, cur_url) if x],\n'
+        '            allow_create=True,\n'
+        '            apply_existing_fn=lambda cur_s: _apply_proxy_info(cur_s, rpi),\n'
+        '        )\n'
+        '        if not cas_ok:\n'
+        '            return False, cas_err or f"cas store commit rejected ({cas_st})"\n'
+        '    except Exception as se:\n'
+        '        return False, f"local store update failed: {se}"\n'
+        '    if not _sess_matches_expected(state_obj.store.get(sess_name)):\n'
+        '        return False, "post-restore session identity mismatch"\n'
+        '    return True, ""\n'
+        'ok_ref, ref_err = _refresh_or_restore(force=False)\n'
+        'if not ok_ref or not _sess_matches_expected(state_obj.store.get(sess_name)):\n'
+        '    print("[colab-guard] refusing exec: " + (ref_err or "session identity mismatch"), flush=True)\n'
+        '    sys.exit(2)\n'
+        'real_stdout = sys.stdout\n'
+        'for attempt in range(2):\n'
+        '    s_before = state_obj.store.get(sess_name)\n'
+        '    if not _sess_matches_expected(s_before):\n'
+        '        print("[colab-guard] refusing exec: session identity changed before execution", flush=True)\n'
+        '        sys.exit(2)\n'
+        '    prev_last_exec = getattr(s_before, "last_execution", None) if s_before is not None else None\n'
+        '    sys.stdin = io.StringIO(code_text)\n'
+        '    attempt_buf = io.StringIO()\n'
+        '    sys.stdout = _Tee(real_stdout, attempt_buf)\n'
+        '    try:\n'
+        '        exec_command(session=sess_name, file=None, output_image=None, timeout=exec_to, env=None)\n'
+        '        sys.stdout = real_stdout\n'
+        '        sys.exit(0)\n'
+        '    except _EXIT_EXCS as exc:\n'
+        '        sys.stdout = real_stdout\n'
+        '        rc = _extract_exit_code(exc)\n'
+        '        if rc == 0:\n'
+        '            sys.exit(0)\n'
+        '        out_seen = attempt_buf.getvalue()\n'
+        '        s_after = state_obj.store.get(sess_name)\n'
+        '        after_last_exec = getattr(s_after, "last_execution", None) if s_after is not None else None\n'
+        '        exec_recorded = (s_after is not None and after_last_exec is not None and after_last_exec != prev_last_exec)\n'
+        '        started = exec_recorded or ("__VMX_STARTED__" in out_seen) or ("__VMX_RC__=" in out_seen)\n'
+        '        low = out_seen.lower()\n'
+        '        sess_low = sess_name.lower()\n'
+        '        pre_exec_auth = (s_after is None) or any(\n'
+        '            m in low for m in (\n'
+        '                "appears to be lost (404/401)",\n'
+        '                f"session \'{sess_low}\' not found",\n'
+        '                f"session {sess_low} not found",\n'
+        '            )\n'
+        '        )\n'
+        '        if allow_retry and attempt == 0 and via_pub and rc == 1 and (not started) and pre_exec_auth:\n'
+        '            ok_retry, _ = _refresh_or_restore(force=True)\n'
+        '            if ok_retry and _sess_matches_expected(state_obj.store.get(sess_name)):\n'
+        '                continue\n'
+        '        sys.exit(rc)\n'
+    ) % (
+        repo_root,
+        str(session_name or 'llm'),
+        float(exec_timeout),
+        str(expected_endpoint or ''),
+        str(expected_runtime_name or ''),
+        bool(allow_auth_retry),
+    )
+    sub_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+    try:
+        proc = subprocess.run(
+            [colab_py, '-u', '-c', helper_code],
+            input=str(code or ''),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=int(proc_timeout),
+            env=sub_env,
+            creationflags=_win_no_window_flags(),
+        )
+        return proc.returncode, (proc.stdout or '')
+    except subprocess.TimeoutExpired:
+        return 124, 'timed out after %ds' % int(proc_timeout)
+    except OSError as exc:
+        return 1, str(exc)
+
+
 def run_stop_session_subprocess(colab_py, session_name, runtime_name='', endpoint='', timeout=45):
-    """Stop & unassign a managed Colab session via Public API first (fallback legacy) and remove local state."""
+    """Stop & unassign a managed Colab session via Public API first (fallback legacy) and remove matching local state."""
     if not colab_py:
         return False
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1914,24 +2398,55 @@ def run_stop_session_subprocess(colab_py, session_name, runtime_name='', endpoin
         'import json, sys\n'
         'sys.path.insert(0, %r)\n'
         'from colab_cli.common import state as state_obj\n'
+        'from core.allocator import _cas_store_remove\n'
         'from core.colab_public_api import wrap_state_for_public_api\n'
         'sname, rt_hint, ep_hint = %r, %r, %r\n'
         'try:\n'
         '    wrap_state_for_public_api(state_obj, require_public_api=False)\n'
         '    s = state_obj.store.get(sname)\n'
-        '    ep = (getattr(s, "endpoint", "") if s else "") or ep_hint\n'
-        '    rt = (getattr(s, "runtime_name", "") if s else "") or rt_hint\n'
-        '    url = getattr(s, "url", "") if s else ""\n'
+        '    s_ep = str(getattr(s, "endpoint", "") or "").strip() if s else ""\n'
+        '    s_rt = str(getattr(s, "runtime_name", "") or "").strip() if s else ""\n'
+        '    s_rt_short = s_rt.replace("runtimes/", "", 1) if s_rt.startswith("runtimes/") else s_rt\n'
+        '    has_target = bool(ep_hint or rt_hint)\n'
+        '    rt_hint_short = rt_hint.replace("runtimes/", "", 1) if rt_hint.startswith("runtimes/") else rt_hint\n'
+        '    if has_target:\n'
+        '        same_local = bool(\n'
+        '            s is not None and (\n'
+        '                (ep_hint and s_ep and s_ep == ep_hint)\n'
+        '                or (rt_hint and s_rt and s_rt == rt_hint)\n'
+        '                or (rt_hint_short and (s_ep == rt_hint_short or s_rt_short == rt_hint_short))\n'
+        '            )\n'
+        '        )\n'
+        '        if same_local and ep_hint and s_ep and s_ep != ep_hint and s_ep != rt_hint_short:\n'
+        '            same_local = False\n'
+        '        if same_local and rt_hint and s_rt and s_rt != rt_hint:\n'
+        '            same_local = False\n'
+        '        ep = ep_hint or (s_ep if same_local else "")\n'
+        '        rt = rt_hint or (s_rt if same_local else "")\n'
+        '        url = (getattr(s, "url", "") if same_local else "") or ""\n'
+        '    else:\n'
+        '        same_local = bool(s is not None)\n'
+        '        ep, rt, url = s_ep, s_rt, (getattr(s, "url", "") if s else "")\n'
+        '    rt_short_eff = rt.replace("runtimes/", "", 1) if rt.startswith("runtimes/") else rt\n'
         '    if ep or rt or url:\n'
         '        try:\n'
         '            state_obj.client.unassign(ep, runtime_name=rt or None, url=url or None)\n'
         '        except TypeError:\n'
         '            if ep:\n'
         '                state_obj.client.unassign(ep)\n'
-        '    try:\n'
-        '        state_obj.store.remove(sname)\n'
-        '    except Exception:\n'
-        '        pass\n'
+        '            else:\n'
+        '                raise RuntimeError("cannot unassign runtime_name-only target via legacy client")\n'
+        '    if same_local:\n'
+        '        try:\n'
+        '            _cas_store_remove(\n'
+        '                state_obj.store,\n'
+        '                sname,\n'
+        '                expected_endpoints=[x for x in (ep, rt_short_eff, s_ep) if x],\n'
+        '                expected_runtime_name=rt or s_rt,\n'
+        '                expected_urls=[url] if url else [],\n'
+        '            )\n'
+        '        except Exception:\n'
+        '            pass\n'
         '    print("STOP_OK=1", flush=True)\n'
         'except Exception as exc:\n'
         '    print("STOP_ERR=" + str(exc), flush=True)\n'

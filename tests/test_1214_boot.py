@@ -1,5 +1,4 @@
 """Offline unit tests for 1214/1017 dual-generation model specs, minja template, and build cache fingerprint."""
-import json
 import os
 import sys
 import tempfile

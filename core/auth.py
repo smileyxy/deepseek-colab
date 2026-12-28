@@ -30,11 +30,12 @@ def sha256_hex(text):
 
 
 def redact_secrets(text, extra_secrets=()):
-    """Scrub API keys, admin keys, bearer headers, Cloudflare tunnel tokens, HF tokens, and emails."""
+    """Scrub API keys, admin keys, bearer headers, Cloudflare tunnel tokens, HF/PushPlus tokens, and emails."""
     out = str(text or '')
     out = re.sub(r'(Bearer\s+)\S+', r'\1***', out, flags=re.IGNORECASE)
     out = re.sub(r'\b(sk-ds41-|adm-ds41-)[A-Za-z0-9_-]{6,}', r'\1***', out)
     out = re.sub(r'\bhf_[A-Za-z0-9]{10,}', 'hf_***', out)
+    out = re.sub(r'(pushplus\.plus/send\?[^\s"\']*?\btoken=)[^&\s"\']+', r'\1***', out, flags=re.IGNORECASE)
     out = re.sub(r'\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.?[A-Za-z0-9_-]*', 'eyJ***', out)
     out = re.sub(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '***@***', out)
     for sec in extra_secrets:
@@ -489,12 +490,6 @@ class AuthManager:
             self._dynamic_allowed_hosts.clear()
             if clean:
                 self._dynamic_allowed_hosts.add(clean)
-
-    def add_allowed_host(self, hostname):
-        clean = (hostname or '').strip().lower()
-        if clean:
-            with self._lock:
-                self._static_allowed_hosts.add(clean)
 
     def host_allowed(self, host_header, loopback_only=True):
         host = (host_header or '').strip().lower()

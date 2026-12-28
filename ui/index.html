@@ -172,16 +172,25 @@
       <div class="rack-divider"></div>
 
       <div class="notify-group">
-        <div class="notify-head">
-          <div>
-            <div class="row-title">桌面通知提示</div>
-            <div class="muted">抢卡 / 就绪 / 异常 / 退租</div>
+        <div class="notify-row" title="抢卡 / 就绪 / 异常 / 退租时弹出系统桌面通知">
+          <div class="notify-left">
+            <span class="row-title">桌面通知</span>
+            <label class="inline-check notify-sound-inline"><input type="checkbox" id="chk-notify-sound" checked />提示音</label>
           </div>
-          <button type="button" class="switch" id="sw-notify" role="switch" aria-checked="true" aria-label="桌面通知提示开关"></button>
+          <div class="notify-right">
+            <button type="button" class="btn btn-xs" id="btn-test-notify">测试</button>
+            <button type="button" class="switch" id="sw-notify" role="switch" aria-checked="true" aria-label="桌面通知提示开关"></button>
+          </div>
         </div>
-        <div class="notify-subrow">
-          <label class="inline-check"><input type="checkbox" id="chk-notify-sound" checked />轻提示音</label>
-          <button type="button" class="btn btn-xs" id="btn-test-notify">测试提示</button>
+        <div class="notify-row" title="微信 / 群组 / Webhook 远程消息推送（与桌面通知互相独立）">
+          <div class="notify-left">
+            <span class="row-title">PushPlus</span>
+            <span class="muted notify-pp-meta" id="pp-rack-status">未配置</span>
+          </div>
+          <div class="notify-right">
+            <button type="button" class="btn btn-xs" id="btn-open-pushplus">配置</button>
+            <button type="button" class="switch" id="sw-pushplus" role="switch" aria-checked="false" aria-label="PushPlus 消息推送开关"></button>
+          </div>
         </div>
       </div>
 
@@ -858,6 +867,87 @@
     </div>
 
     <div id="admin-key-feedback" class="accel-feedback" hidden></div>
+  </div>
+</div>
+
+<!-- PushPlus Remote Notification Modal -->
+<div id="pushplus-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pp-modal-title" hidden>
+  <div class="modal-card modal-close">
+    <div class="tray-head" style="margin-bottom:10px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h2 id="pp-modal-title" style="margin:0;font-size:15px;">PushPlus 消息推送</h2>
+        <span class="chip" id="pp-modal-chip">未配置</span>
+      </div>
+      <button type="button" class="btn btn-xs" id="btn-pp-close" aria-label="关闭 PushPlus 配置窗口">关闭</button>
+    </div>
+
+    <div class="toggle-row" style="padding-top:0;margin-bottom:10px;">
+      <div>
+        <div class="row-title">启用 PushPlus 远程推送</div>
+        <div class="muted">与桌面通知互相独立，桌面端与命令行服务端均生效</div>
+      </div>
+      <button type="button" class="switch" id="sw-pp-modal-enabled" role="switch" aria-checked="false" aria-label="启用 PushPlus 远程推送"></button>
+    </div>
+
+    <div class="field">
+      <div class="field-label">
+        <label for="inp-pp-token">PushPlus Token</label>
+        <span class="muted mono" id="pp-token-meta">未配置</span>
+      </div>
+      <div class="adm-key-row">
+        <input id="inp-pp-token" type="password" class="input mono" autocomplete="off" placeholder="粘贴 PushPlus Token（留空保持已保存值）" />
+        <button type="button" class="btn btn-xs btn-danger" id="btn-pp-clear-token" disabled>清除</button>
+      </div>
+      <div class="muted" style="margin-top:4px;font-size:11px;">仅以 0600 权限独立存于本机 state/pushplus_token（支持 PUSHPLUS_TOKEN 环境变量），不写入配置文件与日志。</div>
+    </div>
+
+    <div class="pp-opt-grid">
+      <div class="field" style="margin-bottom:0;">
+        <label class="field-label" for="sel-pp-channel">推送渠道（选填）</label>
+        <select id="sel-pp-channel" class="input">
+          <option value="wechat">微信公众号（默认）</option>
+          <option value="cp">企业微信应用</option>
+          <option value="webhook">Webhook 群机器人</option>
+          <option value="mail">邮件</option>
+        </select>
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <label class="field-label" for="inp-pp-topic">群组编码 topic（选填）</label>
+        <input id="inp-pp-topic" type="text" class="input mono" autocomplete="off" placeholder="留空发给个人" />
+      </div>
+    </div>
+
+    <div class="field" id="pp-webhook-wrap" style="margin-top:10px;" hidden>
+      <label class="field-label" for="inp-pp-webhook">Webhook 编码（选填）</label>
+      <input id="inp-pp-webhook" type="text" class="input mono" autocomplete="off" placeholder="PushPlus 后台配置的 webhook 编码" />
+    </div>
+
+    <div class="field" style="margin-top:12px;">
+      <div class="field-label">
+        <span>订阅事件</span>
+        <span class="muted">极简左侧色条轻卡</span>
+      </div>
+      <div class="pp-events-grid" role="group" aria-label="PushPlus 订阅事件">
+        <label class="inline-check"><input type="checkbox" data-pp-event="allocated" checked />抢到 / 接管 G4</label>
+        <label class="inline-check"><input type="checkbox" data-pp-event="stopped" checked />退租释放（含 CU）</label>
+        <label class="inline-check"><input type="checkbox" data-pp-event="ready" />模型就绪</label>
+        <label class="inline-check"><input type="checkbox" data-pp-event="failed" />异常 / 崩溃 / 退租未确认</label>
+        <label class="inline-check"><input type="checkbox" data-pp-event="external_g4" />发现外部 G4</label>
+        <label class="inline-check"><input type="checkbox" data-pp-event="low_ram" />VM 低内存预警</label>
+        <label class="inline-check"><input type="checkbox" data-pp-event="schedule_end" />定时时段结束未抢到</label>
+      </div>
+    </div>
+
+    <div id="pp-last-meta" class="muted mono pp-last-meta" hidden></div>
+    <div id="pp-feedback" class="accel-feedback" hidden></div>
+
+    <div class="pp-modal-foot">
+      <button type="button" class="btn" id="btn-pp-test">发送测试推送</button>
+      <div class="inline-actions">
+        <button type="button" class="btn" id="btn-pp-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="btn-pp-save">保存配置</button>
+      </div>
+    </div>
   </div>
 </div>
 

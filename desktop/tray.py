@@ -1,6 +1,5 @@
 """System tray controller (pystray) with live GPU/countdown/balance tooltip and quick actions."""
 import threading
-import time
 
 try:
     import pystray

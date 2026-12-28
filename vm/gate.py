@@ -32,8 +32,9 @@ RES_DIR = os.environ.get('GATE_RES_DIR', os.path.dirname(ACTIVITY_FILE) or '/con
 MAX_CONCURRENCY = max(1, int(os.environ.get('GATE_MAX_CONCURRENCY', '2')))
 MAX_QUEUE = max(0, int(os.environ.get('GATE_MAX_QUEUE', '20')))
 QUEUE_TIMEOUT_S = max(5.0, float(os.environ.get('GATE_QUEUE_TIMEOUT_S', '1200')))
-PROBE_PATHS = ('/health', '/v1/health', '/healthz', '/metrics', '/slots', '/robots.txt', '/_gate/metrics', '/_gate/crash-report')
+PROBE_PATHS = ('/health', '/v1/health', '/healthz', '/metrics', '/slots', '/robots.txt', '/_gate/metrics', '/_gate/crash-report', '/_gate/crash-report/ack')
 INFERENCE_PATHS = ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/responses')
+MASTER_ONLY_PATHS = ('/metrics', '/slots')
 
 
 class GateState:
@@ -56,8 +57,12 @@ class GateState:
         self._slots_cache = None
         self._slots_mono = None
         self._gpu_cpu_mono = None
+        self._gpu_mono = None
         self._gpu_cache = None
         self._cpu_cache = None
+        self._top_procs_mono = None
+        self._top_procs_cache = None
+        self._hb_touch_mono = None
         self._instance_id = secrets.token_hex(6)
         self._prev_cpu = None
         self._crash_meta_stat = None
@@ -214,6 +219,52 @@ class GateState:
             out['mlocked_gib'] = mlocked_gib
         return out
 
+    @staticmethod
+    def _collect_top_rss_procs(proc_root='/proc', limit=8):
+        """Pure-/proc zero-fork top memory consumer reader (safe under severe low-RAM pressure)."""
+        rows = []
+        try:
+            entries = os.listdir(proc_root)
+        except OSError:
+            return []
+        for name in entries:
+            if not name.isdigit():
+                continue
+            st_path = os.path.join(proc_root, name, 'status')
+            try:
+                proc_name = ''
+                rss_kb = 0
+                anon_kb = 0
+                shmem_kb = 0
+                with open(st_path, 'r', encoding='utf-8', errors='replace') as f:
+                    for ln in f:
+                        if ln.startswith('Name:'):
+                            proc_name = ln.partition(':')[2].strip()
+                        elif ln.startswith('VmRSS:'):
+                            p = ln.partition(':')[2].strip().split()
+                            if p and p[0].isdigit():
+                                rss_kb = int(p[0])
+                        elif ln.startswith('RssAnon:'):
+                            p = ln.partition(':')[2].strip().split()
+                            if p and p[0].isdigit():
+                                anon_kb = int(p[0])
+                        elif ln.startswith('RssShmem:'):
+                            p = ln.partition(':')[2].strip().split()
+                            if p and p[0].isdigit():
+                                shmem_kb = int(p[0])
+                if rss_kb > 0 or anon_kb > 0:
+                    rows.append({
+                        'pid': int(name),
+                        'name': proc_name[:32] or '?',
+                        'rss_mib': round(rss_kb / 1024.0, 1),
+                        'anon_mib': round(anon_kb / 1024.0, 1),
+                        'shmem_mib': round(shmem_kb / 1024.0, 1),
+                    })
+            except OSError:
+                continue
+        rows.sort(key=lambda r: (r['anon_mib'], r['rss_mib']), reverse=True)
+        return rows[:max(1, int(limit or 8))]
+
     def _collect_gpu(self):
         try:
             p = subprocess.run(
@@ -308,6 +359,28 @@ class GateState:
         base = os.path.dirname(ACTIVITY_FILE) if ACTIVITY_FILE else RES_DIR
         return os.path.join(base or RES_DIR, filename)
 
+    def touch_host_heartbeat_throttled(self, min_interval_s=30.0):
+        """Refresh /content/res/host_heartbeat over the live authenticated SSH tunnel (zero colab exec dependency)."""
+        mono = time.monotonic()
+        if self._hb_touch_mono is not None and (mono - self._hb_touch_mono) < float(min_interval_s):
+            return False
+        hb_p = self._res_path('host_heartbeat')
+        parent = os.path.dirname(os.path.abspath(hb_p))
+        if parent:
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError:
+                return False
+        tmp = '%s.%d.tmp' % (hb_p, os.getpid())
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write('%d\n' % int(time.time()))
+            os.replace(tmp, hb_p)
+            self._hb_touch_mono = mono
+            return True
+        except OSError:
+            return False
+
     def read_crash_meta(self):
         p = self._res_path('crash_report.json')
         try:
@@ -336,7 +409,7 @@ class GateState:
         except (OSError, ValueError):
             return None
 
-    def read_crash_report(self, mark_acked=True):
+    def read_crash_report(self, mark_acked=False):
         p = self._res_path('crash_report.json')
         try:
             with open(p, 'r', encoding='utf-8') as f:
@@ -347,15 +420,55 @@ class GateState:
         except (OSError, ValueError):
             return None
         if mark_acked and obj.get('crash_id') is not None:
-            ack_p = self._res_path('crash_report_acked')
-            tmp = '%s.%d.tmp' % (ack_p, os.getpid())
-            try:
-                with open(tmp, 'w', encoding='utf-8') as f:
-                    f.write(str(int(obj['crash_id'])) + '\n')
-                os.replace(tmp, ack_p)
-            except (OSError, ValueError, TypeError):
-                pass
+            self.ack_crash_report(obj.get('crash_id'))
         return obj
+
+    def ack_crash_report(self, crash_id=None):
+        """Idempotently and monotonically record host-confirmed crash_report persistence."""
+        cid = None
+        if crash_id is not None:
+            try:
+                cid = int(crash_id)
+            except (TypeError, ValueError):
+                return None
+        else:
+            rep = self.read_crash_report(mark_acked=False)
+            if rep and rep.get('crash_id') is not None:
+                try:
+                    cid = int(rep['crash_id'])
+                except (TypeError, ValueError):
+                    cid = None
+        if cid is None or cid <= 0:
+            return None
+        ack_p = self._res_path('crash_report_acked')
+        existing = 0
+        try:
+            with open(ack_p, 'r', encoding='utf-8') as f:
+                existing = int(f.read().strip())
+        except (OSError, ValueError):
+            existing = 0
+        new_val = max(existing, cid)
+        parent = os.path.dirname(os.path.abspath(ack_p))
+        if parent:
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError:
+                return None
+        tmp = '%s.%d.%s.tmp' % (ack_p, os.getpid(), secrets.token_hex(4))
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write('%d\n' % new_val)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, ack_p)
+            return new_val
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            return None
 
     def collect_metrics_sync(self):
         now = time.time()
@@ -365,9 +478,26 @@ class GateState:
             self._slots_cache = self._collect_slots()
             self._slots_mono = mono
         if self._gpu_cpu_mono is None or (mono - self._gpu_cpu_mono) >= 5.0:
-            self._gpu_cache = self._collect_gpu()
             self._cpu_cache = self._collect_cpu_mem()
             self._gpu_cpu_mono = mono
+        avail_g = None
+        if isinstance(self._cpu_cache, dict) and self._cpu_cache.get('mem_avail_gib') is not None:
+            try:
+                avail_g = float(self._cpu_cache['mem_avail_gib'])
+            except (TypeError, ValueError):
+                avail_g = None
+        # Under tight RAM (<2.0 GiB), throttle nvidia-smi subprocess forks from 5s -> 30s
+        gpu_ttl = 30.0 if (avail_g is not None and avail_g < 2.0) else 5.0
+        if self._gpu_mono is None or (mono - self._gpu_mono) >= gpu_ttl:
+            self._gpu_cache = self._collect_gpu()
+            self._gpu_mono = mono
+        cpu_out = dict(self._cpu_cache) if isinstance(self._cpu_cache, dict) else self._cpu_cache
+        if isinstance(cpu_out, dict) and avail_g is not None and avail_g < 1.5:
+            if self._top_procs_mono is None or (mono - self._top_procs_mono) >= 30.0:
+                self._top_procs_cache = self._collect_top_rss_procs()
+                self._top_procs_mono = mono
+            if self._top_procs_cache:
+                cpu_out['top_procs'] = list(self._top_procs_cache)
         payload = {
             'gate': {
                 'inflight': self.inflight,
@@ -378,10 +508,11 @@ class GateState:
                 'rejected_full': self.rejected_full,
                 'cancelled': self.cancelled,
                 'queue_timeouts': self.queue_timeouts,
+                'last_active_ts': round(self.last_active_ts, 2),
             },
             'slots': self._slots_cache,
             'gpu': self._gpu_cache,
-            'cpu': self._cpu_cache,
+            'cpu': cpu_out,
             'crash_meta': self.read_crash_meta(),
             'ts': round(now, 2),
         }
@@ -553,6 +684,7 @@ async def handle(cr, cw):
                 await cw.drain()
                 return
             loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, STATE.touch_host_heartbeat_throttled, 30.0)
             metrics = await loop.run_in_executor(None, STATE.collect_metrics_sync)
             body = json.dumps(metrics, ensure_ascii=False).encode('utf-8')
             cw.write(build_response(200, 'OK', 'application/json; charset=utf-8', body))
@@ -567,7 +699,7 @@ async def handle(cr, cw):
                 await cw.drain()
                 return
             loop = asyncio.get_running_loop()
-            report = await loop.run_in_executor(None, STATE.read_crash_report, True)
+            report = await loop.run_in_executor(None, STATE.read_crash_report, False)
             if report is None:
                 cw.write(build_response(404, 'Not Found', 'application/json',
                                         b'{"error":{"code":404,"message":"No crash report available","type":"not_found_error"}}'))
@@ -578,10 +710,78 @@ async def handle(cr, cw):
             await cw.drain()
             return
 
-        if not STATE.is_authorized(token):
+        if path == '/_gate/crash-report/ack':
+            if not STATE.is_master(token):
+                STATE.note_auth_fail()
+                cw.write(build_response(403, 'Forbidden', 'application/json',
+                                        b'{"error":{"code":403,"message":"Master key required","type":"permission_error"}}'))
+                await cw.drain()
+                return
+            if method.upper() != 'POST':
+                cw.write(build_response(405, 'Method Not Allowed', 'application/json',
+                                        b'{"error":{"code":405,"message":"POST required","type":"invalid_request_error"}}'))
+                await cw.drain()
+                return
+            clen = 0
+            for hk, hv in headers:
+                if hk.lower() == 'content-length':
+                    try:
+                        clen = max(0, min(4096, int(hv)))
+                    except ValueError:
+                        clen = 0
+                    break
+            body_buf = bytearray(tail[:clen]) if clen > 0 else bytearray()
+            while len(body_buf) < clen:
+                more = await asyncio.wait_for(cr.read(min(4096, clen - len(body_buf))), timeout=5.0)
+                if not more:
+                    break
+                body_buf.extend(more)
+            req_cid = None
+            if body_buf:
+                try:
+                    payload_ack = json.loads(body_buf.decode('utf-8', 'replace'))
+                    if isinstance(payload_ack, dict) and payload_ack.get('crash_id') is not None:
+                        req_cid = int(payload_ack['crash_id'])
+                except (ValueError, TypeError):
+                    req_cid = None
+            if req_cid is None and '?' in req_line:
+                try:
+                    raw_q = req_line.split(' ', 2)[1].split('?', 1)[1]
+                    for kv in raw_q.split('&'):
+                        if kv.startswith('crash_id='):
+                            req_cid = int(kv.split('=', 1)[1])
+                            break
+                except (IndexError, ValueError):
+                    req_cid = None
+            loop = asyncio.get_running_loop()
+            acked_val = await loop.run_in_executor(None, STATE.ack_crash_report, req_cid)
+            if acked_val is None:
+                cw.write(build_response(400, 'Bad Request', 'application/json',
+                                        b'{"error":{"code":400,"message":"Invalid or unavailable crash_id","type":"invalid_request_error"}}'))
+                await cw.drain()
+                return
+            resp_body = json.dumps({'ok': True, 'acked_crash_id': acked_val}).encode('utf-8')
+            cw.write(build_response(200, 'OK', 'application/json; charset=utf-8', resp_body))
+            await cw.drain()
+            return
+
+        if path in MASTER_ONLY_PATHS:
+            if not STATE.is_master(token):
+                STATE.note_auth_fail()
+                cw.write(build_response(403, 'Forbidden', 'application/json',
+                                        b'{"error":{"code":403,"message":"Master key required","type":"permission_error"}}'))
+                await cw.drain()
+                return
+        elif not STATE.is_authorized(token):
             STATE.note_auth_fail()
             cw.write(build_response(401, 'Unauthorized', 'application/json',
                                     b'{"error":{"code":401,"message":"Invalid API Key","type":"authentication_error"}}'))
+            await cw.drain()
+            return
+
+        if not (path.startswith('/v1/') or path in ('/health', '/metrics', '/slots')):
+            cw.write(build_response(404, 'Not Found', 'application/json',
+                                    b'{"error":{"code":404,"message":"Route not exposed; use /v1/* endpoints","type":"not_found_error"}}'))
             await cw.drain()
             return
 

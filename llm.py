@@ -25,6 +25,7 @@ from core import inference_queue as iq_mod
 from core import ledger as ledger_mod
 from core import live_throughput as lt_mod
 from core import power_guard
+from core import pushplus as pushplus_mod
 from core import scheduler as scheduler_mod
 from core import time_utils
 from core import tunnel as tunnel_mod
@@ -80,6 +81,11 @@ DEFAULTS = {
     'stop_on_sleep': True,
     'notify_enabled': True,
     'notify_sound': True,
+    'pushplus_enabled': False,
+    'pushplus_channel': 'wechat',
+    'pushplus_topic': '',
+    'pushplus_webhook': '',
+    'pushplus_events': dict(pushplus_mod.DEFAULT_EVENTS),
     'log_retention_days': 7,
     'close_action': 'tray',
 }
@@ -91,7 +97,9 @@ def load_settings():
             saved = json.load(f)
     except (OSError, ValueError):
         saved = {}
-    return dict(DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}) if isinstance(saved, dict) else dict(DEFAULTS)
+    out = dict(DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}) if isinstance(saved, dict) else dict(DEFAULTS)
+    out['pushplus_events'] = pushplus_mod.normalize_events(out.get('pushplus_events'))
+    return out
 
 
 def save_settings_dict(updates):
@@ -170,7 +178,15 @@ def save_settings_dict(updates):
             raw_u = str(v or '').strip()
             accel_mod.normalize_cache_url(raw_u)
             cur[k] = raw_u
-        elif k in ('images', 'draft', 'uncensor', 'build_cache', 'stop_on_sleep', 'notify_enabled', 'notify_sound'):
+        elif k == 'pushplus_channel':
+            cur[k] = pushplus_mod.normalize_channel(v)
+        elif k == 'pushplus_topic':
+            cur[k] = pushplus_mod.normalize_topic(v)
+        elif k == 'pushplus_webhook':
+            cur[k] = pushplus_mod.normalize_webhook(v)
+        elif k == 'pushplus_events':
+            cur[k] = pushplus_mod.normalize_events(v)
+        elif k in ('images', 'draft', 'uncensor', 'build_cache', 'stop_on_sleep', 'notify_enabled', 'notify_sound', 'pushplus_enabled'):
             cur[k] = bool(v)
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     tmp = '%s.%d.tmp' % (SETTINGS_FILE, os.getpid())
@@ -267,7 +283,19 @@ LEDGER = None
 TUNNEL = None
 SCHEDULER = None
 COLAB_AUTH = None
+PUSHPLUS = None
 ACTIVE_MGR = [None]
+
+
+def get_pushplus():
+    global PUSHPLUS
+    if PUSHPLUS is None:
+        PUSHPLUS = pushplus_mod.PushPlusDispatcher(
+            state_dir_fn=lambda: STATE,
+            get_settings_fn=lambda: dict(SETTINGS),
+            log_fn=lambda m: log(m, echo=False),
+        )
+    return PUSHPLUS
 
 
 def get_auth():
@@ -303,6 +331,26 @@ def get_tunnel():
 
 def get_scheduler(mgr=None, on_notify=None, on_auto_tunnel=None):
     global SCHEDULER
+
+    def _wrap_sched_notify(desktop_cb):
+        def _notify(title, msg):
+            if desktop_cb is not None:
+                try:
+                    desktop_cb(title, msg)
+                except Exception:
+                    pass
+            try:
+                m_slot = re.search(r'「([^」]+)」', str(msg or ''))
+                get_pushplus().dispatch_async(
+                    'schedule_end',
+                    title,
+                    msg,
+                    meta={'slot_label': m_slot.group(1) if m_slot else ''},
+                )
+            except Exception:
+                pass
+        return _notify
+
     if SCHEDULER is None:
         def _default_auto_tunnel():
             if mgr is None:
@@ -321,7 +369,7 @@ def get_scheduler(mgr=None, on_notify=None, on_auto_tunnel=None):
         SCHEDULER = scheduler_mod.ScheduleManager(
             STATE,
             mgr=mgr or Manager(),
-            on_notify=on_notify,
+            on_notify=_wrap_sched_notify(on_notify),
             on_auto_tunnel=on_auto_tunnel or _default_auto_tunnel,
             log_fn=lambda m: log(m, echo=False),
         )
@@ -329,7 +377,7 @@ def get_scheduler(mgr=None, on_notify=None, on_auto_tunnel=None):
         if mgr is not None:
             SCHEDULER.mgr = mgr
         if on_notify is not None:
-            SCHEDULER.on_notify = on_notify
+            SCHEDULER.on_notify = _wrap_sched_notify(on_notify)
         if on_auto_tunnel is not None:
             SCHEDULER.on_auto_tunnel = on_auto_tunnel
     return SCHEDULER
@@ -447,7 +495,9 @@ class Live:
 
 
 class StartError(Exception):
-    pass
+    def __init__(self, message='', preserve_existing=False):
+        super().__init__(message)
+        self.preserve_existing = bool(preserve_existing)
 
 
 def split_cmd(s, win=IS_WIN):
@@ -720,10 +770,137 @@ def _public_api_colab_py():
     return g4_allocator.find_colab_python(COLAB[0] if COLAB else None)
 
 
-def vmx(cmd, timeout=100):
-    code = ('import subprocess\nr = subprocess.run(%s, shell=True, capture_output=True, text=True, timeout=%d)\n'
-            'print(r.stdout[-20000:] + r.stderr[-4000:])\n') % (json.dumps(cmd), timeout)
-    return colab(['exec', '-s', NAME, '--timeout', str(timeout + 20)], timeout + 40, code)
+def _active_session_identity():
+    """Return (endpoint, runtime_name) of the currently managed G4 session if known."""
+    mgr = ACTIVE_MGR[0] if ACTIVE_MGR else None
+    s = (getattr(mgr, 'sess', None) if mgr is not None else None) or load_session() or {}
+    if not isinstance(s, dict):
+        return '', ''
+    return str(s.get('endpoint') or '').strip(), str(s.get('runtime_name') or '').strip()
+
+
+_VMX_STARTED_MARKER = '__VMX_STARTED__'
+_VMX_RC_PREFIX = '__VMX_RC__='
+
+
+def _parse_vmx_output(rc, out):
+    """Strip internal vmx markers and recover real remote shell exit code when wrapper returned 0."""
+    parsed_rc = None
+    clean_lines = []
+    for line in str(out or '').splitlines(True):
+        s = line.strip()
+        if s == _VMX_STARTED_MARKER:
+            continue
+        if s.startswith(_VMX_RC_PREFIX):
+            try:
+                parsed_rc = int(s[len(_VMX_RC_PREFIX):].strip())
+            except ValueError:
+                pass
+            continue
+        clean_lines.append(line)
+    clean_out = ''.join(clean_lines)
+    eff_rc = rc if rc != 0 else (parsed_rc if parsed_rc is not None else 0)
+    return eff_rc, clean_out
+
+
+def _exec_python_on_vm(
+    code,
+    exec_timeout=30,
+    proc_timeout=45,
+    allow_auth_retry=False,
+    expected_endpoint=None,
+    expected_runtime_name=None,
+):
+    """Run Python snippet on remote Colab kernel via Public-API-wrapped helper when available."""
+    colab_py = _public_api_colab_py() if not os.environ.get('LLM_COLAB') else None
+    if colab_py:
+        ep, rt = _active_session_identity()
+        if expected_endpoint is not None:
+            ep = str(expected_endpoint or '').strip()
+        if expected_runtime_name is not None:
+            rt = str(expected_runtime_name or '').strip()
+        return g4_allocator.run_exec_public_api_subprocess(
+            colab_py,
+            NAME,
+            code,
+            exec_timeout=exec_timeout,
+            proc_timeout=proc_timeout,
+            expected_endpoint=ep,
+            expected_runtime_name=rt,
+            allow_auth_retry=bool(allow_auth_retry),
+        )
+    return colab(['exec', '-s', NAME, '--timeout', str(int(exec_timeout))], int(proc_timeout), code)
+
+
+def _refresh_public_api_session_token(s=None, timeout=25):
+    """Proactively refresh sessions.json runtime proxy token via Public API GetRuntime before raw CLI calls.
+
+    Prevents raw `colab ssh` / `colab upload` / `colab download` from triggering legacy session pruning
+    when global ~/.config/colab-cli/settings.json has use_public_api=false (never mutates user settings).
+    """
+    colab_py = _public_api_colab_py()
+    if not colab_py:
+        return None
+    if isinstance(s, dict):
+        ep = str(s.get('endpoint') or '').strip()
+        rt = str(s.get('runtime_name') or '').strip()
+    else:
+        ep, rt = _active_session_identity()
+    try:
+        return g4_allocator.run_list_runtimes_subprocess(
+            colab_py,
+            session_name=NAME,
+            timeout=timeout,
+            expected_endpoint=ep,
+            expected_runtime_name=rt,
+            restore_if_missing=bool(ep or rt),
+            refresh_token=True,
+        )
+    except Exception:
+        return None
+
+
+def _ensure_public_api_target_binding(s=None, timeout=25):
+    """Fail-closed target identity & proxy token verification before raw CLI ssh/upload/download.
+
+    Returns (ok, reason). Never mutates global ~/.config/colab-cli/settings.json.
+    """
+    res = _refresh_public_api_session_token(s=s, timeout=timeout)
+    if res is None:
+        # Public API python unavailable or under LLM_COLAB mock override
+        return (_public_api_colab_py() is None), ('token refresh failed' if _public_api_colab_py() else '')
+    if not res.get('ok'):
+        return False, str(res.get('error') or 'list_runtimes failed')
+    if res.get('identity_mismatch'):
+        return False, 'local session alias points to a different runtime'
+    if not (res.get('cloud_alive') or res.get('session_alive')):
+        return False, 'expected target runtime not found on cloud'
+    if res.get('restore_error'):
+        return False, str(res.get('restore_error'))
+    return True, ''
+
+
+def vmx(cmd, timeout=100, allow_auth_retry=False, expected_endpoint=None, expected_runtime_name=None):
+    code = (
+        'import subprocess, sys\n'
+        'print(%r, flush=True)\n'
+        'r = subprocess.run(%s, shell=True, capture_output=True, text=True, timeout=%d)\n'
+        'out_txt = (r.stdout or "")[-20000:] + (r.stderr or "")[-4000:]\n'
+        'if out_txt:\n'
+        '    print(out_txt, end="" if out_txt.endswith("\\n") else "\\n", flush=True)\n'
+        'print("%s%%d" %% r.returncode, flush=True)\n'
+        'if r.returncode != 0:\n'
+        '    sys.exit(r.returncode)\n'
+    ) % (_VMX_STARTED_MARKER, json.dumps(cmd), timeout, _VMX_RC_PREFIX)
+    rc, out = _exec_python_on_vm(
+        code,
+        exec_timeout=timeout + 20,
+        proc_timeout=timeout + 40,
+        allow_auth_retry=bool(allow_auth_retry),
+        expected_endpoint=expected_endpoint,
+        expected_runtime_name=expected_runtime_name,
+    )
+    return _parse_vmx_output(rc, out)
 
 
 def usage():
@@ -733,13 +910,33 @@ def usage():
     return (float(bal.group(1)) if bal else None), (float(rate.group(1)) if rate else None)
 
 
-def probe_session_state(name=NAME, timeout=90):
+def probe_session_state(name=NAME, timeout=90, expected_endpoint=None, expected_runtime_name=None, restore_if_missing=None):
     """Return strict 3-state cloud session probe: 'alive' | 'gone' | 'unknown' (Public API first)."""
     colab_py = _public_api_colab_py()
     if colab_py:
-        res = g4_allocator.run_list_runtimes_subprocess(colab_py, session_name=name, timeout=min(45, int(timeout)))
+        if expected_endpoint is not None or expected_runtime_name is not None:
+            ep = str(expected_endpoint or '').strip()
+            rt = str(expected_runtime_name or '').strip()
+        else:
+            ep, rt = _active_session_identity() if name == NAME else ('', '')
+        do_restore = bool(name == NAME and (ep or rt)) if restore_if_missing is None else bool(restore_if_missing)
+        res = g4_allocator.run_list_runtimes_subprocess(
+            colab_py,
+            session_name=name,
+            timeout=min(45, int(timeout)),
+            expected_endpoint=ep,
+            expected_runtime_name=rt,
+            restore_if_missing=do_restore,
+        )
         if res.get('ok'):
-            return 'alive' if res.get('session_alive') else 'gone'
+            if res.get('restored'):
+                log('restored pruned local Colab session %s from Public API (%s)' % (name, res.get('matched_endpoint') or ep or rt))
+            elif res.get('restore_error') and (res.get('cloud_alive') or res.get('session_alive')):
+                log('cloud session %s is alive (%s) but local store update failed: %s' % (
+                    name, res.get('matched_endpoint') or ep or rt, res.get('restore_error')
+                ), echo=False)
+            is_alive = bool(res.get('cloud_alive') if 'cloud_alive' in res else res.get('session_alive'))
+            return 'alive' if is_alive else 'gone'
         return 'unknown'
     rc, out = colab(['sessions'], timeout)
     return wd_mod.classify_colab_session_probe(rc, out, name)
@@ -749,10 +946,40 @@ def session_alive(name=NAME):
     return probe_session_state(name) == 'alive'
 
 
+_REAL_PROBE_SESSION_STATE_FN = probe_session_state
+_REAL_SESSION_ALIVE_FN = session_alive
+
+
+def _probe_target_session_state(name=NAME, timeout=90, expected_endpoint='', expected_runtime_name='', restore_if_missing=False):
+    """Authoritative 3-state probe ('alive'|'gone'|'unknown') honoring legacy session_alive test mocks."""
+    if session_alive is not _REAL_SESSION_ALIVE_FN:
+        try:
+            ok = bool(session_alive(name))
+        except TypeError:
+            ok = bool(session_alive())
+        return 'alive' if ok else 'gone'
+    if probe_session_state is _REAL_PROBE_SESSION_STATE_FN:
+        return probe_session_state(
+            name=name,
+            timeout=timeout,
+            expected_endpoint=expected_endpoint,
+            expected_runtime_name=expected_runtime_name,
+            restore_if_missing=restore_if_missing,
+        )
+    try:
+        st = probe_session_state(name)
+    except TypeError:
+        st = probe_session_state()
+    return st if st in ('alive', 'gone', 'unknown') else 'unknown'
+
+
 def list_orphans():
     colab_py = _public_api_colab_py()
     if colab_py:
-        res = g4_allocator.run_list_runtimes_subprocess(colab_py, session_name=NAME, timeout=45)
+        ep, rt = _active_session_identity()
+        res = g4_allocator.run_list_runtimes_subprocess(
+            colab_py, session_name=NAME, timeout=45, expected_endpoint=ep, expected_runtime_name=rt
+        )
         if res.get('ok'):
             return list(res.get('orphans') or [])
     rc, out = colab(['sessions'], 60)
@@ -762,12 +989,13 @@ def list_orphans():
 
 
 def vm_timeline():
-    return vmx('cat /content/res/timeline.txt 2>/dev/null; ls /content/res/READY 2>/dev/null', 40)
+    return vmx('cat /content/res/timeline.txt 2>/dev/null; ls /content/res/READY 2>/dev/null || true', 40, allow_auth_retry=True)
 
 
 def sync_vm_client_keys():
     """Push current enabled client key SHA256 hashes (zero raw secrets) to running VM gate.py."""
-    if not session_alive():
+    ep, rt = _active_session_identity()
+    if _probe_target_session_state(NAME, expected_endpoint=ep, expected_runtime_name=rt) != 'alive':
         return False
     payload = json.dumps(get_auth().export_vm_client_keys())
     code = (
@@ -779,7 +1007,10 @@ def sync_vm_client_keys():
         'os.replace(p+".tmp", p)\n'
         'print("KEYS_SYNCED")\n'
     ) % payload
-    rc, out = colab(['exec', '-s', NAME, '--timeout', '30'], 45, code)
+    rc, out = _exec_python_on_vm(
+        code, exec_timeout=30, proc_timeout=45, allow_auth_retry=True,
+        expected_endpoint=ep, expected_runtime_name=rt,
+    )
     return rc == 0 and 'KEYS_SYNCED' in (out or '')
 
 
@@ -802,6 +1033,9 @@ def push_vm_watchdog_overrides_async(mgr=None):
         'max_hours': float(MAX_HOURS),
         'updated_at': time.time(),
     })
+    s_cur = getattr(mgr, 'sess', None) or {}
+    ep = str(s_cur.get('endpoint') or '').strip() if isinstance(s_cur, dict) else ''
+    rt = str(s_cur.get('runtime_name') or '').strip() if isinstance(s_cur, dict) else ''
 
     def _push():
         code = (
@@ -812,7 +1046,10 @@ def push_vm_watchdog_overrides_async(mgr=None):
             'os.replace(p+".tmp", p)\n'
             'print("WD_OVERRIDES_OK")\n'
         ) % payload
-        rc, out = colab(['exec', '-s', NAME, '--timeout', '30'], 45, code)
+        rc, out = _exec_python_on_vm(
+            code, exec_timeout=30, proc_timeout=45, allow_auth_retry=True,
+            expected_endpoint=ep, expected_runtime_name=rt,
+        )
         if rc == 0 and 'WD_OVERRIDES_OK' in (out or ''):
             log('pushed live watchdog overrides to VM: %s' % payload, echo=False)
 
@@ -989,8 +1226,8 @@ def cleanup_local(s):
 
 
 def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False, external_balance_jump=False):
-    """Kills tunnels, wipes VM secrets, stops the VM, and writes dual-track CCU settlement."""
-    s = s or {'name': NAME}
+    """Kills tunnels, wipes VM secrets, stops target VM, and settles ledger ONLY when confirmed gone."""
+    s = dict(s) if isinstance(s, dict) else {'name': NAME}
     kill_rec(s.get('tunnel'))
     try:
         t_mgr = get_tunnel()
@@ -998,47 +1235,79 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False, externa
             t_mgr.stop_vm(vmx)
     except Exception:
         pass
+    target_ep = str(s.get('endpoint') or '').strip()
+    target_rt = str(s.get('runtime_name') or '').strip()
+
+    def _probe():
+        return _probe_target_session_state(
+            NAME,
+            expected_endpoint=target_ep,
+            expected_runtime_name=target_rt,
+            restore_if_missing=False,
+        )
+
     was_allocated = bool(s.get('adopted') or 'allocated' in (s.get('stages') or {}) or 'stages' not in s)
-    if not was_allocated and not session_alive():
-        _cache['stopped'] = (None, None)
-        log('down (%s): cancelled before GPU allocation (0.00 CU)' % reason)
-        if clear_nbh:
-            g4_allocator.clear_persisted_nbh(os.path.join(STATE, 'allocator_nbh.json'))
-            log('cleared persisted request ID (0 cloud assignments confirmed)', echo=False)
-        cleanup_local(s)
-        return False
-    if session_alive():
-        vmx('rm -rf /content/secrets; echo CLEANED', 30)
+    st = _probe()
+    if not was_allocated:
+        if st == 'gone':
+            _cache['stopped'] = (None, None)
+            _cache['stop_state'] = 'gone'
+            log('down (%s): cancelled before GPU allocation (0.00 CU)' % reason)
+            if clear_nbh:
+                g4_allocator.clear_persisted_nbh(os.path.join(STATE, 'allocator_nbh.json'))
+                log('cleared persisted request ID (0 cloud assignments confirmed)', echo=False)
+            cleanup_local(s)
+            return False
+        if st == 'unknown':
+            _cache['stopped'] = (None, None)
+            _cache['stop_state'] = 'unknown'
+            log('down (%s): cloud state UNKNOWN before allocation; preserving local state and request ID' % reason)
+            s['stopping'] = True
+            s['stop_state'] = 'unknown'
+            s['stop_attempts'] = int(s.get('stop_attempts') or 0) + 1
+            s['last_stop_attempt_ts'] = time.time()
+            save_session(s)
+            return True
+
+    if st in ('alive', 'unknown'):
+        if st == 'alive':
+            vmx('rm -rf /content/secrets; echo CLEANED', 30, expected_endpoint=target_ep, expected_runtime_name=target_rt)
         colab_py = _public_api_colab_py()
         for _ in range(3):
             if colab_py:
-                g4_allocator.run_stop_session_subprocess(
-                    colab_py,
-                    NAME,
-                    runtime_name=str(s.get('runtime_name') or ''),
-                    endpoint=str(s.get('endpoint') or ''),
-                )
+                if st == 'alive' or target_rt or target_ep:
+                    g4_allocator.run_stop_session_subprocess(
+                        colab_py,
+                        NAME,
+                        runtime_name=target_rt,
+                        endpoint=target_ep,
+                    )
             else:
                 colab(['stop', '-s', NAME], 120)
-            if not session_alive():
+            st = _probe()
+            if st == 'gone':
                 break
-            if colab_py:
-                colab(['stop', '-s', NAME], 120)
-                if not session_alive():
-                    break
             time.sleep(5)
-    still = session_alive()
+
+    final_st = st
+    still = (final_st != 'gone')
     bal, rate = usage()
     obs_rate = float(s.get('observed_rate_cu_per_hour') or 0.0)
     eff_rate = rate if (rate and rate > 0) else (obs_rate if obs_rate > 0 else G4_CU_PER_HOUR)
     ran = time.time() - s['t0'] if (s.get('t0') and was_allocated) else None
     cu = ran / 3600 * eff_rate if ran is not None else None
+    state_msg = (
+        'stopped' if final_st == 'gone'
+        else ('STATE UNKNOWN (local state & ledger preserved)' if final_st == 'unknown' else 'STILL ACTIVE, run: llm.py down')
+    )
     log('down (%s): session %s, balance %s CU%s' % (
-        reason, 'STILL ACTIVE, run: llm.py down' if still else 'stopped', bal,
+        reason, state_msg, bal,
         ', ran %s, about %.2f CU' % (mmss(ran), cu) if ran is not None else ''
     ))
     _cache['stopped'] = (cu, ran)
-    if s.get('t0') and was_allocated and not still:
+    _cache['stopped_balance'] = bal
+    _cache['stop_state'] = final_st
+    if s.get('t0') and was_allocated and final_st == 'gone':
         try:
             get_ledger().record_session(
                 session_name=NAME,
@@ -1061,6 +1330,9 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False, externa
             log('ledger write failed: %r' % exc, echo=False)
     if still:
         s['stopping'] = True
+        s['stop_state'] = final_st
+        s['stop_attempts'] = int(s.get('stop_attempts') or 0) + 1
+        s['last_stop_attempt_ts'] = time.time()
         save_session(s)
     else:
         if was_allocated:
@@ -1068,8 +1340,8 @@ def stop_cloud(s, reason, served=0, avg_tok_per_s=None, clear_nbh=False, externa
             cleared_nbh = g4_allocator.clear_persisted_nbh(
                 nbh_path,
                 allow_pending=False,
-                matched_runtime_name=str(s.get('runtime_name') or ''),
-                matched_endpoint=str(s.get('endpoint') or ''),
+                matched_runtime_name=target_rt,
+                matched_endpoint=target_ep,
             )
             if not cleared_nbh and os.path.isfile(nbh_path):
                 log('down (%s): preserved unrelated pending allocator_nbh.json for later LRO reconciliation' % reason, echo=False)
@@ -1283,6 +1555,41 @@ def fetch_vm_crash_report(port, timeout=3.0):
     return None
 
 
+def ack_vm_crash_report(port, crash_id, timeout=3.0):
+    """Explicitly acknowledge durable local persistence to VM gate.py (`POST /_gate/crash-report/ack`)."""
+    if not port or not os.path.exists(KEY_FILE) or crash_id is None:
+        return False
+    try:
+        cid = int(crash_id)
+    except (TypeError, ValueError):
+        return False
+    if cid <= 0:
+        return False
+    body = json.dumps({'crash_id': cid}).encode('utf-8')
+    try:
+        conn, r = http_call(
+            port,
+            'POST',
+            '/_gate/crash-report/ack',
+            body=body,
+            headers={
+                'Authorization': 'Bearer ' + api_key(),
+                'Content-Type': 'application/json',
+                'Content-Length': str(len(body)),
+            },
+            timeout=timeout,
+        )
+        r.read(4096)
+        ok = (r.status == 200)
+        conn.close()
+        return ok
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+_crash_log_lock = threading.Lock()
+
+
 def _crash_reports_path():
     return os.path.join(STATE, 'crash_reports.jsonl')
 
@@ -1313,29 +1620,47 @@ def _sanitize_crash_report(report):
 
 
 def append_crash_report(report, max_entries=50):
-    """Persist redacted VM crash report to state/crash_reports.jsonl with bounded history."""
+    """Durably persist redacted VM crash report to state/crash_reports.jsonl with serialized RMW + fsync.
+
+    Returns sanitized dict ONLY after durable fsync + atomic replace succeeds; returns None on any I/O error
+    and never clobbers existing history on read errors or concurrent writers.
+    """
     clean = _sanitize_crash_report(report)
     if not clean:
         return None
     path = _crash_reports_path()
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    existing = []
-    if os.path.isfile(path):
+    with _crash_log_lock:
         try:
-            with open(path, 'r', encoding='utf-8') as f:
-                existing = [ln.strip() for ln in f if ln.strip()]
-        except OSError:
-            existing = []
-    existing.append(json.dumps(clean, ensure_ascii=False))
-    if len(existing) > int(max_entries):
-        existing = existing[-int(max_entries):]
-    tmp = '%s.%d.tmp' % (path, os.getpid())
-    try:
-        with open(tmp, 'w', encoding='utf-8') as f:
-            f.write('\n'.join(existing) + '\n')
-        os.replace(tmp, path)
-    except OSError:
-        pass
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        except OSError as exc:
+            log('crash report dir create failed: %s' % exc, echo=False)
+            return None
+        existing = []
+        if os.path.isfile(path):
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    existing = [ln.strip() for ln in f if ln.strip()]
+            except OSError as exc:
+                log('crash report history read failed (preserving existing file): %s' % exc, echo=False)
+                return None
+        existing.append(json.dumps(clean, ensure_ascii=False))
+        if len(existing) > int(max_entries):
+            existing = existing[-int(max_entries):]
+        tmp = '%s.%d.%d.tmp' % (path, os.getpid(), threading.get_ident())
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(existing) + '\n')
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except OSError as exc:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            log('crash report durable write failed (crash_id=%s): %s' % (clean.get('crash_id'), exc), echo=False)
+            return None
     return clean
 
 
@@ -1422,25 +1747,28 @@ def watchdog(name, t0, deadline):
         if why:
             log('watchdog %s: %s, stopping the VM' % (name, why))
             kill_rec((s or {}).get('tunnel'))
+            target_rt = str((s or {}).get('runtime_name') or '').strip()
+            target_ep = str((s or {}).get('endpoint') or '').strip()
+            final_st = 'unknown'
             for _ in range(3):
                 colab_py = _public_api_colab_py()
                 if colab_py:
                     g4_allocator.run_stop_session_subprocess(
                         colab_py,
                         name,
-                        runtime_name=str((s or {}).get('runtime_name') or ''),
-                        endpoint=str((s or {}).get('endpoint') or ''),
+                        runtime_name=target_rt,
+                        endpoint=target_ep,
                     )
                 else:
                     colab(['stop', '-s', name], 120)
-                if not session_alive(name):
+                final_st = _probe_target_session_state(
+                    name, expected_endpoint=target_ep, expected_runtime_name=target_rt, restore_if_missing=False
+                )
+                if final_st == 'gone':
                     break
-                if colab_py:
-                    colab(['stop', '-s', name], 120)
-                    if not session_alive(name):
-                        break
                 time.sleep(5)
-            log('watchdog %s: session %s' % (name, 'STILL ACTIVE' if session_alive(name) else 'stopped'))
+            st_lbl = 'stopped' if final_st == 'gone' else ('STATE UNKNOWN' if final_st == 'unknown' else 'STILL ACTIVE')
+            log('watchdog %s: session %s' % (name, st_lbl))
             return
         time.sleep(max(0.2, min(poll, eff_deadline - now)))
 
@@ -1512,17 +1840,28 @@ class Manager:
         self._metrics_polling = False
         self._metrics_epoch = 0
         self._metrics_polling_epoch = None
+        self._session_epoch = 0
         self._last_token_refresh = 0.0
+        self._hb_inflight = False
+        self._hb_inflight_epoch = None
+        self._hb_retry_after = 0.0
         self.vm_metrics = None
         self.last_crash = None
         self._fetched_crash_key = None
         self._fetching_crash_key = None
         self._last_low_ram_warn_ts = 0.0
+        self._last_crit_ram_warn_ts = 0.0
+        self._saved_low_ram_snapshot = False
         self._external_balance_jump = False
         self.live_decode = lt_mod.LiveDecodeTracker(window_s=8.0, stale_after_s=10.0)
         self._repair_backoffs = (2.0, 4.0, 8.0, 15.0, 20.0)
         self._repair_steady_s = 30.0
         self._repair_gone_confirm_s = 3.0
+
+    def _push_config_summary(self):
+        img, ctx = choice()
+        ctx_k = '%dK' % int(round(int(ctx or 262144) / 1024.0))
+        return 'DeepSeek %s · %s · %s' % (active_model_gen(), ctx_k, '看图' if img else '纯文本')
 
     def _emit_notify(self, kind, title, message):
         cb = self.on_notify
@@ -1534,6 +1873,15 @@ class Manager:
             except Exception:
                 pass
         threading.Thread(target=_send, daemon=True).start()
+
+    def _notify_all(self, kind, title, message, push_event=None, push_meta=None):
+        self._emit_notify(kind, title, message)
+        try:
+            ev = push_event or (kind if kind in pushplus_mod.EVENT_ORDER else None)
+            if ev:
+                get_pushplus().dispatch_async(ev, title, message, meta=push_meta)
+        except Exception:
+            pass
 
     def _source_label(self):
         if self._start_source == 'scheduled':
@@ -1649,10 +1997,12 @@ class Manager:
             return
         self._notified_external_g4_eps.add(key)
         disp = str(g4.get('display') or key)
-        self._emit_notify(
+        self._notify_all(
             'info',
             '检测到云端已有活跃 G4 实例',
             '发现未托管的 %s，已自动暂停定时抢卡避让；如需部署 DeepSeek 请点击顶部蓝色横幅「一键接管并部署 DeepSeek」。' % disp,
+            push_event='external_g4',
+            push_meta={'display': disp},
         )
 
     def discover_cloud_async(self):
@@ -1675,7 +2025,7 @@ class Manager:
                         self.orphans = list(res.get('orphans') or [])
                         self._last_orphan_scan = time.time()
                         self._notify_new_external_g4()
-                        if res.get('session_alive') and self.state == 'off':
+                        if res.get('session_alive') and self.state == 'off' and not (load_session() or {}).get('stopping'):
                             log('discovered live cloud session %s on startup (Public API), adopting it' % NAME)
                             self.adopt()
                         return
@@ -1684,7 +2034,7 @@ class Manager:
                     self.orphans = wd_mod.find_orphan_sessions(out, NAME)
                     self._last_orphan_scan = time.time()
                     self._notify_new_external_g4()
-                    if ('[%s]' % NAME) in (out or '') and self.state == 'off':
+                    if ('[%s]' % NAME) in (out or '') and self.state == 'off' and not (load_session() or {}).get('stopping'):
                         log('discovered live cloud session %s on startup, adopting it' % NAME)
                         self.adopt()
             except Exception:
@@ -1839,6 +2189,11 @@ class Manager:
 
     def _begin(self, new):
         self.attempt += 1
+        self._session_epoch += 1
+        self._hb_inflight = False
+        self._hb_inflight_epoch = None
+        self._hb_retry_after = 0.0
+        self.queue.cancel_all_queued('vm_restarting')
         self.cancel_event.clear()
         self._preserve_nbh_on_stop = False
         self._last_alloc_safe_clear_nbh = False
@@ -1852,16 +2207,22 @@ class Manager:
             raise StartError('start cancelled (%s)' % (self.stop_reason or 'cancelled'))
 
     def _run_start(self, attempt, new):
+        preserve_existing = False
         try:
             ok, err = self._start(new), None
         except StartError as e:
             ok, err = False, str(e)
+            preserve_existing = bool(getattr(e, 'preserve_existing', False))
         except Exception as e:
             ok, err = False, 'internal error: %r' % e
         push_hold = False
         with self.cond:
             if ok and not self.stop_reason:
                 now_ts = time.time()
+                self._session_epoch += 1
+                self._hb_inflight = False
+                self._hb_inflight_epoch = None
+                self._hb_retry_after = 0.0
                 self.state, self.tunnel_ok, self.last_activity, self.queue_status = 'ready', True, now_ts, ''
                 self.tunnel_state = 'ok'
                 self._tunnel_health_fails = 0
@@ -1897,6 +2258,14 @@ class Manager:
                     self.queue_status = ''
                     self.cond.notify_all()
                     push_hold = ('cancelled', cancel_why)
+                elif preserve_existing:
+                    # Aborted before any new allocation because existing/cloud state is unknown or still stopping:
+                    # transition back to 'off' WITHOUT invoking stop_cloud() or touching session.json!
+                    self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
+                    self.state = 'off'
+                    self.queue_status = ''
+                    self.cond.notify_all()
+                    push_hold = ('preserved', err)
                 else:
                     self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
                     self.state = 'stopping'
@@ -1916,7 +2285,20 @@ class Manager:
                 ready_msg = 'DeepSeek %s 已就绪（%s），空闲自动退租：%s，可立即对话。' % (
                     active_model_gen(), src_txt, idle_txt
                 )
-            self._emit_notify('ready', 'G4 模型已就绪，可立即对话', ready_msg)
+            boot_s = None
+            if self.sess and self.sess.get('t0'):
+                boot_s = max(0.0, time.time() - float(self.sess['t0']))
+            self._notify_all(
+                'ready',
+                'G4 模型已就绪，可立即对话',
+                ready_msg,
+                push_event='ready',
+                push_meta={
+                    'source': src_txt,
+                    'config': self._push_config_summary(),
+                    'boot_s': boot_s,
+                },
+            )
             if self._start_source == 'adopt_external':
                 try:
                     get_scheduler(self).mark_external_g4_ready(endpoint=self._adopted_external_ep)
@@ -1926,9 +2308,24 @@ class Manager:
         if push_hold[0] == 'cancelled':
             log('start cancelled (%s)' % push_hold[1])
             self._stop(push_hold[1])
+        elif push_hold[0] == 'preserved':
+            log('start aborted (preserving existing/unknown cloud state): ' + push_hold[1])
+            self._notify_all(
+                'failed',
+                'G4 启动已避让',
+                '%s（现有云端实例与本地状态均已保留）。' % str(push_hold[1])[:140],
+                push_event='failed',
+                push_meta={'reason': str(push_hold[1])[:120], 'action': '现有云端实例与本地状态均已保留'},
+            )
         else:
             log('start failed: ' + push_hold[1])
-            self._emit_notify('failed', 'G4 启动失败', '启动异常中止：%s（详见脱敏运行日志）。' % str(push_hold[1])[:140])
+            self._notify_all(
+                'failed',
+                'G4 启动失败',
+                '启动异常中止：%s（详见脱敏运行日志）。' % str(push_hold[1])[:140],
+                push_event='failed',
+                push_meta={'reason': str(push_hold[1])[:120], 'action': '启动异常中止，详见控制台脱敏日志'},
+            )
             if self._start_source == 'adopt_external':
                 self._detach_adopted_external('adopt deploy failed')
             else:
@@ -1948,8 +2345,12 @@ class Manager:
             if self.state == 'stopping' or (self.state == 'off' and not os.path.exists(SESSION)):
                 return
             self.state = 'stopping'
+            self._session_epoch += 1
+            self._hb_inflight = False
+            self._hb_inflight_epoch = None
             self._reset_live_telemetry_locked('offline', clear_metrics=True)
             self.cond.notify_all()
+        self.queue.cancel_all_queued('vm_stopped')
         log('stopping the VM (%s)' % reason)
         threading.Thread(target=self._stop, args=(reason,), daemon=True).start()
 
@@ -1957,30 +2358,68 @@ class Manager:
         with self.tlock:
             self.no_tunnel = True
             self._kill_tunnel()
+        self.queue.cancel_all_queued('vm_stopped')
         was_unallocated_stop = False
+        still_active = False
+        stop_state = 'gone'
         try:
             served_cnt = self.served
             clear_nbh = bool(self._last_alloc_safe_clear_nbh and not self._preserve_nbh_on_stop)
-            stop_cloud(
+            still_active = bool(stop_cloud(
                 load_session(),
                 reason,
                 served=served_cnt,
                 clear_nbh=clear_nbh,
                 external_balance_jump=bool(self._external_balance_jump),
-            )
+            ))
             cu, ran = _cache.get('stopped', (None, None))
-            was_unallocated_stop = (cu is None and ran is None)
+            stop_state = str(_cache.get('stop_state') or ('alive' if still_active else 'gone'))
+            was_unallocated_stop = (cu is None and ran is None and not still_active)
             pending_lro_after_cancel = bool(was_unallocated_stop and not clear_nbh)
-            self.last_stop = {'reason': reason, 'cu': cu, 'ran': ran, 'at': time.time()}
-            if (cu is not None or ran is not None) and reason != 'desktop exit':
-                self._emit_notify(
-                    'stopped',
-                    'G4 已退租释放',
-                    '原因：%s · 本次运行 %s，估算 %.2f CU（已停止计费）。' % (reason, mmss(ran or 0), float(cu or 0.0)),
-                )
+            self.last_stop = {
+                'reason': reason,
+                'cu': cu,
+                'ran': ran,
+                'at': time.time(),
+                'still_active': still_active,
+                'stop_state': stop_state,
+            }
+            if reason != 'desktop exit':
+                if still_active:
+                    self._notify_all(
+                        'failed',
+                        'G4 退租未确认，请检查云端状态',
+                        '原因：%s · 当前云端实例状态为 %s（尚未确认释放，本地会话已保留并将自动安全重试）。' % (
+                            reason, '未知/查询失败' if stop_state == 'unknown' else '仍在线'
+                        ),
+                        push_event='failed',
+                        push_meta={
+                            'reason': '%s（云端状态：%s）' % (reason, '未知/查询失败' if stop_state == 'unknown' else '仍在线'),
+                            'action': '尚未确认释放，本地会话已保留并将安全重试',
+                        },
+                    )
+                elif cu is not None or ran is not None:
+                    bal_end = _cache.get('stopped_balance')
+                    if bal_end is None:
+                        bal_end = self.last_balance
+                    self._notify_all(
+                        'stopped',
+                        'G4 已退租释放',
+                        '原因：%s · 本次运行 %s，估算 %.2f CU（已停止计费）。' % (reason, mmss(ran or 0), float(cu or 0.0)),
+                        push_event='stopped',
+                        push_meta={
+                            'reason': reason,
+                            'ran_s': ran,
+                            'cu': cu,
+                            'balance': bal_end,
+                        },
+                    )
         except Exception as e:
             log('stop failed: %r' % e)
         with self.cond:
+            self._session_epoch += 1
+            self._hb_inflight = False
+            self._hb_inflight_epoch = None
             self.state, self.tunnel_ok, self.sess, self.extra_idle_s = 'off', False, None, 0.0
             self.tunnel_state = 'off'
             self._reset_live_telemetry_locked('offline', clear_metrics=True)
@@ -2026,6 +2465,9 @@ class Manager:
         except Exception as exc:
             log('detach adopted external error: %r' % exc, echo=False)
         with self.cond:
+            self._session_epoch += 1
+            self._hb_inflight = False
+            self._hb_inflight_epoch = None
             self.state, self.tunnel_ok, self.sess, self.extra_idle_s = 'off', False, None, 0.0
             self.tunnel_state = 'off'
             self._reset_live_telemetry_locked('offline', clear_metrics=True)
@@ -2061,16 +2503,38 @@ class Manager:
         if self._start_source == 'adopt_external':
             s = load_session()
             if s:
+                if s.get('stopping'):
+                    raise StartError('上一台 G4 退租未确认，请等待释放完成后再接管', preserve_existing=True)
                 cleanup_local(s)
             s, already_booted = self._launch_adopted_external(self._adopt_external_endpoint)
             self._await_ready(s, adopted=already_booted)
             return True
         s = load_session()
-        if session_alive():
+        ep = str((s or {}).get('endpoint') or '').strip()
+        rt = str((s or {}).get('runtime_name') or '').strip()
+        st = _probe_target_session_state(
+            NAME,
+            expected_endpoint=ep,
+            expected_runtime_name=rt,
+            restore_if_missing=bool(s and not s.get('stopping') and (ep or rt)),
+        )
+        if s and s.get('stopping'):
+            if st == 'gone':
+                stop_cloud(s, 'stop confirmed')
+                if not new:
+                    return False
+                s = None
+            else:
+                if new:
+                    raise StartError('上一台 G4 退租状态未确认 (%s)，禁止重复申请新实例' % st, preserve_existing=True)
+                log('pending stop for session %s still unresolved (%s); preserving session.json' % (NAME, st), echo=False)
+                return False
+        if st == 'alive':
             log('session %s is running, adopting it' % NAME)
             s = s or {'name': NAME, 'started': time_utils.format_beijing(), 't0': time.time(), 'stages': {}}
             s['adopted'] = True
             s.pop('stopping', None)
+            s.pop('stop_state', None)
             s['serve'] = me()
             if not alive(s.get('watchdog')):
                 s['watchdog'] = spawn_watchdog(s['t0'])
@@ -2078,6 +2542,12 @@ class Manager:
             self.sess = s
             self.steps += [('allocated', time.time(), None), ('uploaded', time.time(), None)]
             self._await_ready(s, adopted=True)
+        elif st == 'unknown':
+            if not new:
+                if s:
+                    log('cloud session probe returned unknown on adopt; preserving session.json', echo=False)
+                return False
+            raise StartError('无法确认云端实例状态 (unknown)，禁止自动新租或清理本地会话，请稍后重试', preserve_existing=True)
         elif not new:
             if s:
                 cleanup_local(s)
@@ -2194,16 +2664,25 @@ class Manager:
         save_session(s)
         log('adopted external G4 %s (%s), deploying DeepSeek %s' % (adopted_ep or NAME, vram_info, active_model_gen()))
         self.steps.append(('allocated', time.time(), '已接管云端 G4'))
-        self._emit_notify(
+        self._notify_all(
             'allocated',
             '已接管云端 G4，正在部署 DeepSeek',
             '已接管外部 G4 实例 %s（%s），正在上传启动包并加载 DeepSeek %s。' % (
                 adopted_ep or NAME, vram_info, active_model_gen()
             ),
+            push_event='allocated',
+            push_meta={
+                'source': '接管外部 G4',
+                'config': self._push_config_summary(),
+                'adopted': True,
+            },
         )
         bundle = os.path.join(STATE, 'bundle.tgz')
         try:
             build_bundle(bundle)
+            ok_bind, err_bind = _ensure_public_api_target_binding(s)
+            if not ok_bind:
+                raise StartError('bundle upload blocked (target session unverified): ' + err_bind)
             rc, out = colab(['upload', '-s', NAME, bundle, '/content/bundle.tgz'], 120)
         finally:
             try:
@@ -2214,7 +2693,11 @@ class Manager:
             raise StartError('bundle upload failed: ' + out.strip()[-200:])
         self._maybe_upload_build_cache()
         self._check_stop()
-        rc, out = vmx(boot_cmd(envs), 60)
+        rc, out = vmx(
+            boot_cmd(envs), 60,
+            expected_endpoint=str(s.get('endpoint') or ''),
+            expected_runtime_name=str(s.get('runtime_name') or ''),
+        )
         if 'BOOT_STARTED' not in out:
             raise StartError('boot start failed: ' + out.strip()[-300:])
         self._stage(s, 'boot_started', t_vm)
@@ -2282,6 +2765,10 @@ class Manager:
                 have_fp = f.read().strip()
             if want_fp != have_fp:
                 return
+            ok_bind, err_bind = _ensure_public_api_target_binding(self.sess)
+            if not ok_bind:
+                log('build cache upload skipped (target session unverified): %s' % err_bind, echo=False)
+                return
             rc1, _ = colab(['upload', '-s', NAME, BUILD_CACHE_TGZ, '/content/llama_cache.tgz'], 180)
             rc2, _ = colab(['upload', '-s', NAME, BUILD_CACHE_SHA, '/content/llama_cache.sha256'], 60)
             if rc1 == 0 and rc2 == 0:
@@ -2300,10 +2787,14 @@ class Manager:
             except OSError:
                 pass
         try:
-            rc, out = vmx('test -s /content/res/llama_built.tgz && echo HAS_CACHE || echo NO_CACHE', 30)
+            rc, out = vmx('test -s /content/res/llama_built.tgz && echo HAS_CACHE || echo NO_CACHE', 30, allow_auth_retry=True)
             if rc != 0 or 'HAS_CACHE' not in (out or ''):
                 return
             os.makedirs(CACHE_DIR, exist_ok=True)
+            ok_bind, err_bind = _ensure_public_api_target_binding(self.sess)
+            if not ok_bind:
+                log('build cache save skipped (target session unverified): %s' % err_bind, echo=False)
+                return
             rc1, _ = colab(['download', '-s', NAME, '/content/res/llama_built.tgz', BUILD_CACHE_TGZ], 180)
             rc2, _ = colab(['download', '-s', NAME, '/content/res/llama_built.sha256', BUILD_CACHE_SHA], 60)
             if rc1 == 0 and rc2 == 0:
@@ -2371,16 +2862,25 @@ class Manager:
         t0 = t_vm
         log('G4 allocated after %.0f s' % s['stages']['allocated'])
         self.steps.append(('allocated', time.time(), 'G4 GPU allocated'))
-        self._emit_notify(
+        self._notify_all(
             'allocated',
             '已抢到 G4 显卡，正在冷启动',
             '%s已成功分配 96GB G4（耗时 %.0f 秒），正在加载 DeepSeek %s，约 4 分钟后可用。' % (
                 self._source_label(), alloc_s, active_model_gen()
             ),
+            push_event='allocated',
+            push_meta={
+                'source': self._source_label(),
+                'config': self._push_config_summary(),
+                'alloc_s': alloc_s,
+            },
         )
         bundle = os.path.join(STATE, 'bundle.tgz')
         try:
             build_bundle(bundle)
+            ok_bind, err_bind = _ensure_public_api_target_binding(s)
+            if not ok_bind:
+                raise StartError('bundle upload blocked (target session unverified): ' + err_bind)
             rc, out = colab(['upload', '-s', NAME, bundle, '/content/bundle.tgz'], 120)
         finally:
             try:
@@ -2391,7 +2891,11 @@ class Manager:
             raise StartError('bundle upload failed: ' + out.strip()[-200:])
         self._maybe_upload_build_cache()
         self._check_stop()
-        rc, out = vmx(boot_cmd(envs), 60)
+        rc, out = vmx(
+            boot_cmd(envs), 60,
+            expected_endpoint=str(s.get('endpoint') or ''),
+            expected_runtime_name=str(s.get('runtime_name') or ''),
+        )
         if 'BOOT_STARTED' not in out:
             raise StartError('boot start failed: ' + out.strip()[-300:])
         self._stage(s, 'boot_started', t0)
@@ -2400,6 +2904,7 @@ class Manager:
         return s
 
     def _await_ready(self, s, adopted):
+        was_adopted = bool(adopted or (isinstance(s, dict) and s.get('adopted')) or self._start_source == 'adopt')
         t0, seen, fails, spawns, next_tl, box = time.time(), 0, 0, 0, time.time(), None
         base = s.get('t0', t0) + s.get('stages', {}).get('boot_started', 0)
         kill_rec(s.get('tunnel'))
@@ -2415,17 +2920,39 @@ class Manager:
                 if adopted and rc == 0 and not lines:
                     raise StartError('running session %s has no boot timeline' % NAME)
                 adopted, fails = False, (0 if rc == 0 else fails + 1)
-                if fails >= 5 and not session_alive():
+                if fails >= 5 and _probe_target_session_state(
+                    NAME, expected_endpoint=str(s.get('endpoint') or ''), expected_runtime_name=str(s.get('runtime_name') or '')
+                ) == 'gone':
                     raise StartError('the VM disappeared during boot')
                 seen = self._take(lines, seen, base)
                 bad = [l for l in lines if re.search(r'FAILED|died|GUARD', l)]
                 if bad:
                     raise StartError('boot failed on VM: ' + bad[0])
             if self.tunnel is None or self.tunnel.poll() is not None:
-                if spawns and (spawns >= 5 or not session_alive()):
-                    raise StartError('tunnel kept failing or the VM disappeared during boot')
+                if spawns:
+                    probe_st = _probe_target_session_state(
+                        NAME, expected_endpoint=str(s.get('endpoint') or ''), expected_runtime_name=str(s.get('runtime_name') or '')
+                    )
+                    if probe_st == 'gone':
+                        raise StartError('the VM disappeared during boot')
+                    if spawns >= 5:
+                        raise StartError(
+                            'tunnel kept failing during boot',
+                            preserve_existing=was_adopted,
+                        )
                 self._kill_tunnel()
-                self._spawn_tunnel(s)
+                try:
+                    self._spawn_tunnel(s)
+                except StartError as exc:
+                    if self.no_tunnel or self.stop_reason or not getattr(exc, 'preserve_existing', False):
+                        raise
+                    spawns += 1
+                    if spawns >= 5:
+                        raise
+                    log('tunnel spawn attempt #%d deferred (%s); retrying gently' % (spawns, exc), echo=False)
+                    self._check_stop()
+                    time.sleep(min(5.0, max(0.2, HEALTH_S)))
+                    continue
                 spawns += 1
             elif tunnel_health(self.port, timeout=5):
                 rc, out = vm_timeline()
@@ -2436,7 +2963,13 @@ class Manager:
                 return
             self._check_stop()
             time.sleep(HEALTH_S)
-        raise StartError('boot did not finish in %d min' % (BOOT_TIMEOUT // 60))
+        timeout_preserve = False
+        if was_adopted:
+            probe_to = _probe_target_session_state(
+                NAME, expected_endpoint=str(s.get('endpoint') or ''), expected_runtime_name=str(s.get('runtime_name') or '')
+            )
+            timeout_preserve = (probe_to != 'gone')
+        raise StartError('boot did not finish in %d min' % (BOOT_TIMEOUT // 60), preserve_existing=timeout_preserve)
 
     def _take(self, lines, seen, base):
         for l in lines[seen:]:
@@ -2450,6 +2983,13 @@ class Manager:
     def _spawn_tunnel(self, s):
         if not os.environ.get('LLM_SSH_CMD'):
             harden_ssh_key_permissions(SSH_KEY)
+            ok_bind, err_bind = _ensure_public_api_target_binding(s)
+            if not ok_bind:
+                is_existing_adopted = bool((isinstance(s, dict) and s.get('adopted')) or self._start_source == 'adopt')
+                raise StartError(
+                    'cannot open ssh tunnel: target session unverified (%s)' % err_bind,
+                    preserve_existing=is_existing_adopted,
+                )
         port = pick_port()
         with self.tlock:
             if self.no_tunnel:
@@ -2479,7 +3019,13 @@ class Manager:
                 kill_tree(p.pid, hard=True)
 
     def _tunnel_up(self, s):
-        self._spawn_tunnel(s)
+        try:
+            self._spawn_tunnel(s)
+        except StartError as exc:
+            if self.no_tunnel or self.stop_reason:
+                raise
+            log('tunnel spawn deferred: %s' % exc, echo=False)
+            return False
         t1 = time.time()
         while time.time() - t1 < 60:
             if tunnel_liveness(self.port, timeout=4) or tunnel_health(self.port, timeout=5):
@@ -2505,18 +3051,24 @@ class Manager:
         try:
             log('tunnel exited, checking cloud session state')
             s = self.sess or load_session() or {'name': NAME}
+            rep_ep = str(s.get('endpoint') or '').strip()
+            rep_rt = str(s.get('runtime_name') or '').strip()
             attempt = 0
             while True:
                 with self.cond:
                     if self.state != 'ready' or self.closing or self.stop_reason:
                         return
-                probe = probe_session_state()
+                probe = _probe_target_session_state(
+                    NAME, expected_endpoint=rep_ep, expected_runtime_name=rep_rt, restore_if_missing=bool(rep_ep or rep_rt)
+                )
                 self.last_session_probe = probe
                 if probe == 'gone':
                     log('tunnel repair: cloud session appears gone, confirming with second probe')
                     if not self._sleep_while_ready(self._repair_gone_confirm_s):
                         return
-                    probe2 = probe_session_state()
+                    probe2 = _probe_target_session_state(
+                        NAME, expected_endpoint=rep_ep, expected_runtime_name=rep_rt, restore_if_missing=bool(rep_ep or rep_rt)
+                    )
                     self.last_session_probe = probe2
                     if probe2 == 'gone':
                         self.tunnel_state = 'down'
@@ -2581,6 +3133,10 @@ class Manager:
             self._fetched_crash_key = None
             self._fetching_crash_key = None
             self._last_low_ram_warn_ts = 0.0
+            self._last_crit_ram_warn_ts = 0.0
+            self._saved_low_ram_snapshot = False
+            self._hb_inflight = False
+            self._hb_retry_after = 0.0
         if reason in ('ready', 'offline'):
             self._external_balance_jump = False
         self.live_decode.reset(reason)
@@ -2619,6 +3175,12 @@ class Manager:
             except Exception:
                 rep = None
             saved = append_crash_report(rep) if rep else None
+            if rep and not saved:
+                with self.cond:
+                    if self._fetching_crash_key == crash_key:
+                        self._fetching_crash_key = None
+                log('VM crash report #%s local save failed; skipping fetched flag, success notify, and VM ACK' % rep.get('crash_id'))
+                return
             with self.cond:
                 if self._fetching_crash_key == crash_key:
                     self._fetching_crash_key = None
@@ -2632,15 +3194,29 @@ class Manager:
                         'meminfo_gib': saved.get('meminfo_gib'),
                     }
             if saved:
+                cid = saved.get('crash_id')
+                if cid is not None:
+                    try:
+                        acked = ack_vm_crash_report(port, cid, timeout=3.0)
+                        if not acked:
+                            log('VM crash report #%s saved locally, but VM ACK failed (bounded grace will still expire)' % cid, echo=False)
+                    except Exception:
+                        pass
                 log(_format_crash_log_summary(saved))
                 cause = str(saved.get('classified_cause') or 'unknown')
                 up_s = float(saved.get('boot_uptime_s') or 0.0)
-                self._emit_notify(
+                self._notify_all(
                     'failed',
                     '云端推理异常已留证并即将退租',
                     '检测到 llama-server 崩溃（原因：%s，运行时长 %d:%02d）；脱敏诊断快照已自动回传至控制台日志页，云端死人开关将立即释放 G4 止损。' % (
                         cause, int(up_s // 60), int(up_s % 60),
                     ),
+                    push_event='failed',
+                    push_meta={
+                        'reason': 'llama-server 崩溃（%s）' % cause,
+                        'uptime_s': up_s,
+                        'action': '诊断快照已回传，死人开关将自动释放止损',
+                    },
                 )
 
         threading.Thread(target=_run, daemon=True).start()
@@ -2659,54 +3235,219 @@ class Manager:
             m = None
             err_reason = 'fetch_failed'
             try:
-                m = fetch_vm_metrics(port, timeout=2.0)
-            except Exception:
-                m = None
-                err_reason = 'fetch_exception'
-            log_msgs = []
-            pull_crash_key = None
-            with self.cond:
-                if self._metrics_polling_epoch == epoch:
-                    self._metrics_polling_epoch = None
-                    self._metrics_polling = False
-                if self._metrics_epoch != epoch or self.state != 'ready' or not self.tunnel_ok or self.port != port:
-                    return
-                if m is not None:
-                    self.vm_metrics = m
-                    self.live_decode.ingest_slots(m.get('slots'))
+                try:
+                    m = fetch_vm_metrics(port, timeout=2.0)
+                except Exception:
+                    m = None
+                    err_reason = 'fetch_exception'
+                log_msgs = []
+                pull_crash_key = None
+                pressure_snapshot = None
+                low_ram_push = None
+                with self.cond:
+                    if self._metrics_epoch != epoch or self.state != 'ready' or not self.tunnel_ok or self.port != port:
+                        return
+                    if m is not None:
+                        self.vm_metrics = m
+                        self.live_decode.ingest_slots(m.get('slots'))
 
-                    cm = m.get('crash_meta') if isinstance(m.get('crash_meta'), dict) else None
-                    if cm and int(cm.get('crash_id') or 0) > 0:
-                        sess_t0 = round(float((self.sess or {}).get('t0') or 0.0), 1)
-                        ckey = (sess_t0, int(cm['crash_id']))
-                        if ckey != self._fetched_crash_key and ckey != self._fetching_crash_key:
-                            self._fetching_crash_key = ckey
-                            pull_crash_key = ckey
+                        cm = m.get('crash_meta') if isinstance(m.get('crash_meta'), dict) else None
+                        if cm and int(cm.get('crash_id') or 0) > 0:
+                            sess_t0 = round(float((self.sess or {}).get('t0') or 0.0), 1)
+                            ckey = (sess_t0, int(cm['crash_id']))
+                            if ckey != self._fetched_crash_key and ckey != self._fetching_crash_key:
+                                self._fetching_crash_key = ckey
+                                pull_crash_key = ckey
 
-                    cpu = m.get('cpu') if isinstance(m.get('cpu'), dict) else None
-                    if cpu and cpu.get('mem_avail_gib') is not None:
-                        try:
-                            avail_g = float(cpu['mem_avail_gib'])
-                            now_w = time.time()
-                            if avail_g < 4.0 and (now_w - self._last_low_ram_warn_ts) >= 300.0:
-                                self._last_low_ram_warn_ts = now_w
-                                log_msgs.append(
-                                    'VM low RAM warning: avail=%.2f GiB (used=%s/%s GiB, shmem=%s GiB, mlocked=%s GiB)' % (
-                                        avail_g, cpu.get('mem_used_gib'), cpu.get('mem_total_gib'),
-                                        cpu.get('shmem_gib', '?'), cpu.get('mlocked_gib', '?'),
+                        cpu = m.get('cpu') if isinstance(m.get('cpu'), dict) else None
+                        if cpu and cpu.get('mem_avail_gib') is not None:
+                            try:
+                                avail_g = float(cpu['mem_avail_gib'])
+                                now_w = time.time()
+                                top_p = cpu.get('top_procs') if isinstance(cpu.get('top_procs'), list) else []
+                                top_fmt = ', '.join(
+                                    '%s(pid=%s,anon=%.0fM,shmem=%.0fM)' % (
+                                        p.get('name', '?'), p.get('pid', '?'),
+                                        float(p.get('anon_mib') or 0.0), float(p.get('shmem_mib') or 0.0),
                                     )
+                                    for p in top_p[:6] if isinstance(p, dict)
                                 )
-                        except (TypeError, ValueError):
-                            pass
-                else:
-                    self.live_decode.record_error(err_reason)
+                                if avail_g < 1.5 and (now_w - self._last_crit_ram_warn_ts) >= 120.0:
+                                    self._last_crit_ram_warn_ts = now_w
+                                    self._last_low_ram_warn_ts = now_w
+                                    log_msgs.append(
+                                        'VM CRITICAL low RAM: avail=%.2f GiB (used=%s/%s GiB, shmem=%s GiB)%s' % (
+                                            avail_g, cpu.get('mem_used_gib'), cpu.get('mem_total_gib'),
+                                            cpu.get('shmem_gib', '?'),
+                                            (' top_procs=[%s]' % top_fmt) if top_fmt else '',
+                                        )
+                                    )
+                                    low_ram_push = {
+                                        'critical': True,
+                                        'avail_gib': round(avail_g, 2),
+                                        'total_gib': cpu.get('mem_total_gib'),
+                                        'shmem_gib': cpu.get('shmem_gib'),
+                                        'mlocked_gib': cpu.get('mlocked_gib'),
+                                    }
+                                    if not self._saved_low_ram_snapshot:
+                                        self._saved_low_ram_snapshot = True
+                                        sess_t0 = float((self.sess or {}).get('t0') or now_w)
+                                        proc_lines = [
+                                            '[pre-OOM /proc] %s pid=%s anon=%.1fMiB shmem=%.1fMiB rss=%.1fMiB' % (
+                                                p.get('name', '?'), p.get('pid', '?'),
+                                                float(p.get('anon_mib') or 0.0), float(p.get('shmem_mib') or 0.0),
+                                                float(p.get('rss_mib') or 0.0),
+                                            )
+                                            for p in top_p[:8] if isinstance(p, dict)
+                                        ]
+                                        pressure_snapshot = {
+                                            'crash_id': 0,
+                                            'at': time_utils.format_beijing(now_w),
+                                            'ts': round(now_w, 2),
+                                            'boot_uptime_s': round(max(0.0, now_w - sess_t0), 1),
+                                            'classified_cause': 'low_ram_pressure',
+                                            'meminfo_gib': {
+                                                'MemAvailable': round(avail_g, 2),
+                                                'Shmem': cpu.get('shmem_gib'),
+                                                'Mlocked': cpu.get('mlocked_gib'),
+                                            },
+                                            'dmesg_hits': proc_lines or ['avail=%.2f GiB (<1.5 GiB pre-OOM alert)' % avail_g],
+                                        }
+                                elif avail_g < 4.0 and (now_w - self._last_low_ram_warn_ts) >= 300.0:
+                                    self._last_low_ram_warn_ts = now_w
+                                    log_msgs.append(
+                                        'VM low RAM warning: avail=%.2f GiB (used=%s/%s GiB, shmem=%s GiB, mlocked=%s GiB)' % (
+                                            avail_g, cpu.get('mem_used_gib'), cpu.get('mem_total_gib'),
+                                            cpu.get('shmem_gib', '?'), cpu.get('mlocked_gib', '?'),
+                                        )
+                                    )
+                                    low_ram_push = {
+                                        'critical': False,
+                                        'avail_gib': round(avail_g, 2),
+                                        'total_gib': cpu.get('mem_total_gib'),
+                                        'shmem_gib': cpu.get('shmem_gib'),
+                                        'mlocked_gib': cpu.get('mlocked_gib'),
+                                    }
+                            except (TypeError, ValueError):
+                                pass
+                    else:
+                        self.live_decode.record_error(err_reason)
 
-            for lm in log_msgs:
-                log(lm)
-            if pull_crash_key is not None:
-                self._pull_crash_report_async(port, epoch, pull_crash_key)
+                for lm in log_msgs:
+                    log(lm)
+                if low_ram_push is not None:
+                    try:
+                        get_pushplus().dispatch_async(
+                            'low_ram',
+                            'VM 内存严重告急' if low_ram_push.get('critical') else 'VM 可用内存偏低',
+                            meta=low_ram_push,
+                            dedup_key='critical' if low_ram_push.get('critical') else 'warn',
+                        )
+                    except Exception:
+                        pass
+                if pressure_snapshot is not None:
+                    if not append_crash_report(pressure_snapshot):
+                        log('pre-OOM low_ram_pressure snapshot save failed', echo=False)
+                        with self.cond:
+                            if self._metrics_epoch == epoch:
+                                self._saved_low_ram_snapshot = False
+                if pull_crash_key is not None:
+                    self._pull_crash_report_async(port, epoch, pull_crash_key)
+            finally:
+                with self.cond:
+                    if self._metrics_polling_epoch == epoch:
+                        self._metrics_polling_epoch = None
+                        self._metrics_polling = False
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _send_kernel_heartbeat_async(self):
+        """Send non-blocking 10-min Colab kernel keepalive via Public-API-safe vmx; epoch-guarded & rc-checked."""
+        with self.cond:
+            if self._hb_inflight or self.state != 'ready':
+                return False
+            sess_epoch = self._session_epoch
+            s_cur = self.sess or {}
+            ep = str(s_cur.get('endpoint') or '').strip() if isinstance(s_cur, dict) else ''
+            rt = str(s_cur.get('runtime_name') or '').strip() if isinstance(s_cur, dict) else ''
+            self._hb_inflight = True
+            self._hb_inflight_epoch = sess_epoch
+
+        def _run_hb():
+            rc, out = -1, ''
+            try:
+                try:
+                    rc, out = vmx(
+                        'date +%s > /content/res/host_heartbeat',
+                        20,
+                        allow_auth_retry=True,
+                        expected_endpoint=ep,
+                        expected_runtime_name=rt,
+                    )
+                except Exception as exc:
+                    rc, out = -1, str(exc)
+                if rc != 0:
+                    snippet = str(out or '').strip().splitlines()[-1:] or ['']
+                    log('host kernel heartbeat failed (rc=%s), retrying in 60s: %s' % (rc, snippet[0][:160]), echo=False)
+            finally:
+                now_done = time.time()
+                with self.cond:
+                    if self._hb_inflight_epoch == sess_epoch:
+                        self._hb_inflight = False
+                        self._hb_inflight_epoch = None
+                    if self._session_epoch != sess_epoch or self.state != 'ready':
+                        return
+                    if rc == 0:
+                        self.last_heartbeat = now_done
+                        self._hb_retry_after = 0.0
+                    else:
+                        self._hb_retry_after = now_done + 60.0
+
+        threading.Thread(target=_run_hb, daemon=True).start()
+        return True
+
+    def _poll_usage_async(self):
+        """Sample live Google Colab balance/rate off-thread; strictly discards stale cross-epoch results."""
+        with self.cond:
+            if self.state != 'ready':
+                return False
+            sess_epoch = self._session_epoch
+
+        def _poll_usage():
+            try:
+                bal_u, rate_u = usage()
+                jump_msg = None
+                with self.cond:
+                    if self._session_epoch != sess_epoch or self.state != 'ready':
+                        return
+                    if bal_u is not None:
+                        if self.live_balance is not None and (float(self.live_balance) - float(bal_u)) > 30.0:
+                            self._external_balance_jump = True
+                            jump_msg = 'detected external CU balance drop (%.2f -> %.2f CU in one poll); excluding from session cost estimate' % (
+                                float(self.live_balance), float(bal_u)
+                            )
+                        self.last_balance = bal_u
+                        self.last_balance_ts = time.time()
+                        self.live_balance = bal_u
+                    if rate_u is not None and rate_u > 0.2:
+                        self.live_cu_rate = float(rate_u)
+                        self._rate_samples.append(float(rate_u))
+                        if len(self._rate_samples) > 120:
+                            self._rate_samples = self._rate_samples[-120:]
+                        avg_r = round(sum(self._rate_samples) / len(self._rate_samples), 2)
+                        if self.sess is not None:
+                            self.sess['observed_rate_cu_per_hour'] = avg_r
+                            try:
+                                save_session(self.sess)
+                            except Exception:
+                                pass
+                if jump_msg:
+                    log(jump_msg, echo=False)
+            except Exception:
+                pass
+
+        threading.Thread(target=_poll_usage, daemon=True).start()
+        return True
 
     def monitor(self):
         last_log_prune = 0.0
@@ -2723,34 +3464,44 @@ class Manager:
                 st, s, p = self.state, self.sess, self.tunnel
                 local_last = self.last_activity
                 last_hb = self.last_heartbeat
+                hb_retry_after = self._hb_retry_after
                 last_vp = self.last_vm_poll
+                vm_m = self.vm_metrics
+                tun_ok = self.tunnel_ok
             if st in ('starting', 'ready') and s and s.get('t0') and now > s['t0'] + MAX_HOURS * 3600:
                 self.request_stop('hard stop after %.2f h' % MAX_HOURS)
             elif st == 'ready':
                 idle_s = now - local_last
-                # Fuse VM-direct tunnel activity every 60s when running real Colab CLI
+                # Fuse VM-direct tunnel activity every 60s: prefer live SSH /_gate/metrics (zero colab exec calls)
                 if not os.environ.get('LLM_COLAB') and now - last_vp >= 60.0:
                     self.last_vm_poll = now
-                    try:
-                        rc, out = vmx('cat /content/res/activity.json 2>/dev/null', 20)
-                        if rc == 0:
-                            vm_act = wd_mod.parse_vm_activity(out)
-                            fused_idle = wd_mod.effective_idle_seconds(now, local_last, vm_act)
-                            if fused_idle < idle_s:
-                                with self.cond:
-                                    self.last_activity = now - fused_idle
-                                idle_s = fused_idle
-                    except Exception:
-                        pass
-                # Send compliant activity-coupled kernel heartbeat every 10 min (or continuously when idle stop is off)
+                    vm_act = None
+                    if tun_ok and isinstance(vm_m, dict) and (now - float(vm_m.get('ts') or 0.0)) < 15.0:
+                        g_info = vm_m.get('gate') if isinstance(vm_m.get('gate'), dict) else {}
+                        if g_info.get('last_active_ts'):
+                            vm_act = {'last_active_ts': g_info['last_active_ts']}
+                    if vm_act is None:
+                        try:
+                            rc, out = vmx('cat /content/res/activity.json 2>/dev/null || true', 20, allow_auth_retry=True)
+                            if rc == 0:
+                                vm_act = wd_mod.parse_vm_activity(out)
+                        except Exception:
+                            vm_act = None
+                    if vm_act:
+                        fused_idle = wd_mod.effective_idle_seconds(now, local_last, vm_act)
+                        if fused_idle < idle_s:
+                            with self.cond:
+                                self.last_activity = now - fused_idle
+                            idle_s = fused_idle
+                # Send compliant activity-coupled kernel heartbeat every 10 min (non-blocking, rc-checked)
                 em = effective_idle_min()
                 hb_idle_min = 0.0 if em <= 0 else (em + self.extra_idle_s / 60.0)
-                if not os.environ.get('LLM_COLAB') and wd_mod.should_send_host_heartbeat(now, last_hb, idle_s, hb_idle_min):
-                    self.last_heartbeat = now
-                    try:
-                        vmx('date +%s > /content/res/host_heartbeat', 20)
-                    except Exception:
-                        pass
+                if (
+                    not os.environ.get('LLM_COLAB')
+                    and now >= hb_retry_after
+                    and wd_mod.should_send_host_heartbeat(now, last_hb, idle_s, hb_idle_min)
+                ):
+                    self._send_kernel_heartbeat_async()
                 idle_lim_s = self._effective_idle_limit_s()
                 if idle_lim_s > 0:
                     self.request_stop('idle %.1f min' % (idle_lim_s / 60.0), only_idle=True)
@@ -2771,54 +3522,50 @@ class Manager:
                     if self.tunnel_ok and now - self._last_metrics_poll >= self._metrics_poll_interval_s:
                         self._last_metrics_poll = now
                         self._poll_vm_metrics_async()
-                    # Proactively refresh sessions.json runtime proxy token via Public API every 30 min
-                    # so colab ssh / exec on 0.8.1 always see a fresh token without hitting legacy /tun/m/assignments.
-                    if now - self._last_token_refresh >= 1800.0:
+                    # Proactively refresh sessions.json runtime proxy token via Public API every 15 min
+                    # (and restore if pruned) so colab ssh / exec always hold a fresh token (>45m left).
+                    if now - self._last_token_refresh >= 900.0:
                         self._last_token_refresh = now
                         cp = _public_api_colab_py()
                         if cp:
-                            threading.Thread(
-                                target=g4_allocator.run_list_runtimes_subprocess,
-                                args=(cp, NAME, 30),
-                                daemon=True,
-                            ).start()
+                            with self.cond:
+                                tok_epoch = self._session_epoch
+                                ep_ref = str((self.sess or {}).get('endpoint') or '').strip()
+                                rt_ref = str((self.sess or {}).get('runtime_name') or '').strip()
+
+                            def _refresh_tok():
+                                with self.cond:
+                                    if self._session_epoch != tok_epoch or self.state != 'ready':
+                                        return
+                                g4_allocator.run_list_runtimes_subprocess(
+                                    colab_py=cp,
+                                    session_name=NAME,
+                                    timeout=30,
+                                    expected_endpoint=ep_ref,
+                                    expected_runtime_name=rt_ref,
+                                    restore_if_missing=bool(ep_ref or rt_ref),
+                                    refresh_token=True,
+                                )
+
+                            threading.Thread(target=_refresh_tok, daemon=True).start()
                     # Sample live Google Colab consumption rate (CU/h) & balance every 5 min while running
                     if now - self._last_usage_poll >= 300.0:
                         self._last_usage_poll = now
-                        def _poll_usage():
-                            try:
-                                bal_u, rate_u = usage()
-                                jump_msg = None
-                                with self.cond:
-                                    if bal_u is not None:
-                                        if self.live_balance is not None and (float(self.live_balance) - float(bal_u)) > 30.0:
-                                            self._external_balance_jump = True
-                                            jump_msg = 'detected external CU balance drop (%.2f -> %.2f CU in one poll); excluding from session cost estimate' % (
-                                                float(self.live_balance), float(bal_u)
-                                            )
-                                        self.last_balance = bal_u
-                                        self.last_balance_ts = time.time()
-                                        self.live_balance = bal_u
-                                    if rate_u is not None and rate_u > 0.2:
-                                        self.live_cu_rate = float(rate_u)
-                                        self._rate_samples.append(float(rate_u))
-                                        if len(self._rate_samples) > 120:
-                                            self._rate_samples = self._rate_samples[-120:]
-                                        avg_r = round(sum(self._rate_samples) / len(self._rate_samples), 2)
-                                        if self.sess is not None:
-                                            self.sess['observed_rate_cu_per_hour'] = avg_r
-                                            try:
-                                                save_session(self.sess)
-                                            except Exception:
-                                                pass
-                                if jump_msg:
-                                    log(jump_msg, echo=False)
-                            except Exception:
-                                pass
-                        threading.Thread(target=_poll_usage, daemon=True).start()
-            elif st == 'off' and os.path.exists(SESSION) and now - self.last_retry > 60:
-                self.last_retry = now
-                self.request_stop('retrying the stop')
+                        self._poll_usage_async()
+            elif st == 'off' and os.path.exists(SESSION):
+                s_rem = load_session() or {}
+                if s_rem.get('stopping'):
+                    attempts_rem = int(s_rem.get('stop_attempts') or 0)
+                    backoff_rem = min(300.0, 60.0 * (2 ** min(attempts_rem, 3)))
+                    if now - self.last_retry > backoff_rem:
+                        self.last_retry = now
+                        self.request_stop('retrying the stop')
+                elif s_rem.get('t0') and now > s_rem['t0'] + MAX_HOURS * 3600:
+                    self.last_retry = now
+                    self.request_stop('hard stop after %.2f h' % MAX_HOURS)
+                elif now - self.last_retry > 60.0:
+                    self.last_retry = now
+                    self.adopt()
             elif st == 'off' and not os.environ.get('LLM_COLAB') and now - self._last_orphan_scan >= 45.0:
                 self._last_orphan_scan = now
                 self.refresh_orphans_async()
@@ -3137,6 +3884,9 @@ class Handler(BaseHTTPRequestHandler):
             'save_hf_token': lambda tok: accel_mod.save_hf_token(STATE, tok),
             'test_hf_token': lambda tok='': accel_mod.test_hf_token(tok, state_dir=STATE),
             'test_cache_url': lambda url='': accel_mod.test_cache_url(url or str(SETTINGS.get('build_cache_url') or '')),
+            'get_pushplus_status': lambda: get_pushplus().status(),
+            'save_pushplus_token': lambda tok: pushplus_mod.save_pushplus_token(STATE, tok),
+            'test_pushplus': lambda **kw: get_pushplus().send_test(**kw),
             'desktop_mode': bool(getattr(self.server, 'desktop_mode', False)),
             'desktop_unlock_token': str(getattr(self.server, 'desktop_unlock_token', '') or ''),
             'on_window_show': getattr(self.server, 'on_window_show', None),
@@ -3233,16 +3983,26 @@ class Handler(BaseHTTPRequestHandler):
         if body is None and path in ('/', '/index.html', '/styles.css', '/app.js', '/favicon.ico') and os.path.isfile(os.path.join(admin_gw.UI_DIR, 'index.html')):
             return admin_gw.serve_static_ui(self, path)
 
-        if body is None and mgr.ready():
-            return self.forward(None)
-        if body is not None and mgr.enter():
-            try:
-                return self.forward(body)
-            finally:
-                mgr.leave()
-        if path in ('/health', '/v1/health'):
+        if path in ('/health', '/v1/health') and body is None:
+            if mgr.ready():
+                return self.send_json(200, {'status': 'ok'})
             return self.send_json(503, dict(error_obj(503, 'gpu vm %s' % mgr.state), status=mgr.state))
-        self.fail(503, 'gpu vm %s; a POST to /v1/... starts it' % mgr.state)
+
+        if path.startswith('/_gate/'):
+            return self.fail(403, 'internal gate endpoint is not exposed', obj=error_obj(403, 'internal gate endpoint is not exposed', 'permission_error'))
+
+        if body is None and path.startswith('/v1/'):
+            if not self.authed():
+                return
+            if mgr.ready():
+                return self.forward(None)
+            return self.fail(503, 'gpu vm %s; a POST to /v1/... starts it' % mgr.state)
+
+        return self.fail(
+            404,
+            'route not found; use OpenAI-compatible /v1/* endpoints',
+            obj=error_obj(404, 'route not found; use OpenAI-compatible /v1/* endpoints', 'not_found_error'),
+        )
 
     def _make_meta(self, status, outcome, req_id='', model='', queue_ms=0.0, ttft_ms=None, tokens=None, tok_per_s=None, reason=''):
         return {
@@ -3309,6 +4069,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.fail(503, err, sse=True)
                     return self._make_meta(503, 'cold_start_failed', req_id=req_id, model=model, reason=err[:120])
 
+        with mgr.cond:
+            req_session_epoch = mgr._session_epoch
         sse_state = {'started': sse_started, 'last_beat': time.time(), 'wait_t0': time.time()}
         if not use_queue:
             try:
@@ -3354,6 +4116,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._make_meta(504, 'queue_timeout', req_id=req_id, model=model, queue_ms=mgr.queue.queue_timeout_s * 1000.0, reason='queue_timeout')
 
         queue_ms = float(q_val or 0.0)
+        with mgr.cond:
+            same_gpu_ready = (mgr.ready() and mgr._session_epoch == req_session_epoch)
+        if not same_gpu_ready:
+            mgr.queue.release(ireq, outcome='client_cancelled', queue_ms=queue_ms)
+            mgr.leave(served=0)
+            self.fail(
+                503,
+                'GPU session stopped or changed while request was queued (not migrated, req=%s)' % req_id,
+                sse=sse_state['started'],
+                extra_headers={'X-Request-Id': req_id},
+            )
+            return self._make_meta(503, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms, reason='vm_stopped_while_queued')
+
         meta = self._make_meta(500, 'internal_error', req_id=req_id, model=model, queue_ms=queue_ms)
         try:
             meta = self.forward(
@@ -3562,90 +4337,150 @@ class Handler(BaseHTTPRequestHandler):
         return bytes(tail)
 
     def pipe_stream(self, resp, conn, chunked, stream=False, sse_state=None, ireq=None, req_id='', model='', queue_ms=0.0, t_sent=None, up_sock=None):
-        """Stream upstream chunks verbatim with active client-disconnect propagation & delayed SSE keepalive."""
+        """Stream upstream chunks verbatim with cancellable reader, disconnect propagation & delayed SSE keepalive."""
         t_sent = t_sent or time.time()
         q_chunks = queue.Queue(maxsize=32)
+        stop_evt = threading.Event()
+        clean_eof = False
+
+        def _put_or_stop(item):
+            while not stop_evt.is_set():
+                try:
+                    q_chunks.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def _reader():
             try:
-                while True:
+                while not stop_evt.is_set():
                     data = resp.read1(65536) if chunked else resp.read(65536)
-                    if not data:
-                        q_chunks.put(('eof', None))
+                    if stop_evt.is_set():
                         return
-                    q_chunks.put(('data', data))
+                    if not data:
+                        _put_or_stop(('eof', None))
+                        return
+                    if not _put_or_stop(('data', data)):
+                        return
             except BaseException as exc:
-                q_chunks.put(('err', exc))
+                if not stop_evt.is_set():
+                    _put_or_stop(('err', exc))
 
-        threading.Thread(target=_reader, daemon=True).start()
+        reader_t = threading.Thread(target=_reader, daemon=True)
+        reader_t.start()
         is_sse_resp = bool(stream and 'text/event-stream' in str(resp.getheader('Content-Type') or '').lower())
         sse_tracker = iq_mod.SseStreamTracker() if is_sse_resp else None
         ttft_ms = None
         tail = bytearray()
         stream_active = False
 
-        while True:
-            try:
-                kind, payload = q_chunks.get(timeout=0.25)
-            except queue.Empty:
-                if (ireq is not None and ireq.cancel_event.is_set()) or iq_mod.is_client_socket_disconnected(self.connection):
-                    self._abort_upstream(conn, up_sock, resp)
-                    self.close_connection = True
-                    return self._make_meta(
-                        499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms,
-                        ttft_ms=ttft_ms, reason='client_disconnected_streaming' if stream_active else 'client_disconnected_prefill',
-                    )
-                if stream and sse_state is not None:
-                    now_b = time.time()
-                    elapsed_b = now_b - sse_state['wait_t0']
-                    need_beat = (
-                        (not stream_active and elapsed_b >= SSE_KEEPALIVE_DELAY_S and (now_b - sse_state['last_beat']) >= SSE_KEEPALIVE_INTERVAL_S)
-                        or (not stream_active and elapsed_b >= SSE_KEEPALIVE_DELAY_S and sse_state['last_beat'] <= sse_state['wait_t0'] + 0.1)
-                        or (stream_active and (now_b - sse_state['last_beat']) >= SSE_KEEPALIVE_INTERVAL_S)
-                    )
-                    if need_beat:
-                        sse_state['last_beat'] = now_b
-                        phase_lbl = 'keepalive' if stream_active else 'prefill'
-                        try:
-                            self.chunk((': %s wait=%ds req=%s\n\n' % (phase_lbl, int(elapsed_b), req_id)).encode('utf-8'))
-                            self.wfile.flush()
-                        except OSError:
-                            self._abort_upstream(conn, up_sock, resp)
-                            self.close_connection = True
-                            return self._make_meta(
-                                499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms,
-                                ttft_ms=ttft_ms, reason='client_disconnected_streaming' if stream_active else 'client_disconnected_prefill',
-                            )
-                continue
+        try:
+            while True:
+                try:
+                    kind, payload = q_chunks.get(timeout=0.25)
+                except queue.Empty:
+                    if (ireq is not None and ireq.cancel_event.is_set()) or iq_mod.is_client_socket_disconnected(self.connection):
+                        self._abort_upstream(conn, up_sock, resp)
+                        self.close_connection = True
+                        return self._make_meta(
+                            499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms,
+                            ttft_ms=ttft_ms, reason='client_disconnected_streaming' if stream_active else 'client_disconnected_prefill',
+                        )
+                    if stream and sse_state is not None:
+                        now_b = time.time()
+                        elapsed_b = now_b - sse_state['wait_t0']
+                        need_beat = (
+                            (not stream_active and elapsed_b >= SSE_KEEPALIVE_DELAY_S and (now_b - sse_state['last_beat']) >= SSE_KEEPALIVE_INTERVAL_S)
+                            or (not stream_active and elapsed_b >= SSE_KEEPALIVE_DELAY_S and sse_state['last_beat'] <= sse_state['wait_t0'] + 0.1)
+                            or (stream_active and (now_b - sse_state['last_beat']) >= SSE_KEEPALIVE_INTERVAL_S)
+                        )
+                        if need_beat:
+                            sse_state['last_beat'] = now_b
+                            phase_lbl = 'keepalive' if stream_active else 'prefill'
+                            try:
+                                self.chunk((': %s wait=%ds req=%s\n\n' % (phase_lbl, int(elapsed_b), req_id)).encode('utf-8'))
+                                self.wfile.flush()
+                            except OSError:
+                                self._abort_upstream(conn, up_sock, resp)
+                                self.close_connection = True
+                                return self._make_meta(
+                                    499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms,
+                                    ttft_ms=ttft_ms, reason='client_disconnected_streaming' if stream_active else 'client_disconnected_prefill',
+                                )
+                    continue
 
-            if kind == 'eof':
-                if sse_tracker is not None:
-                    sse_tracker.flush()
-                out_ok = 200 <= resp.status < 400
-                if is_sse_resp and sse_tracker.saw_error:
-                    self.close_connection = True
+                if kind == 'eof':
+                    clean_eof = True
+                    if sse_tracker is not None:
+                        sse_tracker.flush()
+                    out_ok = 200 <= resp.status < 400
+                    if is_sse_resp and sse_tracker.saw_error:
+                        self.close_connection = True
+                        if chunked:
+                            try:
+                                self.wfile.write(b'0\r\n\r\n')
+                                self.wfile.flush()
+                            except OSError:
+                                pass
+                        return self._make_meta(
+                            resp.status,
+                            'upstream_error',
+                            req_id=req_id, model=model, queue_ms=queue_ms,
+                            ttft_ms=ttft_ms, tokens=sse_tracker.tokens, tok_per_s=None,
+                            reason=sse_tracker.error_reason or 'sse_error_event',
+                        )
+                    if is_sse_resp and out_ok and not sse_tracker.completed_cleanly:
+                        self.close_connection = True
+                        if chunked:
+                            try:
+                                err_ev = error_obj(
+                                    502,
+                                    'upstream stream ended before completion (eof_without_done, req=%s)' % req_id,
+                                    'upstream_error',
+                                )
+                                prefix = b'\n\n' if (tail and not (tail.endswith(b'\n\n') or tail.endswith(b'\r\n\r\n'))) else b''
+                                self.chunk(prefix + b'data: ' + json.dumps(err_ev).encode('utf-8') + b'\n\n')
+                                self.wfile.write(b'0\r\n\r\n')
+                                self.wfile.flush()
+                            except OSError:
+                                pass
+                        return self._make_meta(
+                            resp.status,
+                            'stream_truncated',
+                            req_id=req_id, model=model, queue_ms=queue_ms,
+                            ttft_ms=ttft_ms, tokens=sse_tracker.tokens, tok_per_s=None,
+                            reason='eof_without_done',
+                        )
                     if chunked:
-                        try:
-                            self.wfile.write(b'0\r\n\r\n')
-                            self.wfile.flush()
-                        except OSError:
-                            pass
+                        self.wfile.write(b'0\r\n\r\n')
+                        self.wfile.flush()
+                    tokens = sse_tracker.tokens if sse_tracker is not None else None
+                    tps = sse_tracker.tok_per_s if sse_tracker is not None else None
+                    if tokens is None or tps is None:
+                        fb_tok, fb_tps = iq_mod.extract_usage_from_payload(bytes(tail))
+                        if tokens is None:
+                            tokens = fb_tok
+                        if tps is None:
+                            tps = fb_tps
+                    if out_ok and tps is None and tokens and ttft_ms is not None:
+                        gen_s = max(0.05, (time.time() - t_sent) - ttft_ms / 1000.0)
+                        if gen_s > 0.1 and tokens > 2:
+                            tps = round(tokens / gen_s, 2)
                     return self._make_meta(
                         resp.status,
-                        'upstream_error',
+                        'ok' if out_ok else 'upstream_error',
                         req_id=req_id, model=model, queue_ms=queue_ms,
-                        ttft_ms=ttft_ms, tokens=sse_tracker.tokens, tok_per_s=None,
-                        reason=sse_tracker.error_reason or 'sse_error_event',
+                        ttft_ms=ttft_ms, tokens=tokens, tok_per_s=(tps if out_ok else None),
+                        reason='' if out_ok else ('upstream_http_%d' % resp.status),
                     )
-                if is_sse_resp and out_ok and not sse_tracker.completed_cleanly:
+
+                if kind == 'err':
                     self.close_connection = True
-                    if chunked:
+                    err_name = payload.__class__.__name__
+                    if chunked and stream:
                         try:
-                            err_ev = error_obj(
-                                502,
-                                'upstream stream ended before completion (eof_without_done, req=%s)' % req_id,
-                                'upstream_error',
-                            )
+                            err_ev = error_obj(502, 'upstream stream interrupted (%s, req=%s)' % (err_name, req_id), 'upstream_error')
                             prefix = b'\n\n' if (tail and not (tail.endswith(b'\n\n') or tail.endswith(b'\r\n\r\n'))) else b''
                             self.chunk(prefix + b'data: ' + json.dumps(err_ev).encode('utf-8') + b'\n\n')
                             self.wfile.write(b'0\r\n\r\n')
@@ -3653,84 +4488,52 @@ class Handler(BaseHTTPRequestHandler):
                         except OSError:
                             pass
                     return self._make_meta(
-                        resp.status,
-                        'stream_truncated',
-                        req_id=req_id, model=model, queue_ms=queue_ms,
-                        ttft_ms=ttft_ms, tokens=sse_tracker.tokens, tok_per_s=None,
-                        reason='eof_without_done',
+                        502, 'tunnel_error', req_id=req_id, model=model, queue_ms=queue_ms,
+                        ttft_ms=ttft_ms, reason='stream_err:' + err_name,
                     )
-                if chunked:
-                    self.wfile.write(b'0\r\n\r\n')
-                    self.wfile.flush()
-                tokens = sse_tracker.tokens if sse_tracker is not None else None
-                tps = sse_tracker.tok_per_s if sse_tracker is not None else None
-                if tokens is None or tps is None:
-                    fb_tok, fb_tps = iq_mod.extract_usage_from_payload(bytes(tail))
-                    if tokens is None:
-                        tokens = fb_tok
-                    if tps is None:
-                        tps = fb_tps
-                if out_ok and tps is None and tokens and ttft_ms is not None:
-                    gen_s = max(0.05, (time.time() - t_sent) - ttft_ms / 1000.0)
-                    if gen_s > 0.1 and tokens > 2:
-                        tps = round(tokens / gen_s, 2)
-                return self._make_meta(
-                    resp.status,
-                    'ok' if out_ok else 'upstream_error',
-                    req_id=req_id, model=model, queue_ms=queue_ms,
-                    ttft_ms=ttft_ms, tokens=tokens, tok_per_s=(tps if out_ok else None),
-                    reason='' if out_ok else ('upstream_http_%d' % resp.status),
-                )
 
-            if kind == 'err':
-                self.close_connection = True
-                err_name = payload.__class__.__name__
-                if chunked and stream:
-                    try:
-                        err_ev = error_obj(502, 'upstream stream interrupted (%s, req=%s)' % (err_name, req_id), 'upstream_error')
-                        prefix = b'\n\n' if (tail and not (tail.endswith(b'\n\n') or tail.endswith(b'\r\n\r\n'))) else b''
-                        self.chunk(prefix + b'data: ' + json.dumps(err_ev).encode('utf-8') + b'\n\n')
-                        self.wfile.write(b'0\r\n\r\n')
-                        self.wfile.flush()
-                    except OSError:
-                        pass
-                return self._make_meta(
-                    502, 'tunnel_error', req_id=req_id, model=model, queue_ms=queue_ms,
-                    ttft_ms=ttft_ms, reason='stream_err:' + err_name,
-                )
-
-            # kind == 'data'
-            if not stream_active:
-                stream_active = True
-            if sse_tracker is not None:
-                sse_tracker.feed(payload)
-                if ttft_ms is None and sse_tracker.saw_first_token:
+                # kind == 'data'
+                if not stream_active:
+                    stream_active = True
+                if sse_tracker is not None:
+                    sse_tracker.feed(payload)
+                    if ttft_ms is None and sse_tracker.saw_first_token:
+                        ttft_ms = (time.time() - t_sent) * 1000.0
+                        if ireq is not None:
+                            self.server.mgr.queue.mark_streaming(ireq)
+                elif ttft_ms is None:
                     ttft_ms = (time.time() - t_sent) * 1000.0
                     if ireq is not None:
                         self.server.mgr.queue.mark_streaming(ireq)
-            elif ttft_ms is None:
-                ttft_ms = (time.time() - t_sent) * 1000.0
-                if ireq is not None:
-                    self.server.mgr.queue.mark_streaming(ireq)
-            if sse_state is not None:
-                sse_state['last_beat'] = time.time()
-            if len(tail) + len(payload) <= 16384:
-                tail.extend(payload)
-            else:
-                tail = (tail + payload)[-16384:]
-            try:
-                if chunked:
-                    self.chunk(payload)
+                if sse_state is not None:
+                    sse_state['last_beat'] = time.time()
+                if len(tail) + len(payload) <= 16384:
+                    tail.extend(payload)
                 else:
-                    self.wfile.write(payload)
-                self.wfile.flush()
-            except OSError:
+                    tail = (tail + payload)[-16384:]
+                try:
+                    if chunked:
+                        self.chunk(payload)
+                    else:
+                        self.wfile.write(payload)
+                    self.wfile.flush()
+                except OSError:
+                    self._abort_upstream(conn, up_sock, resp)
+                    self.close_connection = True
+                    return self._make_meta(
+                        499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms,
+                        ttft_ms=ttft_ms, reason='client_disconnected_streaming',
+                    )
+        finally:
+            stop_evt.set()
+            if not clean_eof:
                 self._abort_upstream(conn, up_sock, resp)
-                self.close_connection = True
-                return self._make_meta(
-                    499, 'client_cancelled', req_id=req_id, model=model, queue_ms=queue_ms,
-                    ttft_ms=ttft_ms, reason='client_disconnected_streaming',
-                )
+            while True:
+                try:
+                    q_chunks.get_nowait()
+                except queue.Empty:
+                    break
+            reader_t.join(timeout=2.0)
 
     def pipe(self, resp, chunked):
         while True:
@@ -4354,7 +5157,7 @@ def cmd_logs():
     raw = _read(LOG)
     print(redact(raw.decode('utf-8', 'replace')[-3000:]) if raw is not None else '(no local log)')
     if session_alive():
-        rc, out = vmx('cat /content/res/timeline.txt; tail -n 25 /content/res/server.log', 40)
+        rc, out = vmx('cat /content/res/timeline.txt 2>/dev/null; tail -n 25 /content/res/server.log 2>/dev/null || true', 40, allow_auth_retry=True)
         print(redact(out))
 
 

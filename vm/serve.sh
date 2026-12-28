@@ -31,7 +31,11 @@ fi
 
 ARGS=(-m "/content/model/$FIRST_SHARD_NAME" -a "$ALIASES" --host 127.0.0.1 --port "$PORT"
   -ngl 99 -fit off -ot "$CPU_RE" -fa on -c "$CTX" -np 2 -t 24 -b "$UBATCH" -ub "$UBATCH" -lv 4 -lm mmap --jinja --reasoning on --reasoning-effort 50
-  --metrics --slots --api-key-file /content/secrets/key --cache-ram "$CACHE_RAM" --moe-cache-mib "$MOE_CACHE_MIB")
+  --metrics --slots --api-key-file /content/secrets/key --cache-ram "${CACHE_RAM:-0}" --moe-cache-mib "$MOE_CACHE_MIB")
+LLAMA_LD="$(dirname "$BIN"):/usr/local/cuda/lib64:/usr/lib64-nvidia"
+if [ -n "${CTX_CHECKPOINTS:-}" ] && LD_LIBRARY_PATH="$LLAMA_LD" "$BIN" --help 2>&1 | grep -q -- '--ctx-checkpoints'; then
+  ARGS+=(--ctx-checkpoints "$CTX_CHECKPOINTS")
+fi
 if [ -n "$CHAT_TEMPLATE" ] && [ -f "$CHAT_TEMPLATE" ]; then
   ARGS+=(--chat-template-file "$CHAT_TEMPLATE")
 fi
@@ -41,5 +45,6 @@ fi
 echo "$BIN ${ARGS[*]}" > /content/res/serve_cmd.txt
 cd "$(dirname "$BIN")"
 rm -f /content/res/pin_result /content/res/pin_request
-LD_PRELOAD=/content/vm/libpin.so LD_LIBRARY_PATH="$(dirname "$BIN"):/usr/local/cuda/lib64:/usr/lib64-nvidia" setsid nohup "$BIN" "${ARGS[@]}" > /content/res/server.log 2>&1 < /dev/null &
+MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}" MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-65536}" MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}" \
+  LD_PRELOAD=/content/vm/libpin.so LD_LIBRARY_PATH="$LLAMA_LD" setsid nohup "$BIN" "${ARGS[@]}" > /content/res/server.log 2>&1 < /dev/null &
 echo $! > /content/res/server.pid

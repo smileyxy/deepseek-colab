@@ -678,7 +678,6 @@ def import_to_continue(raw_key, base_url, model_gen='1214', context_window=26214
 def build_agent_snippets(raw_key, base_url, model_gen='1214', context_window=262144):
     """Build ready-to-copy configuration snippets for GUI & CLI coding agents."""
     key_txt = raw_key or '<请先轮换或选择含明文的密钥>'
-    gen = str(model_gen or '1214')
     ctx = int(context_window or 262144)
     return {
         'cursor': {

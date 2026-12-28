@@ -19,19 +19,22 @@ def build_jobs(what, dest, model_gen=None, uncensor=None, engram_mode=None):
     spec = models.get_model_spec(gen, unc, em)
     if what == 'backbone':
         files = [
-            (spec['shards'][i]['url'], spec['shards'][i]['filename'], spec['shards'][i]['size'])
+            (spec['shards'][i]['url'], spec['shards'][i]['filename'], spec['shards'][i]['size'], spec['shards'][i].get('sha256') or '')
             for i in spec['backbone_indices']
         ]
     elif what == 'engram':
-        files = [(spec['engram_url'], spec['engram_local_name'], spec['engram_size'])]
+        files = [(spec['engram_url'], spec['engram_local_name'], spec['engram_size'], spec.get('engram_sha256') or '')]
     elif what == 'draft':
-        files = [(spec['draft_url'], 'dspark.gguf', spec['draft_size'])]
+        files = [(spec['draft_url'], 'dspark.gguf', spec['draft_size'], spec.get('draft_sha256') or '')]
     else:
         raise ValueError('unknown download kind %r' % (what,))
-    return [
-        {'url': u, 'dest': os.path.join(dest, n), 'dest_size': s, 'src_off': 0, 'dest_off': 0, 'size': s}
-        for u, n, s in files
-    ]
+    out = []
+    for u, n, s, sha in files:
+        item = {'url': u, 'dest': os.path.join(dest, n), 'dest_size': s, 'src_off': 0, 'dest_off': 0, 'size': s}
+        if sha:
+            item['sha256'] = sha
+        out.append(item)
+    return out
 
 
 def main():

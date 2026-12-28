@@ -15,7 +15,6 @@ import os
 import secrets
 import sys
 import threading
-import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
