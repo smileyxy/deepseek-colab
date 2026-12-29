@@ -217,15 +217,26 @@ def compute_file_sha256(path):
     return h.hexdigest()
 
 
-def should_verify_job_sha256(job):
-    """Verify SHA256 only for complete unpunched files that provide a trusted 64-hex SHA256."""
+DEFAULT_SHA256_MAX_BYTES = 16 * (1024 ** 3)  # Auto-verify <=16 GiB (dspark/mmproj/small shards); avoid 1-3 min single-thread stall on 110 GiB Engram
+
+
+def should_verify_job_sha256(job, max_bytes=DEFAULT_SHA256_MAX_BYTES, verify_all=False):
+    """Verify SHA256 for complete unpunched files with a trusted 64-hex SHA256 within max_bytes.
+
+    Large shards (>16 GiB, e.g. 110.6 GB Engram) rely on HTTPS TLS + strict HTTP 206 Content-Range
+    and exact chunk/file byte verification by default so cold start is not stalled for minutes by
+    single-threaded SHA256; pass verify_all=True (or --verify-all / PFETCH_VERIFY_LARGE_SHA256=1) to force.
+    """
     sha = str(job.get('sha256') or '').strip().lower()
     if len(sha) != 64:
         return False
     if int(job.get('src_off', 0) or 0) != 0 or int(job.get('dest_off', 0) or 0) != 0:
         return False
+    size = int(job.get('size', 0) or 0)
     dest_size = job.get('dest_size')
-    if dest_size is not None and int(job.get('size', 0)) != int(dest_size):
+    if dest_size is not None and size != int(dest_size):
+        return False
+    if (not verify_all) and max_bytes is not None and size > int(max_bytes):
         return False
     return True
 
@@ -238,6 +249,7 @@ def main():
     ap.add_argument('--log')
     ap.add_argument('--tag', default='pfetch')
     ap.add_argument('--no-verify', action='store_true')
+    ap.add_argument('--verify-all', action='store_true')
     a = ap.parse_args()
     log_f = open(a.log, 'a', encoding='utf-8') if a.log else sys.stdout
     lk = threading.Lock()
@@ -378,7 +390,8 @@ def main():
 
     # Streaming SHA256 verification on complete unpunched files when trusted sha256 is provided
     if not a.no_verify:
-        to_verify = [j for j in jobs if should_verify_job_sha256(j)]
+        verify_all = bool(a.verify_all or os.environ.get('PFETCH_VERIFY_LARGE_SHA256', '').strip() in ('1', 'true', 'True', 'yes'))
+        to_verify = [j for j in jobs if should_verify_job_sha256(j, verify_all=verify_all)]
         if to_verify:
             v_errs = []
             v_q = queue.Queue()

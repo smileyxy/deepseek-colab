@@ -134,27 +134,135 @@ def extract_usage_from_payload(text_or_bytes):
     return tokens, tps
 
 
+class RepetitionLoopDetector:
+    """Ultra-conservative, O(1)-amortized tail periodicity detector for runaway LLM repetition loops.
+
+    Purely passive stream observer (never modifies sampling/request params and never logs text).
+    Only fires when a channel has emitted >= min_total_chars and ends with >= min_repeats
+    contiguous back-to-back exact copies of a non-trivial block (period in [min_period, max_period])
+    spanning at least min_repeat_span characters.
+    """
+
+    def __init__(
+        self,
+        min_total_chars=8192,
+        min_period=20,
+        max_period=4096,
+        min_repeats=6,
+        min_repeat_span=1500,
+        min_non_ws=16,
+        min_unique_chars=5,
+        check_interval_chars=512,
+        window_chars=32768,
+    ):
+        self.min_total_chars = int(min_total_chars)
+        self.min_period = int(min_period)
+        self.max_period = int(max_period)
+        self.min_repeats = int(min_repeats)
+        self.min_repeat_span = int(min_repeat_span)
+        self.min_non_ws = int(min_non_ws)
+        self.min_unique_chars = int(min_unique_chars)
+        self.check_interval_chars = max(64, int(check_interval_chars))
+        self.window_chars = max(self.max_period * self.min_repeats + 1024, int(window_chars))
+        self._bufs = {'reasoning': '', 'content': ''}
+        self._totals = {'reasoning': 0, 'content': 0}
+        self._since_check = {'reasoning': 0, 'content': 0}
+        self.triggered = False
+        self.info = None
+
+    def clear(self):
+        self._bufs['reasoning'] = ''
+        self._bufs['content'] = ''
+
+    def _detect_tail_loop(self, buf):
+        n = len(buf)
+        anchor_len = min(20, self.min_period)
+        if n < self.min_period * self.min_repeats or n < self.min_repeat_span or n <= anchor_len:
+            return None
+        anchor = buf[n - anchor_len:]
+        low_bound = max(0, n - self.max_period - anchor_len)
+        cursor = n - anchor_len
+        steps = 0
+        while cursor > low_bound and steps < 32:
+            idx = buf.rfind(anchor, low_bound, cursor)
+            if idx < 0:
+                break
+            steps += 1
+            period = (n - anchor_len) - idx
+            cursor = idx
+            if period < self.min_period:
+                continue
+            if period > self.max_period:
+                break
+            unit = buf[n - period:]
+            reps = 1
+            pos = n - period
+            while pos >= period and buf[pos - period:pos] == unit:
+                reps += 1
+                pos -= period
+            need_reps = max(self.min_repeats, (self.min_repeat_span + period - 1) // period)
+            if reps >= need_reps:
+                stripped = re.sub(r'\s+', '', unit)
+                if len(stripped) >= self.min_non_ws and len(set(stripped)) >= self.min_unique_chars:
+                    return (period, reps, reps * period)
+        return None
+
+    def feed(self, channel, text):
+        if self.triggered or not text:
+            return False
+        ch = 'reasoning' if channel == 'reasoning' else 'content'
+        s = str(text)
+        self._totals[ch] += len(s)
+        buf = self._bufs[ch] + s
+        if len(buf) > self.window_chars:
+            buf = buf[-self.window_chars:]
+        self._bufs[ch] = buf
+        self._since_check[ch] += len(s)
+        if self._totals[ch] < self.min_total_chars or self._since_check[ch] < self.check_interval_chars:
+            return False
+        self._since_check[ch] = 0
+        hit = self._detect_tail_loop(buf)
+        if hit is not None:
+            period, reps, span = hit
+            self.triggered = True
+            self.info = {
+                'channel': ch,
+                'period_chars': period,
+                'repeats': reps,
+                'span_chars': span,
+            }
+            self.clear()
+            return True
+        return False
+
+
 class SseStreamTracker:
     """Incremental passive SSE parser distinguishing real first token, clean completion, and truncation.
 
     Never stores or logs user/assistant text contents.
     """
 
-    def __init__(self):
+    def __init__(self, loop_guard=False):
         self._buf = bytearray()
         self._cur_event = ''
         self.saw_first_token = False
         self.saw_done = False
         self.saw_error = False
+        self.saw_loop = False
+        self.loop_info = None
         self.error_reason = ''
         self.finish_reason = ''
         self.tokens = None
         self.tok_per_s = None
+        self._loop_detector = (
+            loop_guard if isinstance(loop_guard, RepetitionLoopDetector)
+            else (RepetitionLoopDetector() if loop_guard else None)
+        )
 
     @property
     def completed_cleanly(self):
-        # Error events ALWAYS override [DONE] / finish_reason
-        return bool((self.saw_done or self.finish_reason) and not self.saw_error)
+        # Error events or loop aborts ALWAYS override [DONE] / finish_reason
+        return bool((self.saw_done or self.finish_reason) and not self.saw_error and not self.saw_loop)
 
     def feed(self, chunk):
         if not chunk:
@@ -228,17 +336,31 @@ class SseStreamTracker:
                 fr = ch.get('finish_reason')
                 if isinstance(fr, str) and fr.strip():
                     self.finish_reason = fr.strip()
-                if not self.saw_first_token:
-                    delta = ch.get('delta')
-                    if isinstance(delta, dict):
-                        if (
-                            (isinstance(delta.get('content'), str) and len(delta['content']) > 0)
-                            or (isinstance(delta.get('reasoning_content'), str) and len(delta['reasoning_content']) > 0)
-                            or (isinstance(delta.get('tool_calls'), list) and len(delta['tool_calls']) > 0)
-                        ):
-                            self.saw_first_token = True
-                    elif isinstance(ch.get('text'), str) and len(ch['text']) > 0:
+                delta = ch.get('delta')
+                if isinstance(delta, dict):
+                    c_txt = delta.get('content')
+                    r_txt = delta.get('reasoning_content')
+                    if not (isinstance(r_txt, str) and len(r_txt) > 0):
+                        r_txt = delta.get('reasoning')
+                    has_c = isinstance(c_txt, str) and len(c_txt) > 0
+                    has_r = isinstance(r_txt, str) and len(r_txt) > 0
+                    has_tc = isinstance(delta.get('tool_calls'), list) and len(delta['tool_calls']) > 0
+                    if not self.saw_first_token and (has_c or has_r or has_tc):
                         self.saw_first_token = True
+                    if self._loop_detector is not None and not self.saw_loop:
+                        if has_r and self._loop_detector.feed('reasoning', r_txt):
+                            self.saw_loop = True
+                            self.loop_info = dict(self._loop_detector.info)
+                        elif has_c and self._loop_detector.feed('content', c_txt):
+                            self.saw_loop = True
+                            self.loop_info = dict(self._loop_detector.info)
+                elif isinstance(ch.get('text'), str) and len(ch['text']) > 0:
+                    if not self.saw_first_token:
+                        self.saw_first_token = True
+                    if self._loop_detector is not None and not self.saw_loop:
+                        if self._loop_detector.feed('content', ch['text']):
+                            self.saw_loop = True
+                            self.loop_info = dict(self._loop_detector.info)
         timings = obj.get('timings')
         if isinstance(timings, dict):
             if timings.get('predicted_per_second') is not None:

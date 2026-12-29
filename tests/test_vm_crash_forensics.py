@@ -418,12 +418,12 @@ class TestHostCrashPullAndCuJumpGuard(unittest.TestCase):
             self.assertAlmostEqual(summ['total_balance_delta_cu'], 12.35, places=2)
 
     def test_low_ram_oom_hardening_scripts_gate_throttle_and_pre_oom_snapshot(self):
-        # 1. Static script contracts: CACHE_RAM=0, CTX_CHECKPOINTS=2, glibc reclaim env, guarded --ctx-checkpoints
+        # 1. Static script contracts: CACHE_RAM=1024 (preserve prompt cache), CTX_CHECKPOINTS=2, glibc reclaim env, guarded --ctx-checkpoints
         with open(os.path.join(VM_DIR, 'boot.sh'), 'r', encoding='utf-8') as f:
             boot_sh = f.read()
         with open(os.path.join(VM_DIR, 'serve.sh'), 'r', encoding='utf-8') as f:
             serve_sh = f.read()
-        self.assertIn('CACHE_RAM=${CACHE_RAM:-0}', boot_sh)
+        self.assertIn('CACHE_RAM=${CACHE_RAM:-1024}', boot_sh)
         self.assertIn('CTX_CHECKPOINTS=${CTX_CHECKPOINTS:-2}', boot_sh)
         self.assertIn('ram after engram: avail=', boot_sh)
         self.assertIn('MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"', serve_sh)

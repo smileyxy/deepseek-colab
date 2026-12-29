@@ -9,7 +9,7 @@ export RUNG=IQ2_XXS PORT=18081 DRAFT=${DRAFT:-1} UNCENSOR=${UNCENSOR:-1} WORKERS
 export MODEL_GEN=${MODEL_GEN:-1214} ENGRAM_MODE=${ENGRAM_MODE:-full}
 export IDLE_MIN=${IDLE_MIN:-10} MAX_HOURS=${MAX_HOURS:-6} HOST_HEARTBEAT_TIMEOUT_S=${HOST_HEARTBEAT_TIMEOUT_S:-900}
 export LLAMA_DSV41_CED=1 LLAMA_DSV41_CED_SPEC=1
-export PIN=1 PIN_MAPPED=1 CACHE_RAM=${CACHE_RAM:-0} CTX_CHECKPOINTS=${CTX_CHECKPOINTS:-2} LLAMA_MOE_PAD_ZERO=1 LLAMA_MOE_CACHE_PIN_PREFILL=1 LLAMA_MOE_CACHE_DYN=$DYN
+export PIN=1 PIN_MAPPED=1 CACHE_RAM=${CACHE_RAM:-1024} CTX_CHECKPOINTS=${CTX_CHECKPOINTS:-2} LLAMA_MOE_PAD_ZERO=1 LLAMA_MOE_CACHE_PIN_PREFILL=1 LLAMA_MOE_CACHE_DYN=$DYN
 export LLAMA_MOE_CACHE_PROFILE=/content/vm/profile-$RUNG.txt LLAMA_MOE_CACHE_RESIDENT=/content/res/resident.txt
 export CPU_RE=$(python3 -c "print(r'blk\.(%s)\.ffn_(up|gate|down)_exps\.weight=CPU' % '|'.join(map(str, range(40))))")
 [ -s /content/secrets/hf_hdr ] && export HF_HDR=/content/secrets/hf_hdr
@@ -41,7 +41,7 @@ elif [ "$UNCENSOR" = 1 ]; then
 fi
 [ "$MMPROJ" = 1 ] && { MMPROJ_FETCH_ONLY=1 timeout 300 bash "$V/serve.sh" > "$R/mmproj.log" 2>&1 && st "image encoder fetched" || st "image encoder FAILED"; } &
 { fetch backbone && st "backbone fetched" || st "backbone FAILED"; } &
-[ "$DRAFT" = 1 ] && { fetch draft && sha256sum "$M/dspark.gguf" | grep -q "^$DRAFT_SHA" && st "draft fetched" || st "draft FAILED"; } &
+[ "$DRAFT" = 1 ] && { fetch draft && st "draft fetched" || st "draft FAILED"; } &
 wait
 seen FAILED && { st "fetch FAILED, stopping"; exit 1; }
 

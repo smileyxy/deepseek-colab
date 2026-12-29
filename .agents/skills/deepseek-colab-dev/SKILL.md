@@ -44,6 +44,13 @@ Hard constraints live in root `AGENTS.md` and always apply. This skill captures 
    - `python -B -W default -m unittest discover -s tests -p "test_*.py" -v`
 4. For UI changes, serve an isolated mock console on a non-`18080` port using temporary state, verify layout/interactions visually or via audit script, and terminate the temporary process afterward.
 
+### 1.5 Anti-Reverse-Optimization Guardrails
+Every stability, security, or OOM fix MUST be checked against these 4 regression traps (enforced automatically by `tests/test_perf_and_capability_guards.py`):
+- **Preserve Prompt Cache (`CACHE_RAM >= 512`, default `1024`)**: Never zero out `--cache-ram 0` to chase marginal RAM savings when `--ctx-checkpoints 2` + `MALLOC_ARENA_MAX=2` already bound RAM growth; disabling host RAM prompt cache causes 100K+ token re-prefill spikes under 2-slot concurrency.
+- **Cold-start I/O & hashing budget**: Single-file SHA256 cannot be parallelized across cores. Never force default post-download full-file SHA256 on >16 GiB files (e.g. 110.6 GB Engram adds 75–220s per boot) or double-hash `dspark.gguf`; keep strict HTTP 206 `Content-Range` + exact byte-count checks on all downloads and auto-SHA256 `<= 16 GiB` files (`--verify-all` / `PFETCH_VERIFY_LARGE_SHA256=1` opt-in for full 250 GB hashing).
+- **2-bit IQ2_XXS + DSpark sampling integrity**: Do NOT blindly inject FP8 official `--temp 1.0 --top-k 0 --min-p 0.0` or global `--repeat-penalty` / `--dry-multiplier` overrides into `vm/serve.sh`; `llama.cpp`'s default `min_p=0.05` / `top_k=40` / `temp=0.8` filter 2-bit quantization logit noise and preserve DSpark draft acceptance rates (~95–105 tok/s).
+- **Passive-only loop circuit breaking**: Handle rare long-context reasoning doom loops strictly via `RepetitionLoopDetector` (`LLM_LOOP_GUARD=1`, disable with `0`) in the SSE proxy—zero sampling interference, high conservative thresholds (`>=8192` chars emitted, `>=6` contiguous copies, `>=1500` repeated span, non-trivial charset), immediate upstream abort to free GPU slots, and honest `outcome=loop_aborted` accounting.
+
 ## 2. Current Implementation Baseline (Non-Binding, Subject to Upgrade)
 
 The values below describe **how the codebase is currently configured**, not permanent rules. Update them freely whenever upstream CLIs, GPUs, models, or UX requirements evolve:

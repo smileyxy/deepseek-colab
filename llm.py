@@ -240,6 +240,7 @@ MAX_QUEUE = max(0, int(os.environ.get('LLM_MAX_QUEUE', '20')))
 INFER_QUEUE_TIMEOUT_S = max(5.0, float(os.environ.get('LLM_INFER_QUEUE_TIMEOUT_S', '1200')))
 SSE_KEEPALIVE_DELAY_S = max(0.0, float(os.environ.get('LLM_SSE_KEEPALIVE_DELAY_S', '8')))
 SSE_KEEPALIVE_INTERVAL_S = max(1.0, float(os.environ.get('LLM_SSE_KEEPALIVE_INTERVAL_S', '15')))
+LOOP_GUARD = os.environ.get('LLM_LOOP_GUARD', '1').strip().lower() not in ('0', 'false', 'off', 'no')
 INFERENCE_PATHS = ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/responses')
 COLAB_CLI = 'google-colab-cli>=0.8.1'
 G4_CU_PER_HOUR = 8.9
@@ -4370,7 +4371,7 @@ class Handler(BaseHTTPRequestHandler):
         reader_t = threading.Thread(target=_reader, daemon=True)
         reader_t.start()
         is_sse_resp = bool(stream and 'text/event-stream' in str(resp.getheader('Content-Type') or '').lower())
-        sse_tracker = iq_mod.SseStreamTracker() if is_sse_resp else None
+        sse_tracker = iq_mod.SseStreamTracker(loop_guard=LOOP_GUARD) if is_sse_resp else None
         ttft_ms = None
         tail = bytearray()
         stream_active = False
@@ -4501,6 +4502,32 @@ class Handler(BaseHTTPRequestHandler):
                         ttft_ms = (time.time() - t_sent) * 1000.0
                         if ireq is not None:
                             self.server.mgr.queue.mark_streaming(ireq)
+                    if sse_tracker.saw_loop:
+                        li = sse_tracker.loop_info or {}
+                        ch_lbl = str(li.get('channel') or 'reasoning')
+                        per_c = int(li.get('period_chars') or 0)
+                        reps_c = int(li.get('repeats') or 0)
+                        self._abort_upstream(conn, up_sock, resp)
+                        self.close_connection = True
+                        if chunked:
+                            try:
+                                err_ev = error_obj(
+                                    502,
+                                    'repetition loop detected in %s stream (period=%d chars x%d, req=%s); aborted early to free GPU slot — please retry or run /compact'
+                                    % (ch_lbl, per_c, reps_c, req_id),
+                                    'repetition_loop_error',
+                                )
+                                prefix = b'\n\n' if (tail and not (tail.endswith(b'\n\n') or tail.endswith(b'\r\n\r\n'))) else b''
+                                self.chunk(prefix + b'data: ' + json.dumps(err_ev).encode('utf-8') + b'\n\n')
+                                self.wfile.write(b'0\r\n\r\n')
+                                self.wfile.flush()
+                            except OSError:
+                                pass
+                        return self._make_meta(
+                            502, 'loop_aborted', req_id=req_id, model=model, queue_ms=queue_ms,
+                            ttft_ms=ttft_ms, tokens=sse_tracker.tokens, tok_per_s=None,
+                            reason='repetition_loop:%s:%dx%d' % (ch_lbl, per_c, reps_c),
+                        )
                 elif ttft_ms is None:
                     ttft_ms = (time.time() - t_sent) * 1000.0
                     if ireq is not None:
