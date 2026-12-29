@@ -107,6 +107,38 @@ class TestPerfAndCapabilityGuards(unittest.TestCase):
         self.assertEqual(parsed['top_p'], 0.9)
         self.assertEqual(parsed['reasoning_effort'], 'low', 'explicit client reasoning_effort must never be overwritten')
 
+    def test_production_ui_and_copy_contain_no_prototype_labels(self):
+        # Strictly zero-false-positive prototype/placeholder markers forbidden by DESIGN.md in shipped copy
+        bad_patterns = (
+            re.compile(r'方案\s*[A-Ca-c1-3]'),
+            re.compile(r'样式\s*[1-3]'),
+            re.compile(r'\bOption\s*[1-3]\b', re.IGNORECASE),
+            re.compile(r'Lorem\s+ipsum', re.IGNORECASE),
+            re.compile(r'左侧色条|轻卡'),
+        )
+        targets = (
+            os.path.join(ROOT, 'ui', 'index.html'),
+            os.path.join(ROOT, 'ui', 'app.js'),
+            os.path.join(ROOT, 'core', 'pushplus.py'),
+            os.path.join(ROOT, 'desktop', 'notifier.py'),
+        )
+        hits = []
+        for path in targets:
+            if not os.path.isfile(path):
+                continue
+            rel = os.path.relpath(path, ROOT).replace('\\', '/')
+            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                for lineno, line in enumerate(f, 1):
+                    # Skip pure code comments/docstrings explaining internal card styles
+                    stripped = line.strip()
+                    if stripped.startswith(('#', '//', '/*', '*', '"""', "'''")):
+                        continue
+                    for rx in bad_patterns:
+                        m = rx.search(line)
+                        if m:
+                            hits.append('%s:%d -> %r' % (rel, lineno, m.group(0)))
+        self.assertEqual(hits, [], 'Prototype/placeholder labels leaked into production copy:\n' + '\n'.join(hits))
+
 
 class TestRepetitionLoopDetectorUnit(unittest.TestCase):
     def test_detects_long_period_2137_char_reasoning_loop_like_shuzijimu(self):

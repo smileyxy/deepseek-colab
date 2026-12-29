@@ -403,7 +403,6 @@ def build_event_card(event_key, title, message='', meta=None, extra_secrets=()):
         on_names = [EVENT_LABELS[k] for k in EVENT_ORDER if ev_map.get(k)]
         rows.append(('渠道', ch_lbl + ((' · 群组 ' + topic) if topic else ' · 个人推送')))
         rows.append(('已订阅', '、'.join(on_names) if on_names else '尚未勾选事件'))
-        rows.append(('模板', '左侧色条轻卡（极简）'))
         rows.append(('时间', now_str))
         push_title = 'DeepSeek-Colab · 推送连通测试'
         return push_title, render_card_html('test', card_title, rows, extra_secrets=extra_secrets)
