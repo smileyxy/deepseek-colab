@@ -876,7 +876,14 @@
     } catch (_) {}
   }
 
+  var dismissedPubProbeErr = '';
+
   function setColabFeedback(elId, ok, text) {
+    var el = $(elId);
+    if (el) {
+      el.dataset.source = '';
+      el.dataset.pubErr = '';
+    }
     setAccelFeedback(elId, ok, text);
   }
 
@@ -968,23 +975,37 @@
     if (banner) {
       banner.hidden = !(needAction || needPubInit);
       if ((needAction || needPubInit) && bannerText && bannerBtn) {
+        var nextBannerBtnTxt = '';
         if (missing) {
           bannerText.textContent = '未检测到 google-colab-cli，首次使用需先一键安装并登录 Google Colab 账号。';
-          bannerBtn.textContent = '安装并登录 Colab';
+          nextBannerBtnTxt = '安装并登录 Colab';
           bannerBtn.dataset.action = 'login';
         } else if (state === 'expired') {
           bannerText.textContent = ca.error || 'Google Colab CLI 授权已过期或被撤销，请重新登录以恢复抢卡。';
-          bannerBtn.textContent = '重新登录 Colab';
+          nextBannerBtnTxt = '重新登录 Colab';
           bannerBtn.dataset.action = 'login';
         } else if (needAction) {
           bannerText.textContent = 'Google Colab CLI 当前为登出状态，请登录后再申请或定时抢 G4 显卡。';
-          bannerBtn.textContent = '立即登录 Colab';
+          nextBannerBtnTxt = '立即登录 Colab';
           bannerBtn.dataset.action = 'login';
+        } else if (pub.account_mismatch || pub.error_reason === 'ACCOUNT_MISMATCH') {
+          bannerText.textContent = '当前 Google 账号尚未绑定自己的免费 GCP 配额项目（原配置属于其他账号），无需信用卡，一键自动创建并启用。';
+          nextBannerBtnTxt = '一键开通 Public API';
+          bannerBtn.dataset.action = 'init_pubapi';
+        } else if (pub.configured && (pub.error_reason === 'USER_PROJECT_DENIED' || Number(pub.http_status) === 403)) {
+          bannerText.textContent = '当前账号无权使用已绑定的 GCP 配额项目（常见于切换账号或原项目已停用），请点击右侧按钮重新开通免费项目。';
+          nextBannerBtnTxt = '重新开通 Public API';
+          bannerBtn.dataset.action = 'init_pubapi';
+        } else if (pub.configured && pub.error) {
+          bannerText.textContent = '已绑定的 Colab Public API 配额项目校验失败，请点击右侧按钮重新开通或检查配额项目权限。';
+          nextBannerBtnTxt = '重新开通 Public API';
+          bannerBtn.dataset.action = 'init_pubapi';
         } else {
           bannerText.textContent = 'Colab Public API 尚未绑定免费 GCP 配额项目（已拦截 30s 易 503 的旧抢卡通道），无需信用卡，一键自动创建并启用。';
-          bannerBtn.textContent = '一键开通 Public API';
+          nextBannerBtnTxt = '一键开通 Public API';
           bannerBtn.dataset.action = 'init_pubapi';
         }
+        if (!bannerBtn.disabled) bannerBtn.textContent = nextBannerBtnTxt;
       }
     }
 
@@ -1001,6 +1022,9 @@
     }
     if (pubBtn) {
       pubBtn.hidden = !needPubInit;
+      if (!pubBtn.disabled) {
+        pubBtn.textContent = (pub.configured && !pubReady) ? '重新开通 Public API' : '一键开通 Public API';
+      }
     }
     if (pubSetupRow) {
       pubSetupRow.hidden = !needPubInit;
@@ -1079,14 +1103,27 @@
       logoutBtn.disabled = !loggedIn;
     }
 
+    if (!loggedIn || pubReady || !pub.error) {
+      dismissedPubProbeErr = '';
+    }
+
+    var fb = $('colab-card-feedback');
+    var fbSrc = (fb && fb.dataset.source) || '';
+    var fbIsStatusDerived = (fbSrc === 'pub_probe' || fbSrc === 'auth_err' || fbSrc === 'install_err');
     if (ca.install_error) {
-      setColabFeedback('colab-card-feedback', false, ca.install_error);
+      setAccelFeedback('colab-card-feedback', false, ca.install_error);
+      if (fb) { fb.dataset.source = 'install_err'; fb.dataset.pubErr = ''; }
       setColabFeedback('colab-modal-feedback', false, ca.install_error);
     } else if (!loggedIn && ca.error && state !== 'checking') {
-      setColabFeedback('colab-card-feedback', false, ca.error);
-    } else if (loggedIn && !ca.error) {
-      var fb = $('colab-card-feedback');
-      if (fb && fb.classList.contains('err')) setColabFeedback('colab-card-feedback', true, '');
+      setAccelFeedback('colab-card-feedback', false, ca.error);
+      if (fb) { fb.dataset.source = 'auth_err'; fb.dataset.pubErr = ''; }
+    } else if (loggedIn && !pubReady && pub.error && state !== 'checking') {
+      if (pub.error !== dismissedPubProbeErr && (!fb || fb.hidden || fbIsStatusDerived)) {
+        setAccelFeedback('colab-card-feedback', false, pub.error);
+        if (fb) { fb.dataset.source = 'pub_probe'; fb.dataset.pubErr = pub.error; }
+      }
+    } else if (fb && fbIsStatusDerived) {
+      setColabFeedback('colab-card-feedback', true, '');
     }
 
     // Keep open modal synchronized when install completes
@@ -2154,11 +2191,15 @@
     var btn = this;
     var oldTxt = btn.textContent;
     btn.disabled = true; btn.textContent = '刷新中…';
+    dismissedPubProbeErr = '';
     setColabFeedback('colab-card-feedback', true, '');
     try {
       var st = await refreshColabAuth(true);
       if (st) {
-        setColabFeedback('colab-card-feedback', !!st.logged_in, st.logged_in ? '状态已刷新：Google Colab 授权有效' : (st.error || '当前未登录 Google Colab'));
+        var pubIssue = st.logged_in && st.public_api && !st.public_api.ready && st.public_api.error;
+        if (!pubIssue) {
+          setColabFeedback('colab-card-feedback', !!st.logged_in, st.logged_in ? '状态已刷新：Google Colab 授权有效' : (st.error || '当前未登录 Google Colab'));
+        }
         showToast('已刷新 Google Colab 状态');
       } else {
         showToast('当前后端为旧版进程，请重启控制台后刷新');
@@ -2890,6 +2931,11 @@
     var closeBtn = el.querySelector('.accel-fb-close');
     if (closeBtn) {
       closeBtn.addEventListener('click', function () {
+        if (el.dataset.source === 'pub_probe' && el.dataset.pubErr) {
+          dismissedPubProbeErr = el.dataset.pubErr;
+        }
+        el.dataset.source = '';
+        el.dataset.pubErr = '';
         setAccelFeedback(elId, true, '');
       });
     }

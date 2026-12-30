@@ -894,6 +894,30 @@ def _extract_error_snippet(exc, max_len=140):
     return text
 
 
+_USER_PROJECT_DENIED_MSG = (
+    'Colab Public API 配额项目无权访问 (HTTP 403 USER_PROJECT_DENIED) — '
+    '常见于切换了 Google 账号或原 GCP 项目已停用。请在「密钥 → Google Colab CLI 账号授权」'
+    '留空项目 ID 后点击「重新开通 Public API」为当前账号重新创建/绑定免费项目。'
+)
+
+
+def _is_user_project_denied(exc, status_code=None, snippet=''):
+    code = status_code
+    if code is None:
+        code = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+    if code != 403:
+        return False
+    err_reason = str(getattr(exc, 'error_reason', '') or '').strip().upper()
+    if err_reason == 'USER_PROJECT_DENIED':
+        return True
+    txt = (str(snippet or '') + ' ' + str(exc or '')).lower()
+    return (
+        'user_project_denied' in txt
+        or 'serviceusage.services.use' in txt
+        or 'permission to use project' in txt
+    )
+
+
 def grab_with_client(
     session,
     state_obj,
@@ -977,7 +1001,13 @@ def grab_with_client(
         log('allocator warn: could not read balance (%r), continuing' % exc)
 
     # 2. Sync existing sessions and adopt matching live G4
-    local_sessions, assignments = state_obj.sync_sessions()
+    try:
+        local_sessions, assignments = state_obj.sync_sessions()
+    except exc_request as exc:
+        code = status_code_fn(exc) if status_code_fn else getattr(exc, 'status_code', None)
+        if _is_user_project_denied(exc, status_code=code):
+            raise AllocationError(_USER_PROJECT_DENIED_MSG, code=6, safe_to_clear_nbh=False)
+        raise
     baseline_endpoints = {a.endpoint for a in assignments}
     assignment_by_ep = {a.endpoint: a for a in assignments}
 
@@ -1293,6 +1323,8 @@ def grab_with_client(
                         safe_clear = bool(confirmed_terminal and not active_op_name and not active_request_id and not op_persist_failed)
                         if code == 400 and confirmed_terminal:
                             msg = 'no entitlement or quota for %s (HTTP 400)%s%s' % (gpu, reason_tag, note)
+                        elif _is_user_project_denied(exc, status_code=code, snippet=snippet):
+                            msg = _USER_PROJECT_DENIED_MSG
                         elif code == 412:
                             msg = 'Colab API 配额或前提受拒 (HTTP 412)%s%s — 与显卡临时缺货不同，请检查配额/项目权限' % (reason_tag, note)
                         else:
@@ -1778,7 +1810,12 @@ def adopt_external_assignment(
         from colab_cli.state import SessionState as _SessState
         session_state_cls = _SessState
 
-    local_sessions, assignments = state_obj.sync_sessions()
+    try:
+        local_sessions, assignments = state_obj.sync_sessions()
+    except Exception as exc:
+        if _is_user_project_denied(exc):
+            raise AllocationError(_USER_PROJECT_DENIED_MSG, code=6, safe_to_clear_nbh=False)
+        raise
     if not assignments:
         raise AllocationError('云端未检测到活跃的 Colab 实例（可能已释放）', code=11)
 

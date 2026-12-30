@@ -178,6 +178,12 @@ try:
                     res['email'] = str((ur.json() or {}).get('email') or '')
             except Exception:
                 pass
+        if res['email'] and not str(getattr(creds, 'account', '') or '').strip() and hasattr(creds, 'with_account'):
+            try:
+                creds = creds.with_account(res['email'])
+                cauth._save_token_to_keyring(creds.to_json())
+            except Exception:
+                pass
         client = Client(Prod(), sess)
         try:
             info = client.get_consumption_user_info()
@@ -215,7 +221,23 @@ try:
                 res['error'] = '凭据有效，但拉取余额暂时失败 (%s)' % type(exc).__name__
         try:
             from core import colab_public_api as pub_api
-            res['public_api'] = pub_api.probe_public_api_status(creds, session=sess)
+            pub_st = pub_api.probe_public_api_status(creds, session=sess, account_email=res.get('email') or '')
+            res['public_api'] = pub_st
+            if pub_st.get('ready') and pub_st.get('quota_project') and res.get('email'):
+                try:
+                    raw_cfg = pub_api.load_public_api_config()
+                    if (
+                        str(raw_cfg.get('quota_project') or '') != str(pub_st.get('quota_project') or '')
+                        or str(raw_cfg.get('account_email') or '') != str(res['email']).strip().lower()
+                    ):
+                        pub_api.save_public_api_config(
+                            quota_project=pub_st['quota_project'],
+                            enabled=bool(raw_cfg.get('enabled', True)),
+                            public_api_supported=True,
+                            account_email=res['email'],
+                        )
+                except Exception:
+                    pass
         except Exception:
             pass
     else:
@@ -223,14 +245,20 @@ try:
         res['state'] = 'authenticated'
         try:
             from core import colab_public_api as pub_api
-            cfg = pub_api.load_public_api_config()
+            cfg = pub_api.load_public_api_config(account_email=res.get('email') or '')
+            mismatch = bool(cfg.get('account_mismatch'))
             res['public_api'] = {
                 'configured': bool(cfg.get('quota_project')),
                 'enabled': bool(cfg.get('enabled', True)),
-                'ready': bool(cfg.get('quota_project') and cfg.get('public_api_supported')),
+                'ready': bool(cfg.get('quota_project') and cfg.get('public_api_supported') and not mismatch),
                 'quota_project': str(cfg.get('quota_project') or ''),
                 'http_status': None,
-                'error': '',
+                'error': (
+                    '当前登录的 Google 账号尚未绑定自己的免费 GCP 配额项目（本机原配置属于其他账号），请点击「一键开通 Public API」为当前账号自动创建并启用。'
+                    if mismatch else ''
+                ),
+                'error_reason': ('ACCOUNT_MISMATCH' if mismatch else ''),
+                'account_mismatch': mismatch,
             }
         except Exception:
             pass
@@ -282,10 +310,47 @@ from importlib import resources
 req = json.loads(sys.stdin.read() or '{}')
 code = str(req.get('code') or '').strip()
 code_verifier = str(req.get('code_verifier') or '').strip()
+repo_root = str(req.get('repo_root') or '')
+fallback_prev_email = str(req.get('fallback_prev_email') or '').strip()
 config_path = os.path.expanduser(req.get('client_oauth_config') or '~/.colab-cli-oauth-config.json')
+if repo_root and repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
 from colab_cli import auth as cauth
+from google.auth.transport.requests import AuthorizedSession
 from google_auth_oauthlib.flow import InstalledAppFlow
+
+def _jwt_email(tok):
+    parts = str(tok or '').split('.')
+    if len(parts) < 2:
+        return ''
+    try:
+        p = parts[1] + '=' * (-len(parts[1]) % 4)
+        return str(json.loads(base64.urlsafe_b64decode(p.encode('ascii')).decode('utf-8', 'replace')).get('email') or '')
+    except Exception:
+        return ''
+
+def _read_existing_email():
+    raw_prev = None
+    try:
+        raw_prev = cauth._get_token_from_keyring()
+    except Exception:
+        raw_prev = None
+    if not raw_prev and os.path.exists(cauth.LEGACY_TOKEN_PATH):
+        try:
+            with open(cauth.LEGACY_TOKEN_PATH, 'r', encoding='utf-8') as f:
+                raw_prev = f.read()
+        except Exception:
+            raw_prev = None
+    if raw_prev:
+        try:
+            obj = json.loads(raw_prev)
+            return _jwt_email(obj.get('id_token')) or str(obj.get('account') or '')
+        except Exception:
+            pass
+    return ''
+
+prev_email = _read_existing_email() or fallback_prev_email
 
 client_config = None
 if os.path.exists(config_path):
@@ -314,30 +379,82 @@ except Exception as exc:
     sys.exit(0)
 
 creds = flow.credentials
+email = _jwt_email(getattr(creds, 'id_token', None))
+if not email:
+    try:
+        ur = AuthorizedSession(creds).get('https://www.googleapis.com/oauth2/v3/userinfo', timeout=10)
+        if ur.ok:
+            email = str((ur.json() or {}).get('email') or '')
+    except Exception:
+        pass
+if email and hasattr(creds, 'with_account'):
+    try:
+        creds = creds.with_account(email)
+    except Exception:
+        pass
 cauth._save_token_to_keyring(creds.to_json())
 try:
     cauth._remove_legacy_token()
 except Exception:
     pass
 
-email = ''
-if getattr(creds, 'id_token', None):
-    parts = str(creds.id_token).split('.')
-    if len(parts) >= 2:
-        try:
-            p = parts[1] + '=' * (-len(parts[1]) % 4)
-            email = str(json.loads(base64.urlsafe_b64decode(p.encode('ascii')).decode('utf-8', 'replace')).get('email') or '')
-        except Exception:
-            pass
+try:
+    from core import colab_public_api as pub_api
+    pub_api.switch_public_api_account(new_email=email, prev_email=prev_email)
+except Exception:
+    pass
 
 print('COLAB_AUTH_JSON=' + json.dumps({'ok': True, 'email': email}, ensure_ascii=False))
 """
 
 
 _LOGOUT_HELPER_CODE = r"""
-import json, os, sys
+import base64, json, os, sys
 import keyring
 from colab_cli import auth as cauth
+
+req = json.loads(sys.stdin.read() or '{}')
+repo_root = str(req.get('repo_root') or '')
+fallback_prev_email = str(req.get('fallback_prev_email') or '').strip()
+if repo_root and repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+
+def _jwt_email(tok):
+    parts = str(tok or '').split('.')
+    if len(parts) < 2:
+        return ''
+    try:
+        p = parts[1] + '=' * (-len(parts[1]) % 4)
+        return str(json.loads(base64.urlsafe_b64decode(p.encode('ascii')).decode('utf-8', 'replace')).get('email') or '')
+    except Exception:
+        return ''
+
+raw_prev = None
+try:
+    raw_prev = cauth._get_token_from_keyring()
+except Exception:
+    raw_prev = None
+if not raw_prev and os.path.exists(cauth.LEGACY_TOKEN_PATH):
+    try:
+        with open(cauth.LEGACY_TOKEN_PATH, 'r', encoding='utf-8') as f:
+            raw_prev = f.read()
+    except Exception:
+        raw_prev = None
+prev_email = ''
+if raw_prev:
+    try:
+        obj = json.loads(raw_prev)
+        prev_email = _jwt_email(obj.get('id_token')) or str(obj.get('account') or '')
+    except Exception:
+        prev_email = ''
+if not prev_email:
+    prev_email = fallback_prev_email
+
+try:
+    from core import colab_public_api as pub_api
+    pub_api.unbind_active_public_api_account(prev_email=prev_email)
+except Exception:
+    pass
 
 deleted = False
 try:
@@ -383,7 +500,12 @@ try:
             cauth._save_token_to_keyring(creds.to_json())
         except Exception:
             pass
-    out = pub_api.init_free_quota_project(creds, existing_project_id=existing_project_id)
+    acct_email = pub_api.extract_credentials_email(creds) or str(tok_obj.get('account') or '')
+    out = pub_api.init_free_quota_project(
+        creds,
+        existing_project_id=existing_project_id,
+        account_email=acct_email,
+    )
     print('COLAB_AUTH_JSON=' + json.dumps(out, ensure_ascii=False))
 except Exception as exc:
     print('COLAB_AUTH_JSON=' + json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
@@ -429,7 +551,13 @@ try:
     base_sess = AuthorizedSession(creds)
 
     # Resolve free GCP quota project (required by drive.googleapis.com for ADC credentials)
-    cfg = pub_api.load_public_api_config()
+    acct_email = pub_api.resolve_account_email(
+        creds=creds,
+        session=base_sess,
+        account_email=str(tok_obj.get('account') or ''),
+        allow_userinfo=True,
+    )
+    cfg = pub_api.load_public_api_config(account_email=acct_email)
     qp = str(cfg.get('quota_project') or '').strip()
     if not qp:
         projects = pub_api.list_active_gcp_projects(base_sess)
@@ -759,15 +887,22 @@ class ColabAuthManager:
             if flow_id and pf.get('flow_id') != flow_id:
                 raise ValueError('授权会话不匹配，请使用最新打开的授权页重试')
             verifier = str(pf.get('code_verifier') or '')
+            cached_prev_email = str(self._status.get('email') or '').strip()
 
         exe, colab_py = self._resolve_colab_env()
         if not colab_py:
             raise ValueError('未检测到 google-colab-cli，请先安装')
 
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         res = self._py_runner_fn(
             colab_py,
             _COMPLETE_FLOW_HELPER_CODE,
-            {'code': clean_code, 'code_verifier': verifier},
+            {
+                'code': clean_code,
+                'code_verifier': verifier,
+                'repo_root': repo_root,
+                'fallback_prev_email': cached_prev_email,
+            },
             timeout=45,
         )
         if not res.get('ok'):
@@ -784,9 +919,17 @@ class ColabAuthManager:
     def logout(self):
         """Remove cached OAuth2 token from OS/file keyring and mark status logged_out."""
         exe, colab_py = self._resolve_colab_env()
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with self._lock:
+            cached_prev_email = str(self._status.get('email') or '').strip()
         if colab_py:
             try:
-                self._py_runner_fn(colab_py, _LOGOUT_HELPER_CODE, {}, timeout=20)
+                self._py_runner_fn(
+                    colab_py,
+                    _LOGOUT_HELPER_CODE,
+                    {'repo_root': repo_root, 'fallback_prev_email': cached_prev_email},
+                    timeout=20,
+                )
             except Exception as exc:
                 self._log_fn('colab_auth logout warn: %r' % exc)
         with self._lock:
@@ -800,6 +943,15 @@ class ColabAuthManager:
                 'balance': None,
                 'eligible_gpus': [],
                 'has_g4': False,
+                'public_api': {
+                    'configured': False,
+                    'ready': False,
+                    'quota_project': '',
+                    'http_status': None,
+                    'error': '',
+                    'error_reason': '',
+                    'account_mismatch': False,
+                },
                 'colab_exe': exe,
                 'checked_at': time_utils.format_beijing(),
                 'error': '',

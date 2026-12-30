@@ -12,6 +12,7 @@ PR #368 (quota_project settings), providing:
 - Zero-gcloud, zero-billing-card free GCP quota project initialization using the existing
   Colab OAuth2 token (`cloud-platform` + `colaboratory` scopes).
 """
+import base64
 import datetime as dt
 import json
 import os
@@ -92,39 +93,177 @@ def _cli_supports_native_quota_project():
         return False
 
 
-def load_public_api_config(config_path=None, cli_settings_path=None):
-    """Load persisted Public API quota_project config, falling back to official CLI settings.json."""
+def _normalize_account_email(email):
+    s = str(email or '').strip().lower()
+    return s if ('@' in s and len(s) >= 3) else ''
+
+
+def extract_credentials_email(creds):
+    """Best-effort offline extraction of caller email from google.oauth2 Credentials."""
+    if creds is None:
+        return ''
+    for attr in ('id_token', '_id_token'):
+        tok = getattr(creds, attr, None)
+        if isinstance(tok, dict):
+            em = _normalize_account_email(tok.get('email'))
+            if em:
+                return em
+        elif isinstance(tok, str) and tok.count('.') >= 2:
+            try:
+                part = tok.split('.')[1]
+                part += '=' * (-len(part) % 4)
+                raw = base64.urlsafe_b64decode(part.encode('ascii'))
+                obj = json.loads(raw.decode('utf-8', 'replace'))
+                em = _normalize_account_email(obj.get('email'))
+                if em:
+                    return em
+            except Exception:
+                pass
+    for attr in ('account', '_account', 'email'):
+        em = _normalize_account_email(getattr(creds, attr, None))
+        if em:
+            return em
+    return ''
+
+
+def resolve_account_email(creds=None, session=None, account_email='', allow_userinfo=False):
+    """Resolve current Google account email from explicit arg, creds/token metadata, or optional userinfo."""
+    em = _normalize_account_email(account_email) or extract_credentials_email(creds)
+    if em:
+        return em
+    if allow_userinfo and session is not None:
+        try:
+            r = session.get('https://www.googleapis.com/oauth2/v3/userinfo', timeout=8.0)
+            if getattr(r, 'ok', False):
+                txt = getattr(r, 'text', '') or ''
+                data = json.loads(txt) if txt.strip() else (r.json() if hasattr(r, 'json') else {})
+                if isinstance(data, dict):
+                    em = _normalize_account_email(data.get('email'))
+                    if em:
+                        return em
+        except Exception:
+            pass
+    return ''
+
+
+def _state_has_ready_credentials(state_obj):
+    """Return False when `state_obj.client` is an uninitialized lazy colab-cli State property with no stored token.
+
+    Prevents wrap_state_for_public_api() from accidentally triggering colab_cli's interactive
+    `input('Enter the authorization code: ')` flow inside non-interactive subprocesses.
+    """
+    if state_obj is None:
+        return False
+    if not isinstance(getattr(type(state_obj), 'client', None), property):
+        return True
+    if getattr(state_obj, '_client', None) is not None:
+        return True
+    if not hasattr(state_obj, 'auth_provider'):
+        return True
+    ap = getattr(state_obj, 'auth_provider', '')
+    ap_val = str(getattr(ap, 'value', ap) or '').strip().lower()
+    if ap_val and ap_val != 'oauth2':
+        return True
+    try:
+        from colab_cli import auth as cauth
+        raw_tok = None
+        try:
+            raw_tok = cauth._get_token_from_keyring()
+        except Exception:
+            raw_tok = None
+        if raw_tok:
+            return True
+        legacy_path = getattr(cauth, 'LEGACY_TOKEN_PATH', '')
+        if legacy_path and os.path.exists(legacy_path):
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def format_public_api_error_hint(status_code, error_reason='', raw_message='', quota_project=''):
+    """Return an actionable Chinese guidance string for known Public API 403 quota-project failures."""
+    code = int(status_code or 0)
+    reason = str(error_reason or '').strip().upper()
+    msg_low = str(raw_message or '').lower()
+    if code == 403 and (
+        reason == 'USER_PROJECT_DENIED'
+        or 'user_project_denied' in msg_low
+        or 'serviceusage.services.use' in msg_low
+        or 'permission to use project' in msg_low
+    ):
+        qp_txt = (' %s' % quota_project) if quota_project else ''
+        return (
+            '当前 Google 账号无权使用配额项目%s（403 USER_PROJECT_DENIED），'
+            '常见于切换了 Google 账号、原 GCP 项目已删除/停用或缺少 Service Usage Consumer 权限。'
+            '请留空项目 ID 后点击「重新开通 Public API」为当前账号重新创建/绑定免费项目。'
+            % qp_txt
+        )
+    return ''
+
+
+def load_public_api_config(config_path=None, cli_settings_path=None, account_email=''):
+    """Load persisted Public API quota_project config, scoped by account_email when known.
+
+    Backward compatible with legacy public_api.json files that do not yet record account_email.
+    """
     cfg_path = config_path or default_public_api_config_path()
     cli_path = cli_settings_path or default_cli_settings_path()
+    req_email = _normalize_account_email(account_email)
     out = {
         'quota_project': '',
         'enabled': True,
         'public_api_supported': None,
         'verified_at': '',
+        'account_email': '',
+        'account_projects': {},
+        'account_mismatch': False,
+        'stale_quota_project': '',
     }
     # Check official CLI settings.json first (e.g. if user ran future CLI 1.0 `colab init-gcp-project`)
+    cli_qp = ''
     if cli_path and os.path.isfile(cli_path):
         try:
             with open(cli_path, 'r', encoding='utf-8') as f:
                 cobj = json.load(f)
             if isinstance(cobj, dict):
-                qp = str(cobj.get('quota_project') or '').strip()
-                if qp:
-                    out['quota_project'] = qp
+                cli_qp = str(cobj.get('quota_project') or '').strip()
+                if cli_qp:
+                    out['quota_project'] = cli_qp
                 if cobj.get('public_api_supported') is not None:
                     out['public_api_supported'] = bool(cobj['public_api_supported'])
         except (OSError, ValueError):
             pass
 
     # Overlay dedicated public_api.json (not stripped by colab-cli 0.8.1 update-check saves)
+    pub_obj = None
     if cfg_path and os.path.isfile(cfg_path):
         try:
             with open(cfg_path, 'r', encoding='utf-8') as f:
                 obj = json.load(f)
             if isinstance(obj, dict):
+                pub_obj = obj
+                raw_map = obj.get('account_projects')
+                if isinstance(raw_map, dict):
+                    clean_map = {}
+                    for k, v in raw_map.items():
+                        nk = _normalize_account_email(k)
+                        nv = str(v or '').strip()
+                        if nk and nv:
+                            clean_map[nk] = nv
+                    out['account_projects'] = clean_map
+                out['account_email'] = _normalize_account_email(obj.get('account_email'))
                 qp = str(obj.get('quota_project') or '').strip()
+                unbound_qp = str(obj.get('unbound_quota_project') or '').strip()
                 if qp:
                     out['quota_project'] = qp
+                elif 'quota_project' in obj and cli_qp and (
+                    cli_qp in out['account_projects'].values()
+                    or (unbound_qp and cli_qp == unbound_qp)
+                ):
+                    # Ignore stale settings.json project that belongs to a previously unbound account
+                    out['quota_project'] = ''
+                    out['public_api_supported'] = None
                 if 'enabled' in obj:
                     out['enabled'] = bool(obj['enabled'])
                 if obj.get('public_api_supported') is not None:
@@ -133,6 +272,26 @@ def load_public_api_config(config_path=None, cli_settings_path=None):
                     out['verified_at'] = str(obj['verified_at'])
         except (OSError, ValueError):
             pass
+
+    if req_email:
+        mapped = out['account_projects'].get(req_email, '')
+        if mapped:
+            out['quota_project'] = mapped
+            out['account_email'] = req_email
+            out['account_mismatch'] = False
+            if out['public_api_supported'] is None:
+                out['public_api_supported'] = True
+        elif out['account_email'] and out['account_email'] != req_email:
+            # Persisted active quota_project explicitly belongs to a different Google account
+            if out['quota_project']:
+                out['stale_quota_project'] = out['quota_project']
+                out['account_mismatch'] = True
+            out['quota_project'] = ''
+            out['public_api_supported'] = False
+        elif pub_obj is not None and not out['quota_project'] and out['account_projects']:
+            # Explicitly unbound after logout/account switch and current account has no mapped project yet
+            out['account_mismatch'] = False
+
     return out
 
 
@@ -143,6 +302,9 @@ def save_public_api_config(
     verified_at='',
     config_path=None,
     cli_settings_path=None,
+    account_email='',
+    account_projects=None,
+    unbound_quota_project='',
 ):
     """Persist Public API quota_project safely for 0.8.1 and forward-compatibly for 1.0.0."""
     qp = str(quota_project or '').strip()
@@ -150,12 +312,49 @@ def save_public_api_config(
         qp = validate_project_id(qp)
     cfg_path = config_path or default_public_api_config_path()
     cli_path = cli_settings_path or default_cli_settings_path()
+    norm_email = _normalize_account_email(account_email)
+
+    merged_projects = {}
+    if cfg_path and os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, 'r', encoding='utf-8') as f:
+                prev = json.load(f)
+            if isinstance(prev, dict):
+                prev_map = prev.get('account_projects')
+                if isinstance(prev_map, dict):
+                    for k, v in prev_map.items():
+                        nk = _normalize_account_email(k)
+                        nv = str(v or '').strip()
+                        if nk and nv:
+                            merged_projects[nk] = nv
+                prev_email = _normalize_account_email(prev.get('account_email'))
+                prev_qp = str(prev.get('quota_project') or '').strip()
+                if prev_email and prev_qp and prev_email not in merged_projects:
+                    merged_projects[prev_email] = prev_qp
+        except (OSError, ValueError):
+            pass
+
+    if isinstance(account_projects, dict):
+        for k, v in account_projects.items():
+            nk = _normalize_account_email(k)
+            nv = str(v or '').strip()
+            if nk and nv:
+                merged_projects[nk] = nv
+    if norm_email and qp:
+        merged_projects[norm_email] = qp
+
     payload = {
         'quota_project': qp,
         'enabled': bool(enabled),
         'public_api_supported': public_api_supported,
         'verified_at': verified_at or dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
     }
+    if norm_email:
+        payload['account_email'] = norm_email
+    if merged_projects:
+        payload['account_projects'] = merged_projects
+    if not qp and str(unbound_quota_project or '').strip():
+        payload['unbound_quota_project'] = str(unbound_quota_project).strip()
     _atomic_write_json(cfg_path, payload)
 
     # Forward-compatible sync into ~/.config/colab-cli/settings.json:
@@ -170,15 +369,138 @@ def save_public_api_config(
                 cli_obj = loaded
         if qp:
             cli_obj['quota_project'] = qp
+        else:
+            cli_obj.pop('quota_project', None)
         if public_api_supported is not None:
             cli_obj['public_api_supported'] = bool(public_api_supported)
+        else:
+            cli_obj.pop('public_api_supported', None)
         if _cli_supports_native_quota_project():
             cli_obj['use_public_api'] = bool(enabled and qp)
+        elif not qp and 'use_public_api' in cli_obj:
+            cli_obj['use_public_api'] = False
         if cli_path:
             _atomic_write_json(cli_path, cli_obj)
     except Exception:
         pass
     return payload
+
+
+def unbind_active_public_api_account(prev_email='', config_path=None, cli_settings_path=None):
+    """Clear active quota_project on logout while preserving per-account project mapping."""
+    cfg_path = config_path or default_public_api_config_path()
+    cli_path = cli_settings_path or default_cli_settings_path()
+    has_pub = bool(cfg_path and os.path.isfile(cfg_path))
+    cur = load_public_api_config(config_path=cfg_path, cli_settings_path=cli_path)
+    if not has_pub and not cur.get('quota_project'):
+        return {'changed': False, 'quota_project': ''}
+
+    prev_e = _normalize_account_email(prev_email)
+    existing_acct = _normalize_account_email(cur.get('account_email'))
+    existing_qp = str(cur.get('quota_project') or '').strip()
+    prev_unbound = ''
+    if has_pub:
+        try:
+            with open(cfg_path, 'r', encoding='utf-8') as f:
+                raw_prev = json.load(f)
+            if isinstance(raw_prev, dict):
+                prev_unbound = str(raw_prev.get('unbound_quota_project') or '').strip()
+        except (OSError, ValueError):
+            pass
+    proj_map = dict(cur.get('account_projects') or {})
+    if existing_qp:
+        owner = existing_acct or prev_e
+        if owner:
+            proj_map[owner] = existing_qp
+
+    save_public_api_config(
+        quota_project='',
+        enabled=bool(cur.get('enabled', True)),
+        public_api_supported=None,
+        verified_at=str(cur.get('verified_at') or ''),
+        config_path=cfg_path,
+        cli_settings_path=cli_path,
+        account_email='',
+        account_projects=proj_map,
+        unbound_quota_project=(existing_qp or prev_unbound),
+    )
+    return {'changed': True, 'quota_project': ''}
+
+
+def switch_public_api_account(new_email='', prev_email='', config_path=None, cli_settings_path=None):
+    """Reconcile persisted quota_project when signing in or switching Google accounts."""
+    cfg_path = config_path or default_public_api_config_path()
+    cli_path = cli_settings_path or default_cli_settings_path()
+    has_pub = bool(cfg_path and os.path.isfile(cfg_path))
+    cur = load_public_api_config(config_path=cfg_path, cli_settings_path=cli_path)
+    proj_map = dict(cur.get('account_projects') or {})
+    existing_qp = str(cur.get('quota_project') or '').strip()
+    existing_acct = _normalize_account_email(cur.get('account_email'))
+    new_e = _normalize_account_email(new_email)
+    prev_e = _normalize_account_email(prev_email)
+
+    if not has_pub and not existing_qp and not proj_map:
+        return {'changed': False, 'quota_project': '', 'cleared': False}
+
+    # Remember previous owner's project before switching (only when owner is unambiguous)
+    if existing_qp:
+        if existing_acct:
+            proj_map[existing_acct] = existing_qp
+        elif prev_e:
+            proj_map[prev_e] = existing_qp
+
+    if not new_e:
+        return {'changed': False, 'quota_project': existing_qp, 'cleared': False}
+
+    mapped = proj_map.get(new_e, '')
+    if mapped:
+        save_public_api_config(
+            quota_project=mapped,
+            enabled=bool(cur.get('enabled', True)),
+            public_api_supported=True,
+            verified_at=str(cur.get('verified_at') or ''),
+            config_path=cfg_path,
+            cli_settings_path=cli_path,
+            account_email=new_e,
+            account_projects=proj_map,
+        )
+        return {'changed': True, 'quota_project': mapped, 'cleared': False}
+
+    account_changed = (
+        (bool(prev_e) and new_e != prev_e)
+        or (bool(existing_acct) and new_e != existing_acct)
+    )
+    if account_changed:
+        save_public_api_config(
+            quota_project='',
+            enabled=bool(cur.get('enabled', True)),
+            public_api_supported=None,
+            verified_at=str(cur.get('verified_at') or ''),
+            config_path=cfg_path,
+            cli_settings_path=cli_path,
+            account_email=new_e,
+            account_projects=proj_map,
+            unbound_quota_project=existing_qp,
+        )
+        return {'changed': True, 'quota_project': '', 'cleared': True}
+
+    # Same account re-auth (or unambiguous owner) keeps existing_qp and binds account_email
+    if existing_qp and (prev_e == new_e or existing_acct == new_e):
+        proj_map[new_e] = existing_qp
+        save_public_api_config(
+            quota_project=existing_qp,
+            enabled=bool(cur.get('enabled', True)),
+            public_api_supported=cur.get('public_api_supported'),
+            verified_at=str(cur.get('verified_at') or ''),
+            config_path=cfg_path,
+            cli_settings_path=cli_path,
+            account_email=new_e,
+            account_projects=proj_map,
+        )
+        return {'changed': True, 'quota_project': existing_qp, 'cleared': False}
+
+    # Ambiguous legacy file (no prev_email and no recorded account_email): keep as-is and let remote probe verify
+    return {'changed': False, 'quota_project': existing_qp, 'cleared': False}
 
 
 def normalize_proxy_url(url):
@@ -871,10 +1193,16 @@ class PublicApiClient:
         return self._request_json('DELETE', '/v1beta/' + target, params={'allowMissing': 'true'}, timeout=30.0)
 
 
-def probe_public_api_status(creds, config_path=None, cli_settings_path=None, session=None):
+def probe_public_api_status(creds, config_path=None, cli_settings_path=None, session=None, account_email=''):
     """Read-only check of Public API readiness & configured free GCP quota project (0 CU, no VM created)."""
-    cfg = load_public_api_config(config_path=config_path, cli_settings_path=cli_settings_path)
+    acct = _normalize_account_email(account_email) or extract_credentials_email(creds)
+    cfg = load_public_api_config(
+        config_path=config_path,
+        cli_settings_path=cli_settings_path,
+        account_email=acct,
+    )
     qp = str(cfg.get('quota_project') or '').strip()
+    mismatch = bool(cfg.get('account_mismatch'))
     out = {
         'configured': bool(qp),
         'enabled': bool(cfg.get('enabled', True)),
@@ -883,7 +1211,16 @@ def probe_public_api_status(creds, config_path=None, cli_settings_path=None, ses
         'http_status': None,
         'runtimes_count': None,
         'error': '',
+        'error_reason': '',
+        'account_mismatch': mismatch,
     }
+    if mismatch:
+        out['error_reason'] = 'ACCOUNT_MISMATCH'
+        out['error'] = (
+            '当前登录的 Google 账号尚未绑定自己的免费 GCP 配额项目（本机原配置属于其他账号），'
+            '请点击「一键开通 Public API」为当前账号自动创建并启用。'
+        )
+        return out
     if not qp:
         return out
     if session is None and creds is not None:
@@ -909,13 +1246,18 @@ def probe_public_api_status(creds, config_path=None, cli_settings_path=None, ses
             out['runtimes_count'] = len(data.get('runtimes') or [])
             return out
         err_msg = getattr(r, 'reason', '') or ('HTTP %s' % out['http_status'])
+        err_reason = ''
         try:
-            em = (json.loads(r.text).get('error') or {}).get('message')
-            if em:
-                err_msg = em
+            err_obj = json.loads(r.text).get('error') if (getattr(r, 'text', '') or '').strip() else None
+            if isinstance(err_obj, dict):
+                err_reason, _d, _md, _st, em = _extract_google_error_info(err_obj)
+                if em:
+                    err_msg = em
         except Exception:
             pass
-        out['error'] = str(err_msg)[:220]
+        out['error_reason'] = err_reason
+        friendly = format_public_api_error_hint(out['http_status'], err_reason, err_msg, quota_project=qp)
+        out['error'] = friendly or str(err_msg)[:220]
     except Exception as exc:
         out['error'] = str(exc)[:220]
     return out
@@ -966,6 +1308,7 @@ def init_free_quota_project(
     sleep_fn=time.sleep,
     clock_fn=time.time,
     log_fn=None,
+    account_email='',
 ):
     """One-click zero-gcloud setup of a free GCP quota project with colaboratory.googleapis.com enabled.
 
@@ -1087,12 +1430,19 @@ def init_free_quota_project(
             % (pid, COLAB_SERVICE_NAME, probe_res.get('http_status'), probe_res.get('error'))
         )
 
+    acct = resolve_account_email(
+        creds=creds,
+        session=base_session,
+        account_email=account_email,
+        allow_userinfo=True,
+    )
     save_public_api_config(
         quota_project=pid,
         enabled=True,
         public_api_supported=True,
         config_path=config_path,
         cli_settings_path=cli_settings_path,
+        account_email=acct,
     )
     action_txt = '已自动创建免费 GCP 配额项目' if created else '已绑定免费 GCP 配额项目'
     return {
@@ -1156,17 +1506,30 @@ def ensure_service_enabled(base_session, project_id, service_name, sleep_fn=time
     )
 
 
-def wrap_state_for_public_api(state_obj, config_path=None, cli_settings_path=None, require_public_api=True, log_fn=None):
+def wrap_state_for_public_api(
+    state_obj,
+    config_path=None,
+    cli_settings_path=None,
+    require_public_api=True,
+    log_fn=None,
+    account_email='',
+):
     """Wrap `colab_cli.common.state` so `.client` uses PublicApiClient when configured.
 
+    Reads disk config BEFORE touching the lazy `state_obj.client` property so logged-out
+    subprocesses never trigger colab-cli's interactive OAuth `input()` prompt.
     When `require_public_api=True` and `LLM_COLAB_ALLOW_LEGACY_ASSIGN != '1'`, raises a clear
-    RuntimeError if no free GCP quota project is configured yet (preventing silent fallback
-    into the broken 30s-timeout legacy `/tun/m/assign` HTTP 503 path).
+    RuntimeError if no free GCP quota project is configured yet (or if the persisted project
+    belongs to a different Google account), preventing silent fallback into the broken
+    30s-timeout legacy `/tun/m/assign` HTTP 503 path and cross-account 403 USER_PROJECT_DENIED.
     """
     allow_legacy = os.environ.get('LLM_COLAB_ALLOW_LEGACY_ASSIGN', '').strip() == '1'
-    cfg = load_public_api_config(config_path=config_path, cli_settings_path=cli_settings_path)
-    qp = str(cfg.get('quota_project') or '').strip()
-    if not qp or not cfg.get('enabled', True):
+    raw_cfg = load_public_api_config(
+        config_path=config_path,
+        cli_settings_path=cli_settings_path,
+    )
+    has_any_project = bool(raw_cfg.get('quota_project') or raw_cfg.get('account_projects'))
+    if (not raw_cfg.get('enabled', True)) or (not has_any_project):
         if require_public_api and not allow_legacy:
             raise RuntimeError(
                 'Colab Public API 尚未初始化免费 GCP 配额项目（已拦截旧 /tun/m/assign 30s-503 通道）。'
@@ -1174,9 +1537,49 @@ def wrap_state_for_public_api(state_obj, config_path=None, cli_settings_path=Non
             )
         return state_obj, False
 
+    if not _state_has_ready_credentials(state_obj):
+        if require_public_api and not allow_legacy:
+            raise RuntimeError(
+                '当前未检测到本地 Google Colab 登录凭据（已阻止交互式阻塞登录）。'
+                '请在控制台「密钥 → Google Colab CLI 账号授权」完成 Google 登录后再申请 G4。'
+            )
+        return state_obj, False
+
     base_client = state_obj.client
+    base_session = getattr(base_client, 'session', None)
+    base_creds = getattr(base_session, 'credentials', None)
+    has_account_scope = bool(raw_cfg.get('account_email') or raw_cfg.get('account_projects'))
+    acct = resolve_account_email(
+        creds=base_creds,
+        session=base_session,
+        account_email=account_email,
+        allow_userinfo=has_account_scope,
+    )
+    cfg = (
+        load_public_api_config(
+            config_path=config_path,
+            cli_settings_path=cli_settings_path,
+            account_email=acct,
+        )
+        if acct
+        else raw_cfg
+    )
+    qp = str(cfg.get('quota_project') or '').strip()
+    if not qp or not cfg.get('enabled', True):
+        if require_public_api and not allow_legacy:
+            if cfg.get('account_mismatch'):
+                raise RuntimeError(
+                    '当前登录的 Google 账号尚未绑定自己的免费 GCP 配额项目（本机配置属于其他账号）。'
+                    '请在控制台「密钥 → Google Colab CLI 账号授权」点击「一键开通 Public API」为当前账号完成免费配置。'
+                )
+            raise RuntimeError(
+                'Colab Public API 尚未初始化免费 GCP 配额项目（已拦截旧 /tun/m/assign 30s-503 通道）。'
+                '请在控制台「密钥 → Google Colab CLI 账号授权」点击「一键开通 Public API」完成免费配置。'
+            )
+        return state_obj, False
+
     pub_client = PublicApiClient(
-        session=base_client.session,
+        session=base_session,
         quota_project=qp,
         legacy_client=base_client,
         log_fn=log_fn,

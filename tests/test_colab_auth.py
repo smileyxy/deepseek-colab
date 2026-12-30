@@ -155,12 +155,14 @@ class TestColabAuthManager(unittest.TestCase):
         self.assertTrue(done['status']['has_g4'])
         self.assertEqual(authed_balances, [420.5])
 
-        # Logout clears keyring & cached credentials
+        # Logout clears keyring & cached credentials (including cached public_api state)
         out = mgr.logout()
         self.assertTrue(out['ok'])
         self.assertFalse(out['status']['logged_in'])
         self.assertEqual(out['status']['state'], 'logged_out')
         self.assertIsNone(out['status']['balance'])
+        self.assertFalse(out['status']['public_api']['configured'])
+        self.assertEqual(out['status']['public_api']['quota_project'], '')
 
     def test_async_install_transitions_from_missing_to_logged_out(self):
         installed = {'v': False}

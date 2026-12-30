@@ -3,6 +3,7 @@ initializer, strict no-legacy-fallback guard, future CLI 1.0 auto-delegation, an
 
 Strictly offline: uses only fake HTTP sessions and isolated temporary directories.
 """
+import base64
 import io
 import json
 import os
@@ -1309,6 +1310,360 @@ class TestAllocatorAndGatewayPublicApiIntegration(unittest.TestCase):
             )
             self.assertTrue(res_min['ok'])
             self.assertEqual(len(called_minimal), 1)
+
+
+class TestPublicApiAccountScopingAndUserProjectDenied(unittest.TestCase):
+    @staticmethod
+    def _fake_jwt(email):
+        payload = base64.urlsafe_b64encode(
+            json.dumps({'email': email}).encode('utf-8')
+        ).decode('ascii').rstrip('=')
+        return 'eyJhbGciOiJSUzI1NiJ9.%s.sig' % payload
+
+    def test_legacy_config_without_account_email_remains_compatible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = os.path.join(tmp, 'public_api.json')
+            cli_path = os.path.join(tmp, 'settings.json')
+            with open(pub_path, 'w', encoding='utf-8') as f:
+                json.dump({
+                    'quota_project': 'colab-cli-public-api-11223344',
+                    'enabled': True,
+                    'public_api_supported': True,
+                }, f)
+
+            loaded = pub_api.load_public_api_config(
+                config_path=pub_path, cli_settings_path=cli_path, account_email='alice@example.com'
+            )
+            self.assertEqual(loaded['quota_project'], 'colab-cli-public-api-11223344')
+            self.assertFalse(loaded['account_mismatch'])
+
+    def test_account_switch_logout_restore_and_wrap_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = os.path.join(tmp, 'public_api.json')
+            cli_path = os.path.join(tmp, 'settings.json')
+            with open(cli_path, 'w', encoding='utf-8') as f:
+                json.dump({'use_public_api': True}, f)
+
+            # 1. Alice binds project A
+            with mock.patch.object(pub_api, '_cli_supports_native_quota_project', return_value=True):
+                pub_api.save_public_api_config(
+                    'colab-cli-public-api-aaaa1111',
+                    enabled=True,
+                    public_api_supported=True,
+                    config_path=pub_path,
+                    cli_settings_path=cli_path,
+                    account_email='Alice@Example.com',
+                )
+
+            # 2. Bob is logged in externally (e.g. via CLI) -> mismatch detected BEFORE any HTTP call!
+            bob_creds = type('_Creds', (), {'id_token': self._fake_jwt('bob@example.com')})()
+            bob_sess = _FakeSession(lambda *a, **kw: (_ for _ in ()).throw(AssertionError('must not send HTTP on mismatch')))
+            bob_sess.credentials = bob_creds
+
+            bob_cfg = pub_api.load_public_api_config(
+                config_path=pub_path, cli_settings_path=cli_path, account_email='bob@example.com'
+            )
+            self.assertEqual(bob_cfg['quota_project'], '')
+            self.assertTrue(bob_cfg['account_mismatch'])
+            self.assertEqual(bob_cfg['stale_quota_project'], 'colab-cli-public-api-aaaa1111')
+
+            probe = pub_api.probe_public_api_status(
+                bob_creds, config_path=pub_path, cli_settings_path=cli_path, session=bob_sess
+            )
+            self.assertFalse(probe['ready'])
+            self.assertFalse(probe['configured'])
+            self.assertTrue(probe['account_mismatch'])
+            self.assertEqual(probe['error_reason'], 'ACCOUNT_MISMATCH')
+            self.assertEqual(len(bob_sess.calls), 0)
+
+            fake_state = type('_S', (), {'client': type('_C', (), {'session': bob_sess})(), '_client': None})()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('LLM_COLAB_ALLOW_LEGACY_ASSIGN', None)
+                with self.assertRaises(RuntimeError) as ctx:
+                    pub_api.wrap_state_for_public_api(
+                        fake_state, config_path=pub_path, cli_settings_path=cli_path, require_public_api=True
+                    )
+                self.assertIn('其他账号', str(ctx.exception))
+                self.assertNotIn('alice@example.com', str(ctx.exception).lower())
+
+                # Non-requiring path safely returns False instead of sending Alice's quota project
+                _, via_pub = pub_api.wrap_state_for_public_api(
+                    fake_state, config_path=pub_path, cli_settings_path=cli_path, require_public_api=False
+                )
+                self.assertFalse(via_pub)
+
+            # 3. Switching in UI from Alice -> Bob clears active project (incl. settings.json) while keeping Alice's map
+            with mock.patch.object(pub_api, '_cli_supports_native_quota_project', return_value=True):
+                sw = pub_api.switch_public_api_account(
+                    new_email='bob@example.com',
+                    prev_email='alice@example.com',
+                    config_path=pub_path,
+                    cli_settings_path=cli_path,
+                )
+            self.assertTrue(sw['cleared'])
+            self.assertEqual(sw['quota_project'], '')
+            with open(cli_path, 'r', encoding='utf-8') as f:
+                cli_after_sw = json.load(f)
+            self.assertNotIn('quota_project', cli_after_sw)
+            self.assertFalse(cli_after_sw.get('use_public_api', False))
+
+            # 4. Bob initializes his own project B -> both A and B preserved
+            pub_api.save_public_api_config(
+                'colab-cli-public-api-bbbb2222',
+                enabled=True,
+                public_api_supported=True,
+                config_path=pub_path,
+                cli_settings_path=cli_path,
+                account_email='bob@example.com',
+            )
+
+            # 5. Switching back to Alice seamlessly restores project A
+            sw_back = pub_api.switch_public_api_account(
+                new_email='alice@example.com',
+                prev_email='bob@example.com',
+                config_path=pub_path,
+                cli_settings_path=cli_path,
+            )
+            self.assertFalse(sw_back['cleared'])
+            self.assertEqual(sw_back['quota_project'], 'colab-cli-public-api-aaaa1111')
+
+            # 6. Logout unbinds active project while preserving per-account mappings
+            ub = pub_api.unbind_active_public_api_account(
+                prev_email='alice@example.com',
+                config_path=pub_path,
+                cli_settings_path=cli_path,
+            )
+            self.assertTrue(ub['changed'])
+            raw_after_logout = pub_api.load_public_api_config(config_path=pub_path, cli_settings_path=cli_path)
+            self.assertEqual(raw_after_logout['quota_project'], '')
+            self.assertEqual(raw_after_logout['account_projects'].get('alice@example.com'), 'colab-cli-public-api-aaaa1111')
+            self.assertEqual(raw_after_logout['account_projects'].get('bob@example.com'), 'colab-cli-public-api-bbbb2222')
+
+            # Even if stale settings.json still had Alice's old project, unbound public_api.json blocks it;
+            # but a brand-new project written by future CLI 1.0 `colab init-gcp-project` IS picked up.
+            with open(cli_path, 'w', encoding='utf-8') as f:
+                json.dump({'quota_project': 'colab-cli-public-api-aaaa1111'}, f)
+            self.assertEqual(
+                pub_api.load_public_api_config(config_path=pub_path, cli_settings_path=cli_path)['quota_project'],
+                '',
+            )
+            with open(cli_path, 'w', encoding='utf-8') as f:
+                json.dump({'quota_project': 'colab-cli-public-api-cccc3333'}, f)
+            self.assertEqual(
+                pub_api.load_public_api_config(config_path=pub_path, cli_settings_path=cli_path)['quota_project'],
+                'colab-cli-public-api-cccc3333',
+            )
+
+    def test_ambiguous_legacy_switch_does_not_misattribute_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = os.path.join(tmp, 'public_api.json')
+            cli_path = os.path.join(tmp, 'settings.json')
+            with open(pub_path, 'w', encoding='utf-8') as f:
+                json.dump({'quota_project': 'colab-cli-public-api-aaaa1111', 'enabled': True}, f)
+
+            # Previous token missing (prev_email=''), legacy file has no account_email -> must NOT bind Bob
+            res = pub_api.switch_public_api_account(
+                new_email='bob@example.com',
+                prev_email='',
+                config_path=pub_path,
+                cli_settings_path=cli_path,
+            )
+            self.assertFalse(res['changed'])
+            loaded = pub_api.load_public_api_config(config_path=pub_path, cli_settings_path=cli_path)
+            self.assertEqual(loaded['account_email'], '')
+            self.assertNotIn('bob@example.com', loaded['account_projects'])
+
+    def test_user_project_denied_403_in_probe_and_grab_sync_sessions(self):
+        err_payload = {
+            'error': {
+                'code': 403,
+                'message': 'Caller does not have required permission to use project colab-cli-public-api-dead9999. Grant the caller the roles/serviceusage.serviceUsageConsumer role, or a custom role with the serviceusage.services.use permission.',
+                'status': 'PERMISSION_DENIED',
+                'details': [{
+                    '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                    'reason': 'USER_PROJECT_DENIED',
+                    'domain': 'googleapis.com',
+                }],
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = os.path.join(tmp, 'public_api.json')
+            cli_path = os.path.join(tmp, 'settings.json')
+            with open(pub_path, 'w', encoding='utf-8') as f:
+                json.dump({'quota_project': 'colab-cli-public-api-dead9999', 'enabled': True}, f)
+
+            sess = _FakeSession(lambda m, u, kw: _FakeResp(403, err_payload, reason='Forbidden'))
+            probe = pub_api.probe_public_api_status(
+                creds=None, config_path=pub_path, cli_settings_path=cli_path, session=sess
+            )
+            self.assertFalse(probe['ready'])
+            self.assertEqual(probe['http_status'], 403)
+            self.assertEqual(probe['error_reason'], 'USER_PROJECT_DENIED')
+            self.assertIn('USER_PROJECT_DENIED', probe['error'])
+            self.assertIn('重新开通 Public API', probe['error'])
+
+            # Also verify grab_with_client translates sync_sessions() 403 USER_PROJECT_DENIED cleanly
+            pub_client = pub_api.PublicApiClient(
+                sess, 'colab-cli-public-api-dead9999',
+                too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+            )
+
+            class _StateObj:
+                def __init__(self, client):
+                    self.client = client
+
+                def sync_sessions(self):
+                    return {}, self.client.list_assignments()
+
+            pub_client.get_consumption_user_info = lambda: type('I', (), {'paid_compute_units_balance': 50.0})()
+            kw = dict(
+                accelerator_enum=type('A', (), {'G4': pub_api._EnumLike('G4', 'G4'), 'NONE': pub_api._EnumLike('NONE', 'NONE')}),
+                variant_enum=type('V', (), {'GPU': pub_api._EnumLike('GPU', 'GPU')}),
+                resolve_shape_fn=lambda a, high_mem=False: pub_api._EnumLike('STANDARD', 0),
+                session_state_cls=lambda **d: type('SS', (), d)(),
+                exc_too_many=_TooManyErr,
+                exc_request=_ReqErr,
+                exc_timeout=TimeoutError,
+                exc_conn=ConnectionError,
+                status_code_fn=lambda e: getattr(e, 'status_code', None),
+            )
+            with self.assertRaises(g4_allocator.AllocationError) as ctx:
+                g4_allocator.grab_with_client('llm-ds41', _StateObj(pub_client), gpu='G4', min_balance=0, **kw)
+            self.assertEqual(ctx.exception.code, 6)
+            self.assertFalse(ctx.exception.safe_to_clear_nbh)
+            self.assertIn('USER_PROJECT_DENIED', str(ctx.exception))
+            self.assertIn('重新开通 Public API', str(ctx.exception))
+
+            # Non-USER_PROJECT_DENIED sync error preserves original exception (no over-catching)
+            sess_500 = _FakeSession(lambda m, u, kw: _FakeResp(500, {'error': {'code': 500, 'message': 'internal'}}))
+            pub_500 = pub_api.PublicApiClient(
+                sess_500, 'colab-cli-public-api-dead9999',
+                too_many_exc_cls=_TooManyErr, request_exc_cls=_ReqErr,
+            )
+            pub_500.get_consumption_user_info = lambda: type('I', (), {'paid_compute_units_balance': 50.0})()
+            with self.assertRaises(_ReqErr):
+                g4_allocator.grab_with_client('llm-ds41', _StateObj(pub_500), gpu='G4', min_balance=0, **kw)
+
+    def test_audit_regressions_userinfo_fallback_lazy_state_and_unbound_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_path = os.path.join(tmp, 'public_api.json')
+            cli_path = os.path.join(tmp, 'settings.json')
+
+            # 1. Bug #2: wrap_state_for_public_api MUST NOT evaluate lazy state_obj.client when unconfigured or logged out!
+            client_accessed = []
+
+            class _LazyColabState:
+                _client = None
+                auth_provider = 'oauth2'
+
+                @property
+                def client(self):
+                    client_accessed.append(True)
+                    raise AssertionError('must not evaluate lazy state_obj.client when unconfigured or logged out!')
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('LLM_COLAB_ALLOW_LEGACY_ASSIGN', None)
+                with self.assertRaises(RuntimeError):
+                    pub_api.wrap_state_for_public_api(
+                        _LazyColabState(), config_path=pub_path, cli_settings_path=cli_path, require_public_api=True
+                    )
+                _, using_pub = pub_api.wrap_state_for_public_api(
+                    _LazyColabState(), config_path=pub_path, cli_settings_path=cli_path, require_public_api=False
+                )
+                self.assertFalse(using_pub)
+            self.assertEqual(client_accessed, [])
+
+            # Even when account_projects is populated (after logout), if no stored credentials exist, do NOT touch .client!
+            pub_api.save_public_api_config(
+                'colab-cli-public-api-aaaa1111', config_path=pub_path, cli_settings_path=cli_path,
+                account_email='alice@example.com',
+            )
+            pub_api.unbind_active_public_api_account(
+                prev_email='alice@example.com', config_path=pub_path, cli_settings_path=cli_path
+            )
+            with mock.patch.object(pub_api, '_state_has_ready_credentials', return_value=False):
+                _, using_pub2 = pub_api.wrap_state_for_public_api(
+                    _LazyColabState(), config_path=pub_path, cli_settings_path=cli_path, require_public_api=False
+                )
+                self.assertFalse(using_pub2)
+                with self.assertRaises(RuntimeError) as ctx_lo:
+                    pub_api.wrap_state_for_public_api(
+                        _LazyColabState(), config_path=pub_path, cli_settings_path=cli_path, require_public_api=True
+                    )
+                self.assertIn('未检测到本地 Google Colab 登录凭据', str(ctx_lo.exception))
+            self.assertEqual(client_accessed, [])
+
+            # 2. Bug #1: Real keyring tokens often have id_token=None, account=''; init_free_quota_project and
+            # wrap_state_for_public_api (when account scoping exists) resolve caller email via oauth2/v3/userinfo!
+            def bob_init_responder(m, u, kw):
+                if 'oauth2/v3/userinfo' in u:
+                    return _FakeResp(200, {'email': 'bob@example.com'})
+                if m == 'GET' and '/v1/projects' in u:
+                    return _FakeResp(200, {'projects': [{'projectId': 'colab-cli-public-api-bbbb2222', 'name': 'B'}]})
+                if m == 'POST' and ':enable' in u:
+                    return _FakeResp(200, {'done': True})
+                if m == 'GET' and u.endswith('/v1beta/runtimes'):
+                    return _FakeResp(200, {'runtimes': []})
+                return _FakeResp(404, {})
+
+            bob_creds_no_id = type('_Creds', (), {'id_token': None, 'account': ''})()
+            res_init = pub_api.init_free_quota_project(
+                creds=bob_creds_no_id,
+                config_path=pub_path,
+                cli_settings_path=cli_path,
+                base_session=_FakeSession(bob_init_responder),
+                sleep_fn=lambda _: None,
+            )
+            self.assertTrue(res_init['ok'])
+            cfg_after = pub_api.load_public_api_config(config_path=pub_path, cli_settings_path=cli_path)
+            self.assertEqual(cfg_after['account_email'], 'bob@example.com')
+            self.assertEqual(cfg_after['account_projects'].get('bob@example.com'), 'colab-cli-public-api-bbbb2222')
+            self.assertEqual(cfg_after['account_projects'].get('alice@example.com'), 'colab-cli-public-api-aaaa1111')
+
+            # External `colab auth login` switched back to Alice (token has no id_token/account) -> wrap resolves Alice's proj-A!
+            alice_sess = _FakeSession(lambda m, u, kw: _FakeResp(200, {'email': 'alice@example.com'}) if 'userinfo' in u else _FakeResp(404, {}))
+            alice_sess.credentials = type('_Creds', (), {'id_token': None, 'account': ''})()
+            st_alice = type('_S', (), {'client': type('_C', (), {'session': alice_sess})(), '_client': None})()
+            _, ok_alice = pub_api.wrap_state_for_public_api(
+                st_alice, config_path=pub_path, cli_settings_path=cli_path, require_public_api=True
+            )
+            self.assertTrue(ok_alice)
+            self.assertEqual(st_alice._client.quota_project, 'colab-cli-public-api-aaaa1111')
+
+            # External `colab auth login` switched to Charlie (no project) -> wrap blocks Bob's proj-B instead of 403!
+            charlie_sess = _FakeSession(lambda m, u, kw: _FakeResp(200, {'email': 'charlie@example.com'}) if 'userinfo' in u else _FakeResp(404, {}))
+            charlie_sess.credentials = type('_Creds', (), {'id_token': None, 'account': ''})()
+            st_charlie = type('_S', (), {'client': type('_C', (), {'session': charlie_sess})(), '_client': None})()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('LLM_COLAB_ALLOW_LEGACY_ASSIGN', None)
+                with self.assertRaises(RuntimeError) as ctx_ch:
+                    pub_api.wrap_state_for_public_api(
+                        st_charlie, config_path=pub_path, cli_settings_path=cli_path, require_public_api=True
+                    )
+                self.assertIn('其他账号', str(ctx_ch.exception))
+
+            # 3. Bug #4: Unbinding legacy config with empty account_projects STILL blocks stale settings.json AND clears public_api_supported
+            pub_path2 = os.path.join(tmp, 'public_api_legacy.json')
+            cli_path2 = os.path.join(tmp, 'settings_legacy.json')
+            with open(pub_path2, 'w', encoding='utf-8') as f:
+                json.dump({'quota_project': 'colab-cli-public-api-55556666', 'enabled': True, 'public_api_supported': True}, f)
+            with open(cli_path2, 'w', encoding='utf-8') as f:
+                json.dump({'quota_project': 'colab-cli-public-api-55556666', 'public_api_supported': True}, f)
+
+            # Simulate settings.json write failure during unbind (only public_api.json updated)
+            orig_atomic = pub_api._atomic_write_json
+            def _fail_cli_write(path, obj):
+                if path == cli_path2:
+                    raise OSError('simulated read-only settings.json')
+                return orig_atomic(path, obj)
+
+            with mock.patch.object(pub_api, '_atomic_write_json', side_effect=_fail_cli_write):
+                pub_api.unbind_active_public_api_account(
+                    prev_email='', config_path=pub_path2, cli_settings_path=cli_path2
+                )
+            reloaded = pub_api.load_public_api_config(config_path=pub_path2, cli_settings_path=cli_path2)
+            self.assertEqual(reloaded['quota_project'], '')
+            self.assertIsNone(reloaded['public_api_supported'])
 
 
 if __name__ == '__main__':
