@@ -524,7 +524,7 @@ def find_tool(name):
 def colab_cmd():
     if os.environ.get('LLM_COLAB'):
         return split_cmd(os.environ['LLM_COLAB']) + ['--auth', 'oauth2']
-    exe = shutil.which('colab') or os.path.join(os.path.expanduser('~'), '.local', 'bin', 'colab.exe' if IS_WIN else 'colab')
+    exe = g4_allocator.find_colab_exe() or os.path.join(os.path.expanduser('~'), '.local', 'bin', 'colab.exe' if IS_WIN else 'colab')
     return [exe, '--auth', 'oauth2']
 
 
@@ -4881,7 +4881,7 @@ def watch_event(prev, state, st):
 def install_colab_noninteractive():
     """Install google-colab-cli silently without TTY confirmation prompts (for GUI onboarding)."""
     home_bin = os.path.join(os.path.expanduser('~'), '.local', 'bin')
-    uv = shutil.which('uv') or next((p for p in (os.path.join(home_bin, 'uv.exe' if IS_WIN else 'uv'),) if os.path.exists(p)), None)
+    uv = g4_allocator._find_uv_exe()
     pipx = shutil.which('pipx')
     tool = 'uv' if uv or not pipx else 'pipx'
     if tool == 'uv' and not uv:
@@ -4890,7 +4890,7 @@ def install_colab_noninteractive():
         if rc != 0:
             log('install uv failed: ' + out[-500:], echo=False)
             return False
-        uv = shutil.which('uv') or os.path.join(home_bin, 'uv.exe' if IS_WIN else 'uv')
+        uv = g4_allocator._find_uv_exe() or os.path.join(home_bin, 'uv.exe' if IS_WIN else 'uv')
     rc, out = run([uv, 'tool', 'install', COLAB_CLI] if tool == 'uv' else [pipx, 'install', COLAB_CLI], 900)
     if rc != 0:
         log('install %s failed: %s' % (COLAB_CLI, out[-500:]), echo=False)

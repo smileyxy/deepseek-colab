@@ -39,6 +39,153 @@ class PersistenceError(OSError):
     pass
 
 
+_WIN_TRAMPOLINE_PY_RE = re.compile(rb'[A-Za-z]:\\[^\x00\r\n"\'<>|]{3,240}python(?:w)?\.exe', re.IGNORECASE)
+
+
+def _find_uv_exe():
+    """Locate `uv` executable across PATH and common Windows/POSIX user install locations."""
+    uv = shutil.which('uv')
+    if uv:
+        return uv
+    home = os.path.expanduser('~')
+    cands = [
+        os.path.join(home, '.local', 'bin', 'uv.exe' if os.name == 'nt' else 'uv'),
+        os.path.join(home, '.cargo', 'bin', 'uv.exe' if os.name == 'nt' else 'uv'),
+    ]
+    if os.name == 'nt':
+        local_app = os.environ.get('LOCALAPPDATA') or ''
+        if local_app:
+            cands.append(os.path.join(local_app, 'Programs', 'uv', 'uv.exe'))
+            cands.append(os.path.join(local_app, 'uv', 'uv.exe'))
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def _query_uv_tool_dir(bin_dir=False):
+    """Query `uv tool dir [--bin]` dynamically as a fallback for custom uv.toml / env layouts."""
+    uv = _find_uv_exe()
+    if not uv:
+        return ''
+    cmd = [uv, 'tool', 'dir', '--bin'] if bin_dir else [uv, 'tool', 'dir']
+    try:
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=5,
+            creationflags=_win_no_window_flags(),
+        )
+        if p.returncode == 0:
+            line = (p.stdout or '').strip().splitlines()
+            if line:
+                return line[-1].strip()
+    except Exception:
+        pass
+    return ''
+
+
+def _extract_python_from_launcher(colab_exe):
+    """Extract the embedded host Python path from a uv/pipx/pip launcher (.exe trampoline or POSIX shebang)."""
+    if not colab_exe or not os.path.isfile(colab_exe):
+        return None
+    try:
+        sz = os.path.getsize(colab_exe)
+        if sz <= 0 or sz > 4 * 1024 * 1024:
+            return None
+        with open(colab_exe, 'rb') as f:
+            data = f.read()
+    except OSError:
+        return None
+
+    # POSIX script shebang: #!/path/to/python
+    if data.startswith(b'#!'):
+        first = data.split(b'\n', 1)[0][2:].strip().decode('utf-8', 'replace')
+        if first:
+            parts = first.split()
+            if parts:
+                cand = parts[0]
+                if os.path.basename(cand) == 'env' and len(parts) >= 2:
+                    cand = shutil.which(parts[1]) or ''
+                if cand and os.path.isfile(cand):
+                    return cand
+
+    # Windows uv/pip/pipx trampoline .exe embeds target python.exe path in ASCII/UTF-8 bytes
+    if os.name == 'nt' or colab_exe.lower().endswith('.exe'):
+        hits = []
+        for raw in _WIN_TRAMPOLINE_PY_RE.findall(data):
+            p = raw.decode('utf-8', 'replace').strip()
+            if p and p not in hits:
+                hits.append(p)
+        # Prefer console python.exe over pythonw.exe
+        for p in hits:
+            if p.lower().endswith('python.exe') and os.path.isfile(p):
+                return p
+        for p in hits:
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def _uv_and_pipx_tool_roots():
+    """Return candidate directories hosting `google-colab-cli` isolated tool venvs across Windows & POSIX."""
+    home = os.path.expanduser('~')
+    roots = []
+    env_uv_tools = (os.environ.get('UV_TOOL_DIR') or '').strip()
+    if env_uv_tools:
+        roots.append(os.path.join(env_uv_tools, 'google-colab-cli'))
+    appdata = (os.environ.get('APPDATA') or '').strip()
+    local_appdata = (os.environ.get('LOCALAPPDATA') or '').strip()
+    if appdata:
+        roots.append(os.path.join(appdata, 'uv', 'tools', 'google-colab-cli'))
+    if local_appdata:
+        roots.append(os.path.join(local_appdata, 'uv', 'tools', 'google-colab-cli'))
+        roots.append(os.path.join(local_appdata, 'pipx', 'pipx', 'venvs', 'google-colab-cli'))
+    roots.append(os.path.join(home, '.local', 'share', 'uv', 'tools', 'google-colab-cli'))
+    pipx_home = (os.environ.get('PIPX_HOME') or '').strip()
+    if pipx_home:
+        roots.append(os.path.join(pipx_home, 'venvs', 'google-colab-cli'))
+    roots.append(os.path.join(home, 'pipx', 'venvs', 'google-colab-cli'))
+    roots.append(os.path.join(home, '.local', 'pipx', 'venvs', 'google-colab-cli'))
+    return roots
+
+
+def find_colab_exe():
+    """Locate the `colab` CLI executable across PATH, uv/pipx default dirs, and dynamic `uv tool dir`."""
+    exe = shutil.which('colab')
+    if exe:
+        return exe
+    exe_name = 'colab.exe' if os.name == 'nt' else 'colab'
+    home = os.path.expanduser('~')
+    cands = []
+    uv_bin = (os.environ.get('UV_TOOL_BIN_DIR') or '').strip()
+    if uv_bin:
+        cands.append(os.path.join(uv_bin, exe_name))
+    pipx_bin = (os.environ.get('PIPX_BIN_DIR') or '').strip()
+    if pipx_bin:
+        cands.append(os.path.join(pipx_bin, exe_name))
+    cands.append(os.path.join(home, '.local', 'bin', exe_name))
+    for root in _uv_and_pipx_tool_roots():
+        cands.append(os.path.join(root, 'Scripts' if os.name == 'nt' else 'bin', exe_name))
+        cands.append(os.path.join(root, 'bin', 'colab'))
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    # Dynamic uv query fallback (handles custom uv.toml tool-dir / tool-bin-dir)
+    for is_bin in (True, False):
+        d = _query_uv_tool_dir(bin_dir=is_bin)
+        if not d:
+            continue
+        p = os.path.join(d, exe_name) if is_bin else os.path.join(d, 'google-colab-cli', 'Scripts' if os.name == 'nt' else 'bin', exe_name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
 def find_colab_python(colab_exe=None):
     """Locate the Python interpreter hosting google-colab-cli, if distinct from sys.executable."""
     try:
@@ -47,24 +194,33 @@ def find_colab_python(colab_exe=None):
     except ImportError:
         pass
     candidates = []
-    env_py = os.environ.get('LLM_COLAB_PYTHON')
+    env_py = (os.environ.get('LLM_COLAB_PYTHON') or '').strip()
     if env_py:
         candidates.append(env_py)
-    colab_exe = colab_exe or shutil.which('colab')
+    colab_exe = colab_exe or find_colab_exe()
     if colab_exe and os.path.exists(colab_exe):
+        embedded = _extract_python_from_launcher(colab_exe)
+        if embedded:
+            candidates.append(embedded)
         base_dir = os.path.dirname(os.path.abspath(colab_exe))
         candidates.extend([
             os.path.join(base_dir, 'python.exe'),
             os.path.join(base_dir, 'python'),
             os.path.join(os.path.dirname(base_dir), 'app', 'google-colab-cli', 'Scripts', 'python.exe'),
         ])
-    candidates.extend([
-        os.path.join(os.path.expanduser('~'), '.local', 'share', 'uv', 'tools', 'google-colab-cli', 'bin', 'python'),
-        os.path.join(os.path.expanduser('~'), '.local', 'share', 'uv', 'tools', 'google-colab-cli', 'Scripts', 'python.exe'),
-    ])
+    for root in _uv_and_pipx_tool_roots():
+        candidates.append(os.path.join(root, 'Scripts', 'python.exe'))
+        candidates.append(os.path.join(root, 'bin', 'python'))
     for cand in candidates:
-        if cand and os.path.exists(cand):
+        if cand and os.path.isfile(cand):
             return cand
+    # Dynamic uv tool dir fallback (only invoked when static locations missed)
+    uv_tdir = _query_uv_tool_dir(bin_dir=False)
+    if uv_tdir:
+        for sub in (('Scripts', 'python.exe'), ('bin', 'python')):
+            cand = os.path.join(uv_tdir, 'google-colab-cli', *sub)
+            if os.path.isfile(cand):
+                return cand
     return None
 
 

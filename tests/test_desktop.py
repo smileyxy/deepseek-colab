@@ -145,6 +145,40 @@ class TestDesktopAndPowerGuard(unittest.TestCase):
         self.assertEqual(len(events['tray']), 3)
         self.assertEqual(len(events['sound']), 2)
 
+    def test_windows_shortcut_launcher_scripts_crlf_and_bom(self):
+        # cmd.exe requires CRLF (\r\n) and NO UTF-8 BOM on .bat files with chcp 65001 + UTF-8 text;
+        # bare LF causes cmd.exe seek corruption and instant flash-close without running PowerShell.
+        bat_path = os.path.join(ROOT, '创建桌面快捷方式.bat')
+        with open(bat_path, 'rb') as f:
+            bat_raw = f.read()
+        self.assertFalse(bat_raw.startswith(b'\xef\xbb\xbf'), '.bat must not have UTF-8 BOM')
+        self.assertGreater(bat_raw.count(b'\r\n'), 0, '.bat must use CRLF line endings')
+        self.assertEqual(bat_raw.count(b'\n'), bat_raw.count(b'\r\n'), '.bat must not contain bare LF')
+
+        # PowerShell 5.1 requires UTF-8 BOM for non-ASCII literals in create_shortcut.ps1
+        ps1_path = os.path.join(ROOT, 'desktop', 'create_shortcut.ps1')
+        with open(ps1_path, 'rb') as f:
+            ps1_raw = f.read()
+        self.assertTrue(ps1_raw.startswith(b'\xef\xbb\xbf'), 'create_shortcut.ps1 must keep UTF-8 BOM for PS 5.1')
+        self.assertEqual(ps1_raw.count(b'\n'), ps1_raw.count(b'\r\n'), 'create_shortcut.ps1 must use CRLF')
+
+        if os.name == 'nt':
+            import subprocess
+            with tempfile.TemporaryDirectory() as td:
+                os.makedirs(os.path.join(td, 'desktop'), exist_ok=True)
+                with open(os.path.join(td, 'desktop', 'create_shortcut.ps1'), 'wb') as f:
+                    f.write(b'\xef\xbb\xbfWrite-Host "SHORTCUT_BAT_E2E_OK"\r\n')
+                test_bat = os.path.join(td, 'run_test.bat')
+                with open(test_bat, 'wb') as f:
+                    f.write(bat_raw.replace(b'timeout /t 3 >nul', b'rem done'))
+                p = subprocess.run(
+                    ['cmd.exe', '/c', test_bat],
+                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15,
+                )
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn('SHORTCUT_BAT_E2E_OK', p.stdout)
+                self.assertEqual(p.stderr.strip(), '')
+
 
 if __name__ == '__main__':
     unittest.main()

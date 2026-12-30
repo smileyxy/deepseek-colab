@@ -43,12 +43,7 @@ def decode_id_token_email(id_token):
 
 
 def _default_colab_exe():
-    exe = shutil.which('colab')
-    if exe:
-        return exe
-    home_bin = os.path.join(os.path.expanduser('~'), '.local', 'bin')
-    cand = os.path.join(home_bin, 'colab.exe' if os.name == 'nt' else 'colab')
-    return cand if os.path.exists(cand) else None
+    return g4_allocator.find_colab_exe()
 
 
 def _run_py_json(colab_py, code, payload=None, timeout=45):
@@ -882,7 +877,10 @@ class ColabAuthManager:
                     self._installing = False
                     self._install_error = err_msg
                     self._last_checked_ts = 0.0
-                self.check_status(force=True, verify_remote=True)
+                st_after = self.check_status(force=True, verify_remote=True)
+                if not err_msg and not st_after.get('cli_installed'):
+                    with self._lock:
+                        self._install_error = '安装命令已执行但仍未定位到 google-colab-cli Python 环境，请重启控制台或设置环境变量 LLM_COLAB_PYTHON'
 
         threading.Thread(target=_worker, daemon=True).start()
         return {'ok': True, 'installing': True, 'status': self.get_cached_status()}

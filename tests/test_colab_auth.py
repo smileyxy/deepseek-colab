@@ -350,6 +350,70 @@ class TestScheduleHistoryAndBootstrap(unittest.TestCase):
                 else:
                     os.environ['LLM_STATE'] = old_env
 
+    def test_windows_uv_appdata_and_trampoline_colab_discovery(self):
+        from unittest import mock
+        from core import allocator as g4_alloc
+
+        with tempfile.TemporaryDirectory() as td:
+            # Case 1: Standard Windows `uv tool install` layout (%APPDATA%\uv\tools\google-colab-cli\Scripts\python.exe)
+            appdata = os.path.join(td, 'AppData', 'Roaming')
+            uv_scripts = os.path.join(appdata, 'uv', 'tools', 'google-colab-cli', 'Scripts')
+            os.makedirs(uv_scripts, exist_ok=True)
+            uv_py = os.path.join(uv_scripts, 'python.exe')
+            uv_exe = os.path.join(uv_scripts, 'colab.exe')
+            with open(uv_py, 'wb') as f:
+                f.write(b'MZ')
+            with open(uv_exe, 'wb') as f:
+                f.write(b'MZ')
+
+            clean_env = {
+                'HOME': td, 'USERPROFILE': td, 'APPDATA': appdata,
+                'LOCALAPPDATA': os.path.join(td, 'AppData', 'Local'),
+                'UV_TOOL_DIR': '', 'UV_TOOL_BIN_DIR': '', 'PIPX_HOME': '', 'PIPX_BIN_DIR': '',
+                'LLM_COLAB_PYTHON': '',
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=False), \
+                    mock.patch.object(g4_alloc.shutil, 'which', return_value=None), \
+                    mock.patch.object(g4_alloc, '_query_uv_tool_dir', return_value=''):
+                self.assertEqual(os.path.normcase(g4_alloc.find_colab_exe() or ''), os.path.normcase(uv_exe))
+                self.assertEqual(os.path.normcase(g4_alloc.find_colab_python() or ''), os.path.normcase(uv_py))
+
+            # Case 2: Windows launcher trampoline .exe embedding custom venv python.exe path
+            custom_scripts = os.path.join(td, 'CustomTools', 'google-colab-cli', 'Scripts')
+            os.makedirs(custom_scripts, exist_ok=True)
+            custom_py = os.path.join(custom_scripts, 'python.exe')
+            with open(custom_py, 'wb') as f:
+                f.write(b'MZ')
+            fake_trampoline = os.path.join(td, 'bin', 'colab.exe')
+            os.makedirs(os.path.dirname(fake_trampoline), exist_ok=True)
+            with open(fake_trampoline, 'wb') as f:
+                f.write(b'MZ\x00\x00' + custom_py.encode('utf-8') + b'\x00\x00')
+            self.assertEqual(
+                os.path.normcase(g4_alloc._extract_python_from_launcher(fake_trampoline) or ''),
+                os.path.normcase(custom_py),
+            )
+            with mock.patch.dict(os.environ, dict(clean_env, APPDATA=os.path.join(td, 'EmptyAppData')), clear=False), \
+                    mock.patch.object(g4_alloc.shutil, 'which', return_value=fake_trampoline), \
+                    mock.patch.object(g4_alloc, '_query_uv_tool_dir', return_value=''):
+                self.assertEqual(
+                    os.path.normcase(g4_alloc.find_colab_python(fake_trampoline) or ''),
+                    os.path.normcase(custom_py),
+                )
+
+            # Case 3: Dynamic `uv tool dir` fallback when static paths miss
+            dyn_root = os.path.join(td, 'DynUvTools')
+            dyn_py = os.path.join(dyn_root, 'google-colab-cli', 'Scripts', 'python.exe')
+            os.makedirs(os.path.dirname(dyn_py), exist_ok=True)
+            with open(dyn_py, 'wb') as f:
+                f.write(b'MZ')
+            with mock.patch.dict(os.environ, dict(clean_env, APPDATA=os.path.join(td, 'EmptyAppData')), clear=False), \
+                    mock.patch.object(g4_alloc.shutil, 'which', return_value=None), \
+                    mock.patch.object(g4_alloc, '_query_uv_tool_dir', side_effect=lambda bin_dir=False: '' if bin_dir else dyn_root):
+                self.assertEqual(
+                    os.path.normcase(g4_alloc.find_colab_python() or ''),
+                    os.path.normcase(dyn_py),
+                )
+
 
 if __name__ == '__main__':
     unittest.main()
