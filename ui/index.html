@@ -459,7 +459,14 @@
                 <button type="button" class="seg-opt" data-tunmode="vm">Colab VM 直连</button>
               </div>
             </div>
-            <div class="field">
+            <div class="toggle-row" id="tun-bin-row">
+              <span class="muted">本机 cloudflared</span>
+              <div class="inline-actions">
+                <span class="chip" id="tun-bin-chip">检测中</span>
+                <button type="button" class="btn btn-xs" id="btn-tun-install-bin" hidden>一键下载</button>
+              </div>
+            </div>
+            <div class="field" style="margin-top:8px;">
               <label class="field-label" for="cf-domain">固定域名（留空使用临时域名）</label>
               <input id="cf-domain" class="input mono" placeholder="ds.example.com" />
             </div>
@@ -471,6 +478,7 @@
               <button type="button" class="btn" id="btn-tun-save">保存隧道配置</button>
               <button type="button" class="btn btn-primary" id="btn-tun-toggle">开启隧道</button>
             </div>
+            <div id="tun-feedback" class="accel-feedback" hidden></div>
           </div>
           <div class="tray">
             <div class="tray-head"><h2 class="tray-title">端点与 SWAG 反代摘要</h2></div>

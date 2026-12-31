@@ -481,11 +481,88 @@
     // Endpoint & Tunnel
     var ep = st.endpoint || {};
     var tun = ep.tunnel || {};
+    var tunCfg = tun.config || {};
+    var tunInst = tun.install || {};
+    var tunInstalling = !!tunInst.installing;
+    var tunProg = tunInst.progress || {};
+    var tunPct = Number(tunProg.percent || 0);
     $('local-url').textContent = ep.local_url || 'http://127.0.0.1:18080/v1';
     $('pub-url').textContent = ep.public_url || '未启用';
-    $('tun-badge').textContent = tun.running ? (tun.mode === 'vm' ? 'VM 直连运行中' : '网关常驻运行中') : '已关闭';
-    $('tun-badge').className = 'chip ' + (tun.running ? 'ok' : '');
-    $('btn-tun-toggle').textContent = tun.running ? '关闭隧道' : '开启隧道';
+    if (tun.running) {
+      $('tun-badge').textContent = tun.mode === 'vm' ? 'VM 直连运行中' : '网关常驻运行中';
+      $('tun-badge').className = 'chip ok';
+    } else if (tunInstalling) {
+      var badgePhase = tunProg.phase === 'starting' ? '启动隧道中…' : (tunProg.phase === 'verifying' ? '校验 cloudflared…' : ('下载中' + (tunPct > 0 ? (' ' + tunPct + '%') : '…')));
+      $('tun-badge').textContent = badgePhase;
+      $('tun-badge').className = 'chip accent';
+    } else {
+      $('tun-badge').textContent = '已关闭';
+      $('tun-badge').className = 'chip';
+    }
+    var tunToggleBtn = $('btn-tun-toggle');
+    if (tunToggleBtn) {
+      if (tunInstalling && (tunInst.auto_start || tunProg.phase === 'starting')) {
+        tunToggleBtn.textContent = tunProg.phase === 'starting' ? '开启中…' : (tunProg.phase === 'verifying' ? '校验并开启中…' : ('下载中' + (tunPct > 0 ? (' ' + tunPct + '%') : '…')));
+        tunToggleBtn.disabled = true;
+      } else {
+        tunToggleBtn.disabled = false;
+        tunToggleBtn.textContent = tun.running ? '关闭隧道' : '开启隧道';
+      }
+    }
+    var binChip = $('tun-bin-chip');
+    var binBtn = $('btn-tun-install-bin');
+    var binFound = !!tunCfg.cloudflared_found;
+    if (binChip) {
+      if (tunInstalling) {
+        binChip.textContent = tunProg.phase === 'starting' ? '已就绪' : (tunProg.phase === 'verifying' ? '校验中…' : (tunPct > 0 ? ('下载中 ' + tunPct + '%') : '准备下载…'));
+        binChip.className = tunProg.phase === 'starting' ? 'chip ok' : 'chip accent';
+        binChip.title = '正在从 Cloudflare 官方 GitHub Releases 下载至本机 state/bin';
+      } else if (binFound) {
+        binChip.textContent = '已就绪';
+        binChip.className = 'chip ok';
+        binChip.title = tunCfg.cloudflared_path ? ('路径：' + tunCfg.cloudflared_path) : '已检测到本机 cloudflared';
+      } else {
+        binChip.textContent = '未安装';
+        binChip.className = 'chip warn';
+        binChip.title = '网关模式需本机 cloudflared（约 38 MB，可点一键下载到 state/bin，或切换到 Colab VM 直连）';
+      }
+    }
+    if (binBtn) {
+      binBtn.hidden = binFound && !tunInstalling;
+      binBtn.disabled = tunInstalling;
+      binBtn.textContent = tunInstalling ? (tunProg.phase === 'starting' ? '启动中…' : (tunPct > 0 ? ('下载 ' + tunPct + '%…') : '下载中…')) : '一键下载';
+    }
+    var tunFb = $('tun-feedback');
+    if (tunFb) {
+      var tunSrc = tunFb.dataset.source || '';
+      var tunStatusDerived = (tunSrc === 'tun_progress' || tunSrc === 'tun_err');
+      var activeTunErr = (!tunInstalling && !binFound && !tun.running && tunInst.error)
+        ? ('下载 cloudflared 失败：' + tunInst.error + '（可手动运行 winget install Cloudflare.cloudflared，或改用「Colab VM 直连」模式）')
+        : ((!tunInstalling && !tun.running && tun.error) ? ('隧道异常：' + tun.error) : '');
+      if (!activeTunErr) dismissedTunErr = '';
+      if (tunInstalling) {
+        var dlMb = tunProg.downloaded_bytes ? (tunProg.downloaded_bytes / (1024 * 1024)).toFixed(1) : '0.0';
+        var totMb = tunProg.total_bytes ? (tunProg.total_bytes / (1024 * 1024)).toFixed(1) : '';
+        var progMsg = tunProg.phase === 'starting'
+          ? 'cloudflared 已就绪，正在拉起网关隧道，请稍候…'
+          : (tunProg.phase === 'verifying'
+            ? '正在校验 cloudflared 完整性与版本，请稍候…'
+            : ('正在从 Cloudflare 官方源下载 cloudflared 到本机 state/bin' + (totMb ? ('（' + tunPct + '%，' + dlMb + ' / ' + totMb + ' MB）') : '') + '，请稍候…'));
+        setAccelFeedback('tun-feedback', true, progMsg);
+        tunFb.dataset.source = 'tun_progress';
+        tunFb.dataset.tunErr = '';
+      } else if (activeTunErr) {
+        if (activeTunErr !== dismissedTunErr && (tunFb.hidden || tunStatusDerived)) {
+          setAccelFeedback('tun-feedback', false, activeTunErr);
+          tunFb.dataset.source = 'tun_err';
+          tunFb.dataset.tunErr = activeTunErr;
+        }
+      } else if (tunStatusDerived) {
+        tunFb.dataset.source = '';
+        tunFb.dataset.tunErr = '';
+        setAccelFeedback('tun-feedback', true, '');
+      }
+    }
     if (tun.config && !$('cf-domain').matches(':focus')) {
       $('cf-domain').value = tun.config.domain || '';
     }
@@ -877,6 +954,7 @@
   }
 
   var dismissedPubProbeErr = '';
+  var dismissedTunErr = '';
 
   function setColabFeedback(elId, ok, text) {
     var el = $(elId);
@@ -2548,13 +2626,52 @@
     } catch (err) { showToast('保存失败：' + err.message); }
   });
 
+  if ($('btn-tun-install-bin')) {
+    $('btn-tun-install-bin').addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      dismissedTunErr = '';
+      try {
+        var res = await api('/api/admin/tunnel/cloudflared/install', { method: 'POST', body: '{}' });
+        var tfbOk = $('tun-feedback');
+        if (tfbOk) { tfbOk.dataset.source = ''; tfbOk.dataset.tunErr = ''; }
+        setAccelFeedback('tun-feedback', true, '');
+        if (res && res.already_installed) {
+          showToast('本机已检测到 cloudflared');
+        } else {
+          showToast('已开始后台下载官方 cloudflared 到本机 state/bin…');
+        }
+        renderState(await api('/api/admin/state'));
+      } catch (err) {
+        btn.disabled = false;
+        var tfb = $('tun-feedback');
+        if (tfb) { tfb.dataset.source = ''; tfb.dataset.tunErr = ''; }
+        setAccelFeedback('tun-feedback', false, '触发下载失败：' + err.message);
+        showToast('下载 cloudflared 失败：' + err.message);
+      }
+    });
+  }
+
   $('btn-tun-toggle').addEventListener('click', async function () {
     var running = appState && appState.endpoint && appState.endpoint.tunnel && appState.endpoint.tunnel.running;
+    dismissedTunErr = '';
     try {
-      await api('/api/admin/tunnel/toggle', { method: 'POST', body: JSON.stringify({ enable: !running, mode: draftCfg.tunnel_mode }) });
-      showToast(!running ? '隧道已开启' : '隧道已关闭');
+      var res = await api('/api/admin/tunnel/toggle', { method: 'POST', body: JSON.stringify({ enable: !running, mode: draftCfg.tunnel_mode }) });
+      var tfbOk = $('tun-feedback');
+      if (tfbOk) { tfbOk.dataset.source = ''; tfbOk.dataset.tunErr = ''; }
+      setAccelFeedback('tun-feedback', true, '');
+      if (res && res.installing) {
+        showToast('本机缺少 cloudflared，正在自动下载并开启隧道…');
+      } else {
+        showToast(!running ? '隧道已开启' : '隧道已关闭');
+      }
       renderState(await api('/api/admin/state'));
-    } catch (err) { showToast('隧道操作失败：' + err.message); }
+    } catch (err) {
+      var tfb = $('tun-feedback');
+      if (tfb) { tfb.dataset.source = ''; tfb.dataset.tunErr = ''; }
+      setAccelFeedback('tun-feedback', false, '隧道操作失败：' + err.message);
+      showToast('隧道操作失败：' + err.message);
+    }
   });
 
   $('btn-copy-local').addEventListener('click', function () {
@@ -2934,8 +3051,12 @@
         if (el.dataset.source === 'pub_probe' && el.dataset.pubErr) {
           dismissedPubProbeErr = el.dataset.pubErr;
         }
+        if (el.dataset.source === 'tun_err' && el.dataset.tunErr) {
+          dismissedTunErr = el.dataset.tunErr;
+        }
         el.dataset.source = '';
         el.dataset.pubErr = '';
+        el.dataset.tunErr = '';
         setAccelFeedback(elId, true, '');
       });
     }

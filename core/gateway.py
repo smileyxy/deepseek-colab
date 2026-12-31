@@ -696,6 +696,13 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
             return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
         return _send_json(handler, 200, {'ok': True, 'config': pub})
 
+    if path == '/api/admin/tunnel/cloudflared/install' and handler.command == 'POST':
+        try:
+            res = ctx['tunnel'].install_cloudflared_async(auto_start=False)
+        except (RuntimeError, OSError) as exc:
+            return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
+        return _send_json(handler, 200, res)
+
     if path == '/api/admin/tunnel/toggle' and handler.command == 'POST':
         payload = _read_json(body)
         enable = bool(payload.get('enable'))
@@ -710,9 +717,16 @@ def handle_admin_request(handler, path, query_str, body, real_ip, ctx):
                 ctx['tunnel'].stop_gateway()
                 st = ctx['tunnel'].start_vm(ctx['vmx_fn'])
             else:
+                if hasattr(ctx['tunnel'], 'find_binary') and not ctx['tunnel'].find_binary():
+                    res = ctx['tunnel'].install_cloudflared_async(
+                        auto_start=True,
+                        local_port=ctx['port'],
+                        on_before_start=(lambda: ctx['tunnel'].stop_vm(ctx['vmx_fn']) if mgr.ready() else None),
+                    )
+                    return _send_json(handler, 200, res)
                 ctx['tunnel'].stop_vm(ctx['vmx_fn']) if mgr.ready() else None
                 st = ctx['tunnel'].start_gateway(local_port=ctx['port'])
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             return _send_json(handler, 400, {'error': {'code': 400, 'message': str(exc)}})
         return _send_json(handler, 200, {'ok': True, 'tunnel': st})
 

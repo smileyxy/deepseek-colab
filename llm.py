@@ -362,6 +362,8 @@ def get_scheduler(mgr=None, on_notify=None, on_auto_tunnel=None):
                     return
                 if tm.load_config()['mode'] == 'vm' and mgr.ready():
                     tm.start_vm(vmx)
+                elif not tm.find_binary():
+                    tm.install_cloudflared_async(auto_start=True, local_port=PORT)
                 else:
                     tm.start_gateway(local_port=PORT)
             except Exception as exc:
